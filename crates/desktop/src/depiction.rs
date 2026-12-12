@@ -1,0 +1,202 @@
+//! The desktop, browser and ReShiki inspector all use the same ReShiki scene.
+//! Atom positions come from the picking layout, including its annotation margins.
+use iced::{
+    Color, Point, Rectangle, Renderer, Size,
+    widget::{
+        canvas::{Frame, Geometry},
+        svg::Handle,
+    },
+};
+use renmr::structure::Molecule;
+use reshiki_model::{
+    document::{Bond, Document, Point as World},
+    graphics::GraphicStyle,
+    palette,
+    scene::{self, Primitive},
+    style,
+};
+use std::cell::RefCell;
+
+pub(crate) const MAX_BOND: f32 = 36.;
+
+/// Positions are in drawing units and follow the molecule's atom order.
+/// Hidden hydrogen vertices count towards their parent's hydrogen label.
+pub(crate) fn document(m: &Molecule, positions: &[Option<Point>]) -> Document {
+    let mut doc = Document::default();
+    for (atom, point) in m.atoms.iter().zip(positions) {
+        let Some(p) = point else { continue };
+        doc.add_atom(&atom.element, World::new(p.x, p.y));
+        let a = doc.atoms.last_mut().unwrap();
+        a.id = atom.id;
+        a.charge = atom.charge.into();
+        a.isotope = atom.isotope;
+        a.aromatic = atom.aromatic;
+        a.explicit_h = atom.hydrogens as u32;
+        a.no_implicit = true;
+    }
+    for bond in &m.bonds {
+        let (a, b) = (&m.atoms[bond.a], &m.atoms[bond.b]);
+        if positions[bond.a].is_none() || positions[bond.b].is_none() {
+            let id = if positions[bond.a].is_none() {
+                b.id
+            } else {
+                a.id
+            };
+            doc.atom_mut(id).unwrap().explicit_h += 1;
+            continue;
+        }
+        let display = match (bond.display.as_str(), bond.order, bond.stereo.as_str()) {
+            ("", 1, "1") => "wedge",
+            ("", 1, "6") => "hash",
+            ("", 1, "4") => "wavy",
+            ("", _, _) => "plain",
+            (display, _, _) => display,
+        };
+        doc.bonds.push(Bond::plain(a.id, b.id, bond.order, display));
+    }
+    doc
+}
+
+// Iced's SVG renderer only sees system fonts. Use ReShiki's glyph contours so
+// labels and their knockouts also survive on the web without system fonts.
+fn outline_labels(primitives: &mut [Primitive]) {
+    for primitive in primitives {
+        match primitive {
+            Primitive::Text {
+                position,
+                text,
+                size,
+                color,
+                style: font,
+            } => {
+                let baseline = position.offset(0., style::text_ascent(font) * *size / font.size());
+                *primitive = Primitive::Path {
+                    commands: style::outline_text(text, *size, baseline),
+                    style: GraphicStyle {
+                        fill: Some(palette::Color::Custom(*color)),
+                        width_pt: 0.,
+                        ..Default::default()
+                    },
+                    filled: true,
+                };
+            }
+            Primitive::Halo { primitives, .. } => outline_labels(primitives),
+            _ => {}
+        }
+    }
+}
+
+/// Invert the same scale for native scene geometry and annotation hit boxes.
+pub(crate) fn to_world(molecule: &Molecule, positions: &[Option<Point>]) -> (Document, f32) {
+    let mut total = 0.;
+    let mut count = 0;
+    for b in &molecule.bonds {
+        if let (Some(a), Some(z)) = (positions[b.a], positions[b.b]) {
+            total += a.distance(z);
+            count += 1;
+        }
+    }
+    let nominal = if count > 0 {
+        total / count as f32
+    } else {
+        MAX_BOND
+    };
+    let scale = (nominal / style::DEFAULT.bond_length_world).max(12. / style::DEFAULT.font_size());
+    let mut doc = document(molecule, positions);
+    for atom in &mut doc.atoms {
+        atom.position.x /= scale;
+        atom.position.y /= scale;
+    }
+    (doc, scale)
+}
+
+fn svg(size: Size, molecule: &Molecule, positions: &[Option<Point>]) -> String {
+    let (doc, scale) = to_world(molecule, positions);
+    let mut drawing = scene::primitives(&doc);
+    outline_labels(&mut drawing);
+    // Keep the entire canvas as the viewBox. Tight cropping shifts hit targets.
+    scene::svg_part(
+        &drawing,
+        World::default(),
+        World::new(size.width / scale, size.height / scale),
+    )
+}
+
+struct Preview {
+    revision: String,
+    size: Size,
+    positions: Vec<Option<Point>>,
+    handle: Handle,
+}
+
+pub(crate) fn draw(
+    renderer: &Renderer,
+    size: Size,
+    molecule: &Molecule,
+    positions: &[Option<Point>],
+) -> Vec<Geometry> {
+    // Keep just the active inspector's scene across cursor moves and selections.
+    thread_local! {
+        static PREVIEW: RefCell<Option<Preview>> = const { RefCell::new(None) };
+    }
+    let handle = PREVIEW.with_borrow_mut(|previous| {
+        if let Some(old) = previous
+            && old.revision == molecule.revision
+            && old.size == size
+            && old.positions == positions
+        {
+            return old.handle.clone();
+        }
+        let handle = Handle::from_memory(svg(size, molecule, positions).into_bytes());
+        *previous = Some(Preview {
+            revision: molecule.revision.clone(),
+            size,
+            positions: positions.to_vec(),
+            handle: handle.clone(),
+        });
+        handle
+    });
+    let mut frame = Frame::new(renderer, size);
+    frame.fill_rectangle(Point::ORIGIN, size, Color::WHITE);
+    frame.draw_svg(Rectangle::with_size(size), &handle);
+    vec![frame.into_geometry()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use renmr::structure::parse;
+
+    #[test]
+    fn hydrogen_collapse_keeps_ids_bond_orders_and_positions() {
+        let m = parse("[H]C(=O)O").unwrap();
+        let positions = [
+            None,
+            Some(Point::new(140., 90.)),
+            Some(Point::new(140., 54.)),
+            Some(Point::new(171., 108.)),
+        ];
+        let (doc, scale) = to_world(&m, &positions);
+        assert_eq!(doc.atoms.len(), 3);
+        assert_eq!(doc.bonds.len(), 2);
+        assert_eq!(doc.bonds[0].order, 2);
+        assert_eq!(doc.atoms[0].explicit_h, 1);
+        assert_eq!(doc.atoms[2].explicit_h, 1);
+        for (atom, site) in m.atoms.iter().zip(positions) {
+            if let Some(p) = site {
+                let drawn = doc.atom(atom.id).unwrap().position;
+                assert!(p.distance(Point::new(drawn.x * scale, drawn.y * scale)) < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn outlined_heteroatom_and_bond_share_the_uncropped_canvas() {
+        let m = parse("CO").unwrap();
+        let positions = [Some(Point::new(100., 85.)), Some(Point::new(136., 85.))];
+        let image = svg(Size::new(300., 150.), &m, &positions);
+        assert!(image.contains(r#"viewBox="0 0 350 175""#));
+        assert!(image.contains("<path d=\"M"));
+        assert!(!image.contains("<text"));
+    }
+}

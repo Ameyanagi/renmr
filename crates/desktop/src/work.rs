@@ -1,0 +1,2778 @@
+mod corrections;
+
+use super::{platform, plot};
+use iced::{Subscription, Task};
+use renmr::{
+    Dataset, Files, Result, case,
+    process::{self, BaselineMethod, Options},
+    spin, structure,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Debug, Clone)]
+pub struct Document {
+    pub name: String,
+    pub mixture: Option<Arc<spin::LibraryFit>>,
+    // The active draft is edited in Workspace. Park it here on a switch.
+    pub(crate) parked: crate::simulation::Draft,
+    pub raw: Arc<Dataset>,
+    pub(crate) can_phase_1d: bool,
+    pub(crate) quality: Option<process::Quality>,
+    pub spectrum: Arc<Dataset>,
+    pub settings: Options,
+    pub difference: Option<String>,
+    pub estimated_phase: Option<[f64; 2]>,
+    pub history: Vec<Options>,
+    pub peaks: Vec<f64>,
+    pub groups: Vec<spin::Multiplet>,
+    pub cross: Vec<process::Peak2D>,
+    pub secondary_start: usize,
+    pub pick_percent: u8,
+    pub area_units: usize,
+    pub area_reference: Option<f64>,
+    pub integral_units: usize,
+    pub regions: Vec<(f64, f64, f64)>,
+    pub view: plot::View,
+    pub analysis: Option<Arc<Analysis>>,
+    pub include: bool,
+}
+impl Document {
+    fn defaults(raw: &Dataset) -> Options {
+        Options {
+            auto_phase: !raw.processed,
+            baseline: !raw.processed,
+            ..Default::default()
+        }
+    }
+    fn new(name: String, raw: Arc<Dataset>, settings: Options) -> Result<Self> {
+        let (spectrum, estimated_phase) = process::process_with_phase(&raw, &settings)?;
+        let spectrum = Arc::new(spectrum);
+        let mixed = settings
+            .mixed_sign
+            .unwrap_or_else(|| process::phase_sensitive(&spectrum));
+        let pick = if mixed {
+            process::signed_peaks
+        } else {
+            process::peaks
+        };
+        let mut peaks: Vec<_> = pick(&spectrum, 0.025)
+            .iter()
+            .take(300)
+            .map(|p| p.ppm)
+            .collect();
+        peaks.sort_unstable_by(|a, b| b.total_cmp(a));
+        let mut doc = Self {
+            groups: spin::multiplets(&spectrum),
+            name,
+            mixture: None,
+            parked: Default::default(),
+            can_phase_1d: raw.axes.len() == 1
+                && (!raw.processed || raw.data.iter().any(|z| z.im != 0.)),
+            quality: process::quality(&spectrum),
+            raw,
+            spectrum,
+            settings,
+            difference: None,
+            estimated_phase,
+            history: Vec::new(),
+            peaks,
+            cross: vec![],
+            secondary_start: 0,
+            pick_percent: 2,
+            area_units: 1,
+            area_reference: None,
+            integral_units: 1,
+            regions: vec![],
+            view: Default::default(),
+            analysis: None,
+            include: false,
+        };
+        doc.repick();
+        Ok(doc)
+    }
+    // Keep all picks, including likely artifacts. Partition once per threshold
+    // change so keyboard navigation, table rows and ring membership agree.
+    fn repick(&mut self) {
+        self.cross = process::peaks_2d(&self.spectrum, f64::from(self.pick_percent) / 100.)
+            .into_iter()
+            .take(500)
+            .collect();
+        self.secondary_start = self.cross.len();
+        if !self.hsqc() {
+            return;
+        }
+        let mut origin_seen = false;
+        let mut secondary = Vec::new();
+        let mut main = Vec::new();
+        for &c in &self.cross {
+            let origin = self.spectrum.solvent.eq_ignore_ascii_case("CDCl3")
+                && c.x_ppm.abs() < 0.05
+                && c.y_ppm.abs() < 0.5;
+            if self.stronger_neighbor(c.x_ppm, c.y_ppm).is_some() || (origin && origin_seen) {
+                secondary.push(c);
+            } else {
+                main.push(c);
+            }
+            origin_seen |= origin;
+        }
+        self.secondary_start = main.len();
+        main.extend(secondary);
+        self.cross = main;
+    }
+    pub fn label(&self) -> String {
+        self.spectrum
+            .axes
+            .iter()
+            .map(|a| {
+                a.nucleus
+                    .replace("13C", "¹³C")
+                    .replace("1H", "¹H")
+                    .replace("15N", "¹⁵N")
+                    .replace("19F", "¹⁹F")
+            })
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Analysis {
+    pub prediction: structure::Prediction,
+    pub fit: spin::Fit,
+    pub initial: spin::System,
+    pub lines: Vec<spin::Line>,
+    pub checks: Result<case::Candidate>,
+}
+impl Analysis {
+    pub fn conflict(&self) -> bool {
+        self.fit.poor_match || self.checks.as_ref().is_ok_and(|c| c.poor_match)
+    }
+}
+impl Document {
+    pub fn integral_scale(&self) -> f64 {
+        self.regions
+            .first()
+            .filter(|(_, _, area)| *area != 0.)
+            .map_or(1., |(_, _, area)| self.integral_units as f64 / area)
+    }
+    pub fn origin(&self, ppm: f64) -> &'static str {
+        if self
+            .carbon_solvent()
+            .is_some_and(|c| (ppm - c).abs() * self.spectrum.axes[0].frequency_mhz < 37.)
+        {
+            "Possible CDCl₃"
+        } else {
+            origin(&self.spectrum, ppm)
+        }
+    }
+    /// L2 residual in a 40 Hz window. Overlap and other compounds contribute too.
+    pub fn local_error(&self, ppm: f64) -> Option<f64> {
+        let fit = &self.analysis.as_ref()?.fit;
+        let a = &self.spectrum.axes[0];
+        let index = |p: f64| (((a.ppm(0) - p) / a.step_ppm()).round() as usize).min(a.points);
+        let radius = 20. / a.frequency_mhz;
+        let range = index(ppm + radius)..index(ppm - radius);
+        let power = self.spectrum.data[range.clone()]
+            .iter()
+            .map(|x| x.re * x.re)
+            .sum::<f64>();
+        (power > 0.)
+            .then(|| (fit.residual[range].iter().map(|x| x * x).sum::<f64>() / power).sqrt())
+    }
+    pub fn applied_phase(&self) -> [f64; 2] {
+        let [p0, p1] = self.estimated_phase.unwrap_or_default();
+        [p0 + self.settings.phase0, p1 + self.settings.phase1]
+    }
+    pub fn acquisition_levels(&self) -> String {
+        format!(
+            "{} scans · gain {}",
+            self.raw
+                .scans
+                .map_or_else(|| "Unknown".into(), |s| s.to_string()),
+            self.raw
+                .receiver_gain
+                .map_or_else(|| "unknown".into(), |g| g.to_string())
+        )
+    }
+    pub fn carbon_height(&self, ppm: f64) -> f64 {
+        let axis = &self.spectrum.axes[0];
+        let height = |p: f64| {
+            self.spectrum.data
+                [(((axis.ppm(0) - p) / axis.step_ppm()).round() as usize).min(axis.points - 1)]
+            .re
+        };
+        let max = self
+            .peaks
+            .iter()
+            .map(|&p| height(p).abs())
+            .fold(f64::MIN_POSITIVE, f64::max);
+        100. * height(ppm) / max
+    }
+    pub fn carbon_solvent(&self) -> Option<f64> {
+        carbon_solvent(&self.spectrum, &self.peaks)
+    }
+    /// Compare like regions. A split pair can straddle the measured center
+    /// without either fitted shift coinciding with a picked transition.
+    pub fn model_h(&self, group: &spin::Multiplet) -> Option<usize> {
+        let fit = &self.analysis.as_ref()?.fit;
+        let [lo, hi] = group.interval_ppm;
+        let mut count = 0;
+        for (site, support) in fit.system.spins.iter().zip(&fit.support) {
+            if (lo..=hi).contains(&site.ppm) {
+                // A partial model count in an unresolved region is misleading.
+                if *support < 0.4 {
+                    return None;
+                }
+                count += site.count;
+            }
+        }
+        (count > 0).then_some(count)
+    }
+    pub fn area_group(&self) -> Option<&spin::Multiplet> {
+        if let Some(p) = self.area_reference {
+            return self.groups.iter().find(|g| g.ppm == p);
+        }
+        self.groups
+            .iter()
+            .filter(|g| g.area > 0. && self.origin(g.ppm) == "Unexplained")
+            .max_by(|a, b| {
+                // Avoid normalizing a whole trace to a visible overlap. Keep
+                // a clean but tiny impurity from outranking a major signal.
+                let weight = |g: &spin::Multiplet| {
+                    if g.additional_lines == 0 && g.label != "m" {
+                        g.area
+                    } else {
+                        g.area * 0.5
+                    }
+                };
+                weight(a).total_cmp(&weight(b))
+            })
+    }
+    /// Conservative display heuristic for possible axial side lobes. Use
+    /// acquisition coordinates, never the screen distance between markers.
+    pub fn stronger_neighbor(&self, x: f64, y: f64) -> Option<(&process::Peak2D, f64)> {
+        if !self.hsqc() {
+            return None;
+        }
+        let apex = self.cross.iter().find(|p| p.x_ppm == x && p.y_ppm == y)?;
+        let axes = &self.spectrum.axes;
+        self.cross
+            .iter()
+            .find(|p| {
+                let dx = (p.x_ppm - x).abs() / axes[0].step_ppm();
+                let dy = (p.y_ppm - y).abs() / axes[1].step_ppm();
+                p.height.abs() >= 10. * apex.height.abs()
+                    && ((dx <= 1. && dy <= 6.)
+                        || (dy <= 1. && dx <= 6. && p.height.signum() != apex.height.signum()))
+            })
+            .map(|p| (p, (p.height / apex.height).abs()))
+    }
+    pub fn shared_carbon_window(&self, y: f64, hsqc: &Document) -> bool {
+        self.spectrum.axes[0].nucleus == "13C"
+            && self
+                .peaks
+                .iter()
+                .filter(|&&p| (p - y).abs() < hsqc.spectrum.axes[1].step_ppm().clamp(0.15, 0.7))
+                .nth(1)
+                .is_some()
+    }
+    pub fn hsqc(&self) -> bool {
+        self.spectrum.axes.len() == 2
+            && self
+                .spectrum
+                .experiment
+                .to_ascii_lowercase()
+                .contains("hsqc")
+            && self.spectrum.axes[0].nucleus == "1H"
+            && self.spectrum.axes[1].nucleus == "13C"
+    }
+    /// Proximity only. A positive remainder over a fitted multiplet may
+    /// also be a separate, overlapping signal.
+    pub fn near_fit(&self, p: f64) -> Option<u64> {
+        let a = self.analysis.as_ref()?;
+        let mhz = self.spectrum.axes[0].frequency_mhz;
+        a.fit
+            .system
+            .spins
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| a.fit.support[*i] >= 0.4 && (s.ppm - p).abs() * mhz <= 22.)
+            .min_by(|(_, a), (_, b)| (a.ppm - p).abs().total_cmp(&(b.ppm - p).abs()))
+            .map(|(i, _)| a.prediction.atom_ids[i][0])
+    }
+    pub fn residual_peaks(&self) -> Vec<(f64, f64)> {
+        let Some(a) = &self.analysis else {
+            return vec![];
+        };
+        let axis = &self.spectrum.axes[0];
+        let mut peaks: Vec<_> = a
+            .fit
+            .unexplained_ppm
+            .iter()
+            .map(|&p| {
+                let i =
+                    (((axis.ppm(0) - p) / axis.step_ppm()).round() as usize).min(axis.points - 1);
+                (p, a.fit.residual[i])
+            })
+            .collect();
+        peaks.sort_by(|a, b| {
+            (self.origin(a.0) != "Unexplained")
+                .cmp(&(self.origin(b.0) != "Unexplained"))
+                .then_with(|| self.near_fit(a.0).cmp(&self.near_fit(b.0)))
+                .then_with(|| b.1.total_cmp(&a.1))
+        });
+        peaks
+    }
+    pub fn site(&self, p: f64) -> Option<u64> {
+        let i = self.spin_at(p)?;
+        Some(self.analysis.as_ref()?.prediction.atom_ids[i][0])
+    }
+    pub fn spin_at(&self, p: f64) -> Option<usize> {
+        let a = self.analysis.as_ref()?;
+        let mhz = self.spectrum.axes[0].frequency_mhz;
+        a.fit
+            .system
+            .spins
+            .iter()
+            .enumerate()
+            .filter(|(i, spin)| a.fit.support[*i] >= 0.4 && (spin.ppm - p).abs() * mhz <= 2.)
+            .min_by(|(_, a), (_, b)| (a.ppm - p).abs().total_cmp(&(b.ppm - p).abs()))
+            .map(|(i, _)| i)
+            .or_else(|| {
+                a.lines
+                    .iter()
+                    .filter(|l| {
+                        (l.ppm - p).abs() * mhz < a.fit.system.linewidth_hz.max(2.)
+                            && a.fit.support[l.spin] >= 0.4
+                    })
+                    .min_by(|a, b| (a.ppm - p).abs().total_cmp(&(b.ppm - p).abs()))
+                    .map(|l| l.spin)
+            })
+    }
+    pub fn initial_signal(&self) -> Option<f64> {
+        self.groups
+            .iter()
+            .find(|g| g.j_hz.is_some())
+            .map(|g| g.ppm)
+            .or_else(|| {
+                self.peaks
+                    .iter()
+                    .copied()
+                    .find(|&p| self.origin(p) == "Unexplained")
+            })
+            .or_else(|| self.peaks.first().copied())
+    }
+    pub fn group(&self, p: f64) -> Option<&spin::Multiplet> {
+        let mhz = self.spectrum.axes[0].frequency_mhz;
+        self.groups
+            .iter()
+            .filter(|g| (g.ppm - p).abs() * mhz <= g.j_hz.map_or(2., |j| 1.6 * j + 1.))
+            .min_by(|a, b| (a.ppm - p).abs().total_cmp(&(b.ppm - p).abs()))
+    }
+}
+pub(crate) fn carbon_solvent(s: &Dataset, peaks: &[f64]) -> Option<f64> {
+    if s.axes[0].nucleus != "13C" || !s.solvent.eq_ignore_ascii_case("CDCl3") {
+        return None;
+    }
+    let a = &s.axes[0];
+    peaks
+        .windows(3)
+        .find(|p| {
+            (p[1] - 77.16).abs() < 0.25
+                && p.windows(2)
+                    .all(|x| ((x[0] - x[1]) * a.frequency_mhz - 32.).abs() < 5.)
+        })
+        .map(|p| p[1])
+}
+pub(crate) fn origin(s: &Dataset, ppm: f64) -> &'static str {
+    if s.axes[0].nucleus == "1H" && s.solvent.eq_ignore_ascii_case("CDCl3") {
+        if s.assumed_tms_ppm
+            .is_some_and(|reference| (ppm - reference).abs() <= s.axes[0].step_ppm())
+        {
+            return "Assumed TMS";
+        }
+        if (ppm - 7.26).abs() < 0.04 {
+            return "Possible CHCl₃";
+        }
+    }
+    "Unexplained"
+}
+#[derive(Clone, Debug)]
+pub struct Rankings {
+    pub evidence: case::Search,
+    pub fits: Vec<(String, Arc<Analysis>)>,
+}
+
+impl Rankings {
+    fn evaluate(
+        query: &str,
+        active: &Dataset,
+        spectra: &[&Dataset],
+        stop: &AtomicBool,
+    ) -> Result<Self> {
+        let mut fits = Vec::new();
+        let evidence = if query.contains('|') {
+            let choices = query.split('|').map(str::trim).collect::<Vec<_>>();
+            if choices.contains(&"") {
+                return Err("Enter a SMILES structure on each side of |".into());
+            }
+            let mut evidence = case::rank(&choices, spectra)?;
+            if let [axis] = active.axes.as_slice()
+                && axis.nucleus.trim_start_matches('^') == "1H"
+            {
+                let comparison =
+                    spin::compare_with_cancel(&choices, active, || stop.load(Ordering::Relaxed))?;
+                evidence.warnings.extend(comparison.warnings);
+                for candidate in comparison.candidates {
+                    let source = candidate.check.smiles;
+                    let checks = evidence
+                        .candidates
+                        .iter()
+                        .find(|c| c.smiles == source)
+                        .cloned()
+                        .ok_or("Missing candidate evidence")?;
+                    let analysis = Analysis {
+                        lines: spin::lines(&candidate.fit.system, axis.frequency_mhz)?,
+                        initial: candidate.prediction.system.clone(),
+                        fit: candidate.fit,
+                        prediction: candidate.prediction,
+                        checks: Ok(checks),
+                    };
+                    fits.push((source, Arc::new(analysis)));
+                }
+            }
+            evidence
+        } else {
+            case::search(query.trim(), spectra)?
+        };
+        Ok(Self { evidence, fits })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Work {
+    Load(Vec<Document>, Vec<String>),
+    Process(Box<Document>, bool),
+    Difference(Box<Document>),
+    Fit(Arc<Analysis>),
+    Search(Rankings),
+    Mixture(Arc<spin::LibraryFit>, Arc<Vec<u8>>),
+    PeakTable(Arc<Vec<renmr::reference::Entry>>),
+    Library(Arc<renmr::shiftdb::Search>),
+}
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Pick(bool),
+    Picked(Result<Files>),
+    Demo,
+    PickLevel(u8),
+    AreaUnits(usize),
+    Normalize(f64),
+    Follow(usize, f64, Option<f64>),
+    Acquisition,
+    Background,
+    BlankScale(String),
+    Phase(usize, f64),
+    PhasePivot(Option<f64>),
+    Estimate2D,
+    BeforeBaseline,
+    SolventReference(f64, f64),
+    Subtract(usize),
+    FidStart,
+    Compare,
+    FocusPair(f64, f64),
+    EditDrawing,
+    Restore,
+    Panel,
+    Sheet(Sheet),
+    Collapse,
+    BackView,
+    Pan,
+    Zoom,
+    Hover(Option<f64>, Option<u64>),
+    OpenMenu(Option<Menu>),
+    ApplyStructure,
+    ClearStructure,
+    Reference(String),
+    SolventFilter(String),
+    ClearMixture,
+    SeeComponent(usize),
+    SeeDifference(f64),
+    RefitMixture,
+    PickReferenceFile,
+    ReferenceFile(Result<Files>),
+    SetReference,
+    CompareMode(bool),
+    Choice(usize, String),
+    AddChoice,
+    Overlay(usize),
+    Step(i32),
+    Escape,
+    Shortcut(iced::keyboard::Key, iced::keyboard::Modifiers),
+
+    Switch(usize),
+    Tab(Tab),
+    Plot(plot::Action),
+    Locate(plot::Action),
+    Gain(f32),
+    Integration,
+    Clear,
+    UndoRegion,
+    Units(usize),
+    UndoReference,
+    Inspect(f64),
+    ShowPeaks,
+    ShowResidual,
+    Simulation,
+    FitOffset(u8),
+    EditStart(crate::SimulationField, String),
+    ResetStart,
+    EditModel,
+    SplitSite(usize),
+    JoinSite(usize),
+    RemoveCoupling(usize),
+    ChoosePartner(Option<usize>),
+    AddCoupling(usize, usize),
+    ResetModel,
+    Parameter(usize, String),
+    Toggle(usize),
+    BaselineMethod(BaselineMethod),
+    BaselineAnchors(usize),
+    DiscardProcessing,
+    Apply(bool),
+    Undo,
+    Input(String),
+    Paste,
+    Pasted(Result<String>),
+    Atom(u64),
+    Pin(usize),
+    Formula(String),
+    Search,
+    Include(usize),
+    Candidate(String),
+    Fit,
+    Cancel,
+    Finished(u64, Result<Work>),
+    Export(bool),
+    Saved(Result<String>),
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Tab {
+    #[default]
+    Structure,
+    Process,
+    Search,
+    Edit,
+    Reference,
+    Experiments,
+    Help,
+    Review,
+    Mixture,
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Menu {
+    Open,
+    Export,
+    Switcher,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Sheet {
+    #[default]
+    Signals,
+    Peaks,
+    Assignments,
+    Residual,
+    Simulation,
+    Integrals,
+}
+
+struct Snapshot {
+    source: String,
+    active: usize,
+    documents: Vec<Document>,
+    draft: crate::simulation::Draft,
+    spin_library: Option<Arc<Vec<u8>>>,
+    results: Option<Rankings>,
+    sheet: Sheet,
+    query: String,
+    choices: Vec<String>,
+    compare: bool,
+}
+
+#[derive(Default)]
+pub struct Workspace {
+    pub docs: Vec<Document>,
+    pub active: usize,
+    pub demo: bool,
+    pub acquisition: bool,
+    pub background: bool,
+    pub blank_scale: String,
+    pub fid_start: bool,
+    pub phase_preview: Option<Vec<f64>>,
+    pub(crate) preview_before_baseline: bool,
+    pub(crate) phase_pivot: Option<f64>,
+    last_zoom: Option<iced::time::Instant>,
+    pub embedded: bool,
+    pub sheet: Sheet,
+    pub sheet_hidden: bool,
+    pub closed: bool,
+    pub pan: bool,
+    pub hover: Option<(f64, Option<u64>)>,
+    pub hover_atom: Option<u64>,
+    pub menu: Option<Menu>,
+    pub draft: String,
+    pub reference: String,
+    pub solvent_filter: String,
+    pub peak_table: Arc<Vec<renmr::reference::Entry>>,
+    pub component: Option<usize>,
+    pub spin_library: Option<Arc<Vec<u8>>>,
+    pub library_hits: Option<Arc<renmr::shiftdb::Search>>,
+    pub compare: bool,
+    pub choices: Vec<String>,
+    pub overlay: Option<usize>,
+    snapshots: Vec<Snapshot>,
+    zooms: Vec<plot::View>,
+    pub tab: Tab,
+    pub selected: Option<f64>,
+    pub indirect_selected: Option<f64>,
+    pub atom: Option<u64>,
+    pub molecule: Option<structure::Molecule>,
+    pub source: String,
+    pub formula: String,
+    pub results: Option<Rankings>,
+    pub params: [String; 7],
+    pub opts: Options,
+    pub integrate: bool,
+    pub hide_labels: bool,
+    pub hide_residual: bool,
+    pub hide_simulation: bool,
+    /// Vertical separation of the fitted and measured baselines, in percent of trace height.
+    pub fit_offset: u8,
+    pub(crate) simulation: crate::simulation::Draft,
+    pub busy: Option<&'static str>,
+    pub status: String,
+    pub errors: Vec<String>,
+    pub cache: iced::widget::canvas::Cache,
+    job: u64,
+    pending: Files,
+    stop: Arc<AtomicBool>,
+}
+fn example() -> Result<Document> {
+    let raw = renmr::read(&[
+        (
+            "acqus",
+            include_bytes!("../../../fixtures/bmse000944/nmr/set01/1H/acqus"),
+        ),
+        (
+            "fid",
+            include_bytes!("../../../fixtures/bmse000944/nmr/set01/1H/fid"),
+        ),
+    ])?;
+    Document::new(
+        "Ethyl acetoacetate".into(),
+        Arc::new(raw),
+        Options::default(),
+    )
+}
+fn example_set() -> Result<Vec<Document>> {
+    let mut h = example()?;
+    // Explicit calibration for this teaching example only, never inferred from a proposed structure.
+    h.area_units = 3;
+    h.name = "Ethyl acetoacetate/¹H".into();
+    let carbon = renmr::read(&[
+        (
+            "acqus",
+            include_bytes!("../../../fixtures/bmse000944/nmr/set01/13C/acqus"),
+        ),
+        (
+            "fid",
+            include_bytes!("../../../fixtures/bmse000944/nmr/set01/13C/fid"),
+        ),
+    ])?;
+    let hsqc = renmr::read(&[
+        (
+            "acqus",
+            include_bytes!("../../../fixtures/bmse000944/nmr/set01/1H_13C_HSQC/acqus"),
+        ),
+        (
+            "acqu2s",
+            include_bytes!("../../../fixtures/bmse000944/nmr/set01/1H_13C_HSQC/acqu2s"),
+        ),
+        (
+            "ser",
+            include_bytes!("../../../fixtures/bmse000944/nmr/set01/1H_13C_HSQC/ser"),
+        ),
+    ])?;
+    Ok(vec![
+        h,
+        Document::new(
+            "Ethyl acetoacetate/¹³C".into(),
+            Arc::new(carbon),
+            Options::default(),
+        )?,
+        Document::new(
+            "Ethyl acetoacetate/HSQC".into(),
+            Arc::new(hsqc),
+            Options {
+                signed_2d: true,
+                phase0: -90.,
+                ..Default::default()
+            },
+        )?,
+    ])
+}
+fn prepare(files: Files) -> Result<Work> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let imported = if files.iter().all(|(_, b)| b.is_empty()) {
+        files
+            .into_iter()
+            .flat_map(|(p, _)| {
+                renmr::open_all(std::path::Path::new(&p)).unwrap_or_else(|e| vec![(p, Err(e))])
+            })
+            .collect()
+    } else {
+        renmr::import(&files)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let imported = renmr::import(&files);
+    let mut docs = vec![];
+    let mut errors = vec![];
+    for (name, d) in imported {
+        let name = if name.is_empty() {
+            "Acquisition".to_owned()
+        } else {
+            name
+        };
+        match d.and_then(|raw| {
+            let settings = Document::defaults(&raw);
+            Document::new(name.clone(), Arc::new(raw), settings)
+        }) {
+            Ok(doc) => docs.push(doc),
+            Err(e) => errors.push(format!("{name} · {e}")),
+        }
+    }
+    if docs.is_empty() {
+        return Err(if errors.is_empty() {
+            "No supported NMR experiments found".into()
+        } else {
+            errors.join("\n")
+        });
+    }
+    Ok(Work::Load(docs, errors))
+}
+pub(crate) fn reference_tolerance(nucleus: &str) -> f64 {
+    if nucleus == "1H" { 0.04 } else { 0.5 }
+}
+
+pub(crate) fn snr_label(snr: f64) -> String {
+    if snr.is_infinite() {
+        "No measurable noise".into()
+    } else if snr >= 100_000. {
+        format!("{snr:.1e}")
+    } else {
+        format!("{snr:.1}")
+    }
+}
+
+pub(crate) fn baseline_name(method: BaselineMethod) -> &'static str {
+    match method {
+        BaselineMethod::Robust => "Robust",
+        BaselineMethod::Asls => "AsLS",
+        BaselineMethod::Arpls => "arPLS",
+    }
+}
+
+impl Workspace {
+    pub fn boot() -> (Self, Task<Msg>) {
+        let mut w = Self::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let files: Files = std::env::args()
+                .skip(1)
+                .filter(|p| !p.starts_with('-'))
+                .map(|s| (s, vec![]))
+                .collect();
+            if !files.is_empty() {
+                let task = w.update(Msg::Picked(Ok(files)));
+                return (w, task);
+            }
+        }
+        let task = w.update(Msg::Demo);
+        (w, task)
+    }
+    pub fn subscription(&self) -> Subscription<Msg> {
+        let keys =
+            iced::event::listen_with(|event, status, _| match event {
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key, modifiers, ..
+                }) if status == iced::event::Status::Ignored => Some(Msg::Shortcut(key, modifiers)),
+                _ => None,
+            });
+        #[cfg(target_arch = "wasm32")]
+        let drops = platform::drops().map(Msg::Picked);
+        #[cfg(not(target_arch = "wasm32"))]
+        let drops = iced::event::listen_with(|event, _, _| match event {
+            iced::Event::Window(iced::window::Event::FileDropped(path)) => Some(Msg::Picked(Ok(
+                vec![(path.to_string_lossy().to_string(), vec![])],
+            ))),
+            _ => None,
+        });
+        Subscription::batch([keys, drops])
+    }
+    pub fn previous_fit_error(&self) -> Option<f64> {
+        let last = self.snapshots.last()?;
+        let d = self.docs.get(self.active)?;
+        let old = last.documents.get(self.active)?;
+        let a = d.analysis.as_ref()?;
+        let b = old.analysis.as_ref()?;
+        (last.active == self.active
+            && Arc::ptr_eq(&d.spectrum, &old.spectrum)
+            && a.fit.evaluations != 0
+            && !Arc::ptr_eq(a, b)
+            && (a.fit.relative_error - b.fit.relative_error).abs() >= 0.0005)
+            .then_some(b.fit.relative_error)
+    }
+    pub fn can_restore(&self) -> bool {
+        !self.snapshots.is_empty()
+    }
+    pub fn can_back(&self) -> bool {
+        !self.zooms.is_empty()
+    }
+    fn checkpoint(&mut self) {
+        if self.docs.is_empty() {
+            return;
+        }
+        // Buffers and fitted traces are shared through Arc. Avoid retaining a long
+        // processing history of full 2D matrices in memory.
+        let limit = if self.docs.iter().any(|d| d.spectrum.axes.len() == 2) {
+            3
+        } else {
+            12
+        };
+        if self.snapshots.len() >= limit {
+            self.snapshots.remove(0);
+        }
+        self.snapshots.push(Snapshot {
+            source: self.source.clone(),
+            active: self.active,
+            documents: self.docs.clone(),
+            draft: self.simulation.clone(),
+            spin_library: self.spin_library.clone(),
+            results: self.results.clone(),
+            sheet: self.sheet,
+            query: self.formula.clone(),
+            choices: self.choices.clone(),
+            compare: self.compare,
+        });
+    }
+    pub fn replace_structure(&mut self, source: String) {
+        if source != self.source {
+            self.checkpoint();
+            self.set_structure(source);
+            self.sheet = Sheet::Signals;
+        }
+        self.tab = Tab::Structure;
+    }
+    fn change_view(&mut self, v: plot::View) {
+        let now = iced::time::Instant::now();
+        let prev = self.docs[self.active].view;
+        if v.x == prev.x && v.y == prev.y && v.gain == prev.gain {
+            return;
+        }
+        let full = v.x == [0., 1.] && v.y == [0., 1.] && v.gain == 1.;
+        if full
+            || self
+                .last_zoom
+                .is_none_or(|t| now.duration_since(t).as_millis() > 250)
+        {
+            if self.zooms.len() >= 60 {
+                self.zooms.remove(0);
+            }
+            self.zooms.push(prev);
+        }
+        self.last_zoom = (!full).then_some(now);
+        self.docs[self.active].view = v;
+        self.cache.clear();
+    }
+    pub fn focus(&self) -> Option<f64> {
+        self.hover.map(|(p, _)| p).or(self.selected)
+    }
+    pub fn focused_atom(&self) -> Option<u64> {
+        self.hover_atom
+            .or_else(|| self.hover.map_or(self.atom, |(_, id)| id))
+    }
+    /// One unambiguous picked coordinate on the matching axis, never inferred
+    /// from a filename. Show both coordinates so the user can check the link.
+    pub fn correlation(&self, d: &Document, x: f64) -> Option<(usize, &process::Peak2D)> {
+        let nuc = d.spectrum.axes[0].nucleus.as_str();
+        if d.spectrum.axes.len() != 1 || !matches!(nuc, "1H" | "13C") {
+            return None;
+        }
+        let mut hits = self
+            .docs
+            .iter()
+            .enumerate()
+            .filter(|(_, doc)| (self.demo || doc.include) && doc.hsqc())
+            .flat_map(|(i, doc)| {
+                doc.cross
+                    .iter()
+                    .filter(move |c| {
+                        if nuc == "13C" {
+                            (c.y_ppm - x).abs() < doc.spectrum.axes[1].step_ppm().clamp(0.15, 0.7)
+                        } else {
+                            (c.x_ppm - x).abs() < 0.015
+                        }
+                    })
+                    .filter(move |c| doc.stronger_neighbor(c.x_ppm, c.y_ppm).is_none())
+                    .map(move |p| (i, p))
+            });
+        let hit = hits.next()?;
+        hits.next().is_none().then_some(hit)
+    }
+    pub fn component_hint(&self, d: &Document) -> Option<String> {
+        if d.spectrum.axes[0].nucleus != "1H" || d.spectrum.axes.len() != 1 {
+            return None;
+        }
+        let mut positions = Vec::new();
+        for (ppm, _) in d.residual_peaks() {
+            if d.origin(ppm) == "Unexplained"
+                && d.near_fit(ppm).is_none()
+                && let Some((i, c)) = self.correlation(d, ppm)
+                && !positions.iter().any(|&(_, j, x)| i == j && x == c.x_ppm)
+            {
+                positions.push((ppm, i, c.x_ppm));
+            }
+        }
+        (positions.len() >= 2).then(|| {
+            format!(
+                "Extra HSQC links at {:.3} and {:.3} ppm · check for another form or component.",
+                positions[0].0, positions[1].0
+            )
+        })
+    }
+    pub fn nearby_residual(&self, d: &Document, x: f64) -> Option<f64> {
+        if !d.hsqc() {
+            return None;
+        }
+        self.docs
+            .iter()
+            .filter(|doc| (doc.include || self.demo) && doc.spectrum.axes[0].nucleus == "1H")
+            .filter_map(|doc| doc.analysis.as_ref())
+            .flat_map(|a| a.fit.unexplained_ppm.iter().copied())
+            .filter(|&p| (x - p).abs() < 0.015)
+            .min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs()))
+    }
+    pub fn nearby_1d(&self, d: &Document, x: f64, y: f64) -> Vec<(usize, f64)> {
+        if !d.hsqc() {
+            return vec![];
+        }
+        self.docs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| (s.include || self.demo) && s.spectrum.axes.len() == 1)
+            .flat_map(|(i, s)| {
+                let axis = &s.spectrum.axes[0];
+                if axis.nucleus == "13C" {
+                    // A single indirect bin can cover several carbon peaks.
+                    // Keep every alternative, even if the weakest is closest.
+                    let tol = d.spectrum.axes[1].step_ppm().clamp(0.15, 0.7);
+                    return s
+                        .peaks
+                        .iter()
+                        .copied()
+                        .filter(|p| (p - y).abs() < tol)
+                        .map(|p| (i, p))
+                        .collect::<Vec<_>>();
+                }
+                if axis.nucleus != "1H" {
+                    return vec![];
+                }
+                let ppm = s
+                    .peaks
+                    .iter()
+                    .copied()
+                    .filter(|p| (p - x).abs() < 0.015)
+                    .min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs()))
+                    .or_else(|| {
+                        process::peaks(&s.spectrum, 0.005)
+                            .into_iter()
+                            .find(|p| (p.ppm - x).abs() < 0.015)
+                            .map(|p| p.ppm)
+                    });
+                ppm.into_iter().map(|p| (i, p)).collect()
+            })
+            .collect()
+    }
+    // Only link explicitly included spectra or the bundled matched set. A
+    // crowded proton coordinate cannot identify a unique carbon.
+    pub fn linked_site(&self, d: &Document, x: f64, y: Option<f64>) -> Option<u64> {
+        if d.analysis.is_some() {
+            return d.site(x);
+        }
+        let selected = |s: &&Document| self.demo || s.include;
+        let h = if let Some(y) = y
+            && d.hsqc()
+        {
+            if d.stronger_neighbor(x, y).is_some() {
+                return None;
+            }
+            x
+        } else if d.spectrum.axes.len() == 1 && d.spectrum.axes[0].nucleus == "13C" {
+            let (i, c) = self.correlation(d, x)?;
+            if d.shared_carbon_window(c.y_ppm, &self.docs[i]) {
+                return None;
+            }
+            c.x_ppm
+        } else {
+            return None;
+        };
+        let mut hits = self
+            .docs
+            .iter()
+            .filter(selected)
+            .filter(|doc| doc.spectrum.axes[0].nucleus == "1H")
+            .filter_map(|doc| doc.analysis.as_ref())
+            .flat_map(|a| {
+                a.fit
+                    .system
+                    .spins
+                    .iter()
+                    .enumerate()
+                    .filter(move |(i, s)| a.fit.support[*i] >= 0.4 && (h - s.ppm).abs() < 0.015)
+                    .map(|(i, _)| a.prediction.atom_ids[i][0])
+            });
+        let id = hits.next()?;
+        hits.next().is_none().then_some(id)
+    }
+    fn linked_pair(&self, id: u64) -> Option<(f64, f64)> {
+        let d = self.docs.get(self.active)?;
+        let mut matching = d
+            .cross
+            .iter()
+            .filter(|p| self.linked_site(d, p.x_ppm, Some(p.y_ppm)) == Some(id));
+        let p = matching.next()?;
+        if matching.next().is_none() {
+            return Some((p.x_ppm, p.y_ppm));
+        }
+        // When several adjacent picks share F2, keep the atom linked only
+        // if a unique pick is also supported by the measured carbon axis.
+        let mut joint = d.cross.iter().filter(|c| {
+            self.linked_site(d, c.x_ppm, Some(c.y_ppm)) == Some(id)
+                && self
+                    .nearby_1d(d, c.x_ppm, c.y_ppm)
+                    .iter()
+                    .any(|(i, _)| self.docs[*i].spectrum.axes[0].nucleus == "13C")
+        });
+        let c = joint.next()?;
+        joint.next().is_none().then_some((c.x_ppm, c.y_ppm))
+    }
+    fn position(&self, id: u64) -> Option<f64> {
+        let d = self.docs.get(self.active)?;
+        if let Some(f) = &d.analysis {
+            let mut sites = f
+                .prediction
+                .atom_ids
+                .iter()
+                .enumerate()
+                .filter(|(_, ids)| ids[0] == id);
+            let (i, _) = sites.next()?;
+            if sites.next().is_some() {
+                return self.selected.filter(|&p| d.site(p) == Some(id));
+            }
+            Some(f.fit.system.spins[i].ppm)
+        } else if d.spectrum.axes.len() == 1 {
+            if let Some(p) = d
+                .peaks
+                .iter()
+                .find(|&&p| self.linked_site(d, p, None) == Some(id))
+            {
+                return Some(*p);
+            }
+            let p = self
+                .molecule
+                .as_ref()?
+                .predict(&d.spectrum.axes[0].nucleus)
+                .ok()?;
+            Some(p.system.spins[p.spin_for_atom(id)?].ppm)
+        } else {
+            None
+        }
+    }
+    pub fn set_structure(&mut self, source: String) {
+        self.cancel();
+        self.simulation = Default::default();
+        self.source = source;
+        self.hover = None;
+        self.hover_atom = None;
+        self.selected = self
+            .docs
+            .get(self.active)
+            .and_then(Document::initial_signal);
+        self.indirect_selected = None;
+        self.status.clear();
+        self.molecule = None;
+        self.atom = None;
+        for d in &mut self.docs {
+            d.analysis = None;
+            d.parked = Default::default();
+        }
+        self.cache.clear();
+        if !self.source.trim().is_empty() {
+            match structure::parse(&self.source) {
+                Ok(mut m) => {
+                    crate::molecule::prepare(&mut m);
+                    self.molecule = Some(m);
+                    self.status.clear()
+                }
+                Err(e) => self.status = e,
+            }
+        }
+    }
+    pub fn select(&mut self, i: usize) {
+        self.cancel();
+        if self.active != i {
+            if let Some(old) = self.docs.get_mut(self.active) {
+                old.parked = std::mem::take(&mut self.simulation);
+            }
+            self.results = None;
+        }
+        self.simulation = std::mem::take(&mut self.docs[i].parked);
+        self.active = i;
+        self.background = false;
+        self.blank_scale = "1".into();
+        self.fid_start = false;
+        self.phase_preview = None;
+        self.phase_pivot = None;
+        self.component = None;
+        if self.tab == Tab::Mixture {
+            self.tab = Tab::Structure;
+        }
+        self.reference.clear();
+        self.solvent_filter = self.docs[i].spectrum.solvent.clone();
+        self.library_hits = None;
+        self.pan = false;
+        self.zooms.clear();
+        self.last_zoom = None;
+        self.overlay = None;
+        self.sheet = if self.docs[i].mixture.is_some()
+            || self.simulation.model.is_some()
+            || !self.simulation.edits.is_empty()
+        {
+            Sheet::Simulation
+        } else if self.docs[i].analysis.is_some() {
+            Sheet::Assignments
+        } else {
+            Sheet::Signals
+        };
+        self.status.clear();
+        let d = &self.docs[i];
+        self.opts = d.settings.clone();
+        self.params = self.processing_fields(d);
+        self.atom = None;
+        self.hover = None;
+        self.hover_atom = None;
+        self.selected = self
+            .docs
+            .get(self.active)
+            .and_then(Document::initial_signal);
+        self.indirect_selected = None;
+        if let Some(c) = d.cross.first() {
+            self.selected = Some(c.x_ppm);
+            self.indirect_selected = Some(c.y_ppm);
+        }
+        self.atom = self
+            .selected
+            .and_then(|p| self.linked_site(d, p, self.indirect_selected));
+        self.integrate = false;
+        self.cache.clear();
+    }
+    fn cancel(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.job += 1;
+        self.busy = None;
+        self.pending.clear();
+    }
+    fn run(
+        &mut self,
+        title: &'static str,
+        job: impl FnOnce(Arc<AtomicBool>) -> Result<Work> + Send + 'static,
+    ) -> Task<Msg> {
+        self.cancel();
+        self.status.clear();
+        self.busy = Some(title);
+        self.stop = Arc::new(AtomicBool::new(false));
+        let stop = self.stop.clone();
+        let id = self.job;
+        Task::perform(async move { job(stop) }, move |r| Msg::Finished(id, r))
+    }
+    fn spectra(&self) -> Vec<Arc<Dataset>> {
+        self.docs
+            .iter()
+            .enumerate()
+            .filter(|(i, d)| *i == self.active || d.include)
+            .map(|(_, d)| d.spectrum.clone())
+            .collect()
+    }
+    fn reveal_row(&self) -> Task<Msg> {
+        use iced::widget::operation::{AbsoluteOffset, scroll_to};
+        let d = &self.docs[self.active];
+        let row = if d.spectrum.axes.len() == 2 {
+            d.cross
+                .iter()
+                .position(|p| {
+                    Some(p.x_ppm) == self.selected && Some(p.y_ppm) == self.indirect_selected
+                })
+                .map(|i| i + usize::from(i >= d.secondary_start))
+        } else {
+            match self.sheet {
+                Sheet::Signals if !d.groups.is_empty() => {
+                    d.groups.iter().position(|g| Some(g.ppm) == self.selected)
+                }
+                Sheet::Signals | Sheet::Peaks => d
+                    .peaks
+                    .iter()
+                    .filter(|&&p| d.origin(p) != "Possible CDCl₃" || Some(p) == d.carbon_solvent())
+                    .position(|&p| Some(p) == self.selected),
+                Sheet::Assignments => self.selected.and_then(|p| d.spin_at(p)),
+                Sheet::Residual => d
+                    .residual_peaks()
+                    .iter()
+                    .position(|p| Some(p.0) == self.selected),
+                Sheet::Integrals => d
+                    .regions
+                    .iter()
+                    .position(|(a, b, _)| Some((a + b) * 0.5) == self.selected),
+                Sheet::Simulation => None,
+            }
+        };
+        let Some(row) = row else {
+            return Task::none();
+        };
+        scroll_to(
+            "results-list",
+            AbsoluteOffset {
+                x: 0.,
+                y: (row.saturating_sub(2) * 31) as f32,
+            },
+        )
+    }
+    pub fn update(&mut self, msg: Msg) -> Task<Msg> {
+        if !matches!(
+            msg,
+            Msg::OpenMenu(_)
+                | Msg::Hover(..)
+                | Msg::Plot(plot::Action::Hover(_))
+                | Msg::Shortcut(..)
+                | Msg::Escape
+        ) {
+            self.menu = None;
+        }
+        match msg {
+            Msg::Shortcut(key, mods) => {
+                use iced::keyboard::{Key, key::Named};
+                if matches!(key, Key::Named(Named::Escape)) {
+                    return self.update(Msg::Escape);
+                }
+                if let Key::Character(ref k) = key
+                    && mods.command()
+                    && k.eq_ignore_ascii_case("o")
+                {
+                    return self.update(Msg::Pick(mods.shift()));
+                }
+                if self.docs.is_empty() {
+                    return Task::none();
+                }
+                let action = match key.as_ref() {
+                    Key::Character(k) if mods.command() => match k.to_ascii_lowercase().as_str() {
+                        "z" => Msg::Restore,
+                        "v" => Msg::Paste,
+                        "s" => Msg::Export(true),
+                        "b" => Msg::Panel,
+                        "enter" => Msg::Fit,
+                        _ => return Task::none(),
+                    },
+                    Key::Named(Named::Enter) if mods.command() => Msg::Fit,
+                    Key::Named(Named::ArrowDown) => Msg::Step(1),
+                    Key::Named(Named::ArrowUp) => Msg::Step(-1),
+                    Key::Character(k) if !mods.alt() => match k.to_ascii_lowercase().as_str() {
+                        "z" => Msg::Zoom,
+                        "h" => Msg::Pan,
+                        "i" => Msg::Integration,
+                        "f" => Msg::Plot(plot::Action::View(Default::default())),
+                        "p" | "k" => Msg::Sheet(Sheet::Peaks),
+                        "j" => Msg::Sheet(Sheet::Signals),
+                        "a" => Msg::Tab(Tab::Structure),
+                        "b" => Msg::Tab(Tab::Process),
+                        "r" => Msg::Tab(Tab::Reference),
+                        "?" => Msg::Tab(Tab::Help),
+                        "/" if mods.shift() => Msg::Tab(Tab::Help),
+                        "[" => Msg::Gain(1. / 1.4),
+                        "]" => Msg::Gain(1.4),
+                        "," => Msg::BackView,
+                        _ => return Task::none(),
+                    },
+                    _ => return Task::none(),
+                };
+                return self.update(action);
+            }
+            Msg::Escape => {
+                if self.menu.take().is_some() {
+                    return Task::none();
+                }
+                if self.busy.is_some() {
+                    return self.update(Msg::Cancel);
+                }
+                if self.pan || self.integrate {
+                    return self.update(Msg::Zoom);
+                }
+                self.tab = Tab::Structure;
+                self.phase_preview = None;
+                self.cache.clear();
+                self.status.clear();
+            }
+            Msg::EditDrawing => {}
+            Msg::OpenMenu(m) => self.menu = if self.menu == m { None } else { m },
+            Msg::Panel => self.closed = !self.closed,
+            Msg::Collapse => self.sheet_hidden = !self.sheet_hidden,
+            Msg::Sheet(sheet) => {
+                if self.docs[self.active].spectrum.axes.len() == 2 {
+                    return Task::none();
+                }
+                let sheet = if sheet == Sheet::Peaks && self.docs[self.active].groups.is_empty() {
+                    Sheet::Signals
+                } else {
+                    sheet
+                };
+                if sheet == Sheet::Simulation && self.docs[self.active].mixture.is_some() {
+                    self.tab = Tab::Mixture;
+                    self.phase_preview = None;
+                } else if self.tab == Tab::Mixture {
+                    self.tab = Tab::Structure;
+                }
+                self.sheet = sheet;
+                self.sheet_hidden = false;
+                self.hover = None;
+                self.cache.clear();
+            }
+            Msg::Overlay(i) => {
+                self.overlay = if self.overlay == Some(i) {
+                    None
+                } else {
+                    Some(i)
+                };
+                self.cache.clear();
+            }
+            Msg::Zoom => {
+                self.integrate = false;
+                self.pan = false;
+            }
+            Msg::Pan => {
+                self.integrate = false;
+                self.pan = true;
+            }
+            Msg::BackView => {
+                self.last_zoom = None;
+                if let Some(v) = self.zooms.pop() {
+                    self.docs[self.active].view = v;
+                    self.cache.clear();
+                }
+            }
+            Msg::Restore => {
+                if let Some(s) = self.snapshots.pop() {
+                    self.cancel();
+                    let undo_difference = self.docs.len() > s.documents.len()
+                        && self.docs[self.active].difference.is_some();
+                    let old_scale = self.blank_scale.clone();
+                    self.set_structure(s.source);
+                    self.docs = s.documents;
+                    self.active = s.active;
+                    self.select(s.active);
+                    self.sheet = s.sheet;
+                    self.simulation = s.draft;
+                    self.spin_library = s.spin_library;
+                    if undo_difference {
+                        self.tab = Tab::Process;
+                        self.background = true;
+                        self.blank_scale = old_scale;
+                    }
+                    self.results = s.results;
+                    self.formula = s.query;
+                    self.choices = s.choices;
+                    self.compare = s.compare;
+                    if self.tab != Tab::Process {
+                        self.tab = Tab::Structure;
+                    }
+                    if self.docs[self.active].mixture.is_some() && self.sheet == Sheet::Simulation {
+                        self.tab = Tab::Mixture;
+                    }
+                    self.status = "Previous analysis restored".into();
+                }
+            }
+            Msg::Hover(p, id) => {
+                self.hover_atom = id;
+                self.hover = p.or_else(|| self.position(id?)).map(|ppm| {
+                    (
+                        ppm,
+                        id.or_else(|| self.linked_site(&self.docs[self.active], ppm, None)),
+                    )
+                });
+                self.cache.clear();
+            }
+            Msg::Step(delta) => {
+                let d = &self.docs[self.active];
+                if !d.cross.is_empty() {
+                    let i = d
+                        .cross
+                        .iter()
+                        .position(|c| {
+                            Some(c.x_ppm) == self.selected
+                                && Some(c.y_ppm) == self.indirect_selected
+                        })
+                        .map_or(0, |i| {
+                            (i as i32 + delta).rem_euclid(d.cross.len() as i32) as usize
+                        });
+                    let c = &d.cross[i];
+                    let _ = self.update(Msg::Plot(plot::Action::CrossPeak(c.x_ppm, c.y_ppm)));
+                    return self.reveal_row();
+                }
+                if self.sheet == Sheet::Assignments
+                    && d.analysis.is_none()
+                    && let Some(m) = &self.molecule
+                    && let Ok(pred) = m.predict(&d.spectrum.axes[0].nucleus)
+                    && !pred.atom_ids.is_empty()
+                {
+                    let i = pred
+                        .atom_ids
+                        .iter()
+                        .position(|ids| Some(ids[0]) == self.atom)
+                        .map_or(0, |i| {
+                            (i as i32 + delta).rem_euclid(pred.atom_ids.len() as i32) as usize
+                        });
+                    return self.update(Msg::Atom(pred.atom_ids[i][0]));
+                }
+                let locations: Vec<_> = match self.sheet {
+                    Sheet::Signals if !d.groups.is_empty() => {
+                        d.groups.iter().map(|g| g.ppm).collect()
+                    }
+                    Sheet::Assignments => d
+                        .analysis
+                        .iter()
+                        .flat_map(|a| a.fit.system.spins.iter().map(|s| s.ppm))
+                        .collect(),
+                    Sheet::Residual => d.residual_peaks().into_iter().map(|p| p.0).collect(),
+                    Sheet::Integrals => d.regions.iter().map(|(a, b, _)| (a + b) * 0.5).collect(),
+                    _ => d
+                        .peaks
+                        .iter()
+                        .copied()
+                        .filter(|&p| {
+                            d.origin(p) != "Possible CDCl₃" || Some(p) == d.carbon_solvent()
+                        })
+                        .collect(),
+                };
+                if !locations.is_empty() {
+                    let i = locations
+                        .iter()
+                        .position(|&p| Some(p) == self.selected)
+                        .map_or(0, |i| {
+                            (i as i32 + delta).rem_euclid(locations.len() as i32) as usize
+                        });
+                    let _ = self.update(Msg::Plot(plot::Action::Select(locations[i])));
+                    return self.reveal_row();
+                }
+            }
+            Msg::Reference(s) => self.reference = s,
+            Msg::SolventFilter(s) => self.solvent_filter = s,
+            Msg::SeeComponent(i) => {
+                if self.component == Some(i) {
+                    self.component = None;
+                    self.cache.clear();
+                } else if let Some(peak) = self.docs[self.active]
+                    .mixture
+                    .as_ref()
+                    .and_then(|m| m.fit.components.get(i))
+                    .and_then(|c| c.trace.as_ref())
+                    .and_then(|t| {
+                        t.iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1.total_cmp(b.1))
+                            .map(|(j, _)| j)
+                    })
+                {
+                    self.hide_simulation = false;
+                    self.component = Some(i);
+                    self.tab = Tab::Mixture;
+                    self.phase_preview = None;
+                    return self.update(Msg::Inspect(
+                        self.docs[self.active].spectrum.axes[0].ppm(peak),
+                    ));
+                }
+            }
+            Msg::SeeDifference(ppm) => {
+                self.component = None;
+                self.hide_residual = false;
+                self.hide_simulation = false;
+                return self.update(Msg::Inspect(ppm));
+            }
+            Msg::RefitMixture => {
+                if let Some(bytes) = self.spin_library.clone() {
+                    let spectrum = self.docs[self.active].spectrum.clone();
+                    return self.run("Refitting reference mixture", move |_| {
+                        let fit = spin::fit_library(bytes.as_slice(), &spectrum)?;
+                        Ok(Work::Mixture(Arc::new(fit), bytes))
+                    });
+                }
+            }
+            Msg::ClearMixture => {
+                self.docs[self.active].mixture = None;
+                self.component = None;
+                self.status.clear();
+                if self.tab == Tab::Mixture {
+                    self.tab = Tab::Structure
+                }
+                self.cache.clear();
+            }
+            Msg::PickReferenceFile => {
+                return Task::perform(platform::pick(false), Msg::ReferenceFile);
+            }
+            Msg::ReferenceFile(Err(e)) => self.status = e,
+            Msg::ReferenceFile(Ok(mut files)) => {
+                if files.is_empty() || self.docs.is_empty() {
+                    return Task::none();
+                }
+                if files.len() != 1 {
+                    self.status =
+                        "Select one local spin library (.json), peak table (.tsv) or nmrshiftdb2 export (.sd or .sdf)"
+                            .into();
+                    return Task::none();
+                }
+                let (path, bytes) = files.pop().unwrap();
+                let ext = path
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if !matches!(ext.as_str(), "sd" | "sdf" | "tsv" | "json") {
+                    self.status =
+                        "Use a .json spin library, .tsv peak table or nmrshiftdb2 .sd export with spectra".into();
+                    return Task::none();
+                }
+                let d = &self.docs[self.active];
+                let nucleus = d.spectrum.axes[0].nucleus.clone();
+                let observed: Vec<_> = if nucleus == "1H" && !d.groups.is_empty() {
+                    d.groups.iter().map(|g| g.ppm).collect()
+                } else {
+                    d.peaks.clone()
+                };
+                let table = ext == "tsv";
+                let mixture = ext == "json";
+                let spectrum = d.spectrum.clone();
+                if !table && !mixture {
+                    self.library_hits = None;
+                }
+                return self.run(
+                    if mixture {
+                        "Fitting reference mixture"
+                    } else if table {
+                        "Reading peak table"
+                    } else {
+                        "Searching nmrshiftdb2"
+                    },
+                    move |_| {
+                        use std::io::{BufRead, Read};
+                        let mut reader: Box<dyn BufRead> =
+                            if cfg!(target_arch = "wasm32") || !bytes.is_empty() {
+                                Box::new(std::io::Cursor::new(bytes))
+                            } else {
+                                Box::new(std::io::BufReader::new(
+                                    std::fs::File::open(path).map_err(|e| e.to_string())?,
+                                ))
+                            };
+                        if mixture {
+                            let mut source = Vec::new();
+                            reader.read_to_end(&mut source).map_err(|e| e.to_string())?;
+                            let fit = spin::fit_library(source.as_slice(), &spectrum)?;
+                            Ok(Work::Mixture(Arc::new(fit), Arc::new(source)))
+                        } else if table {
+                            let mut text = String::new();
+                            reader
+                                .read_to_string(&mut text)
+                                .map_err(|e| e.to_string())?;
+                            renmr::reference::read_table(&text)
+                                .map(Arc::new)
+                                .map(Work::PeakTable)
+                        } else {
+                            renmr::shiftdb::search(
+                                reader,
+                                &nucleus,
+                                &observed,
+                                reference_tolerance(&nucleus),
+                                None,
+                                5,
+                            )
+                            .map(Arc::new)
+                            .map(Work::Library)
+                        }
+                    },
+                );
+            }
+            Msg::SolventReference(ppm, target) => {
+                self.selected = Some(ppm);
+                self.reference = target.to_string();
+                self.cache.clear();
+            }
+            Msg::SetReference => {
+                if let (Some(ppm), Ok(target)) =
+                    (self.selected, self.reference.trim().parse::<f64>())
+                    && target.is_finite()
+                {
+                    let d = &self.docs[self.active];
+                    let mut opts = d.settings.clone();
+                    if (target - ppm).abs() < 1e-9 {
+                        self.status = "Reference unchanged · analysis kept".into();
+                        return Task::none();
+                    }
+                    opts.shift_ppm += target - ppm;
+                    let (name, raw) = (d.name.clone(), d.raw.clone());
+                    return self.run("Referencing", move |_| {
+                        Ok(Work::Process(
+                            Box::new(Document::new(name, raw, opts)?),
+                            false,
+                        ))
+                    });
+                }
+                self.status = "Select a line and enter its reference in ppm".into()
+            }
+            Msg::ApplyStructure => {
+                if let Err(e) = structure::parse(&self.draft) {
+                    self.status = e;
+                } else {
+                    self.replace_structure(self.draft.clone());
+                }
+            }
+            Msg::ClearStructure => self.replace_structure(String::new()),
+            Msg::CompareMode(b) => {
+                self.compare = b;
+                self.results = None;
+                if self.choices.is_empty() {
+                    self.choices = vec![String::new(), String::new()];
+                }
+            }
+            Msg::Choice(i, s) => {
+                self.cancel();
+                self.choices[i] = s;
+                self.results = None;
+            }
+            Msg::AddChoice => self.choices.push(String::new()),
+            Msg::Pick(folder) => return Task::perform(platform::pick(folder), Msg::Picked),
+            Msg::Picked(Ok(files)) if self.busy == Some("Opening spectra") => {
+                self.pending.extend(files)
+            }
+            Msg::Picked(Ok(files)) if !files.is_empty() => {
+                return self.run("Opening spectra", move |_| prepare(files));
+            }
+            Msg::Picked(Ok(_)) => {}
+            Msg::Demo if !self.docs.is_empty() || self.molecule.is_some() => {}
+            Msg::Demo => match example_set() {
+                Ok(docs) => {
+                    self.docs = docs;
+                    self.demo = true;
+                    self.select(0);
+                    self.tab = Tab::Structure;
+                    self.set_structure(
+                        include_str!("../../../fixtures/bmse000944/bmse000944.mol").into(),
+                    );
+                    self.status = "Example data  /  BMRB 000944".into();
+                    self.results = None;
+                    self.errors.clear();
+                }
+                Err(e) => self.status = e,
+            },
+            Msg::Acquisition => self.acquisition = !self.acquisition,
+            Msg::Compare => {
+                if self.results.is_none() {
+                    self.compare = true;
+                    if self.choices.is_empty() {
+                        self.choices = vec![
+                            if self.source.lines().count() == 1 && !self.source.starts_with('{') {
+                                self.source.clone()
+                            } else {
+                                String::new()
+                            },
+                            String::new(),
+                        ];
+                    }
+                }
+                return self.update(Msg::Tab(Tab::Search));
+            }
+            Msg::Follow(i, x, y) => {
+                self.select(i);
+                self.tab = Tab::Structure;
+                self.hover = None;
+                self.sheet_hidden = false;
+                if let Some(y) = y {
+                    let _ = self.update(Msg::Plot(plot::Action::CrossPeak(x, y)));
+                } else {
+                    if !self.docs[i].groups.is_empty() {
+                        self.sheet = Sheet::Peaks;
+                    }
+                    let _ = self.update(Msg::Inspect(x));
+                }
+                return self.reveal_row();
+            }
+            Msg::Normalize(p) => {
+                self.checkpoint();
+                let d = &mut self.docs[self.active];
+                if d.area_reference == Some(p) {
+                    d.area_reference = None;
+                } else {
+                    d.area_reference = Some(p);
+                }
+                d.area_units = 1;
+            }
+            Msg::AreaUnits(n) => {
+                self.checkpoint();
+                self.docs[self.active].area_units = n;
+            }
+            Msg::PickLevel(level) => {
+                let d = &mut self.docs[self.active];
+                d.pick_percent = level;
+                d.repick();
+                self.cache.clear();
+            }
+            Msg::FocusPair(x, y) => {
+                let d = &self.docs[self.active];
+                let mut v = d.view;
+                let window = |i: usize, p: f64| {
+                    let a = &d.spectrum.axes[i];
+                    let c = (a.ppm(0) - p) / (a.step_ppm() * (a.points - 1) as f64);
+                    let span = 0.15;
+                    let start = (c - span / 2.).clamp(0., 1. - span);
+                    [start, start + span]
+                };
+                v.x = window(0, x);
+                v.y = window(1, y);
+                self.last_zoom = None;
+                self.change_view(v);
+                let _ = self.update(Msg::Plot(plot::Action::CrossPeak(x, y)));
+                return self.reveal_row();
+            }
+            Msg::Switch(i) => {
+                if i == self.active {
+                    return Task::none();
+                }
+                let site = self.atom;
+                self.select(i);
+                if let Some(id) = site
+                    && (self.demo || self.docs[i].include)
+                {
+                    let d = &self.docs[i];
+                    if let Some((x, y)) = self.linked_pair(id) {
+                        self.selected = Some(x);
+                        self.indirect_selected = Some(y);
+                        self.atom = site;
+                    } else if d.spectrum.axes.len() == 1
+                        && let Some(p) = self.position(id)
+                        && self.linked_site(d, p, None) == site
+                    {
+                        self.atom = site;
+                        self.selected = Some(p);
+                    }
+                }
+                if self.tab != Tab::Experiments {
+                    self.tab = if self.docs[i].mixture.is_some() {
+                        Tab::Mixture
+                    } else {
+                        Tab::Structure
+                    };
+                }
+                return self.reveal_row();
+            }
+            Msg::Tab(t) => {
+                if t == Tab::Edit {
+                    self.draft =
+                        if self.source.lines().count() == 1 && !self.source.starts_with('{') {
+                            self.source.clone()
+                        } else {
+                            String::new()
+                        }
+                }
+                if t == Tab::Reference {
+                    self.reference = String::new()
+                }
+                self.closed = false;
+                self.background = false;
+                self.tab = t;
+                self.phase_preview = None;
+                self.cache.clear();
+                self.status.clear();
+            }
+            Msg::Locate(a) => {
+                let _ = self.update(Msg::Plot(a));
+                return self.reveal_row();
+            }
+            Msg::Plot(a) => {
+                if matches!(a, plot::Action::Integrate(..)) {
+                    self.checkpoint();
+                }
+                let d = &mut self.docs[self.active];
+                match a {
+                    plot::Action::View(v) => self.change_view(v),
+                    plot::Action::Hover(p) => return self.update(Msg::Hover(p, None)),
+                    plot::Action::CrossPeak(x, y) => {
+                        self.selected = Some(x);
+                        self.indirect_selected = Some(y);
+                        self.atom = self.linked_site(&self.docs[self.active], x, Some(y));
+                    }
+                    plot::Action::Pivot(p) => return self.update(Msg::PhasePivot(Some(p))),
+                    plot::Action::Select(p) => {
+                        self.indirect_selected = None;
+                        self.selected = Some(p);
+                        self.atom = self.linked_site(&self.docs[self.active], p, None);
+                    }
+                    plot::Action::Integrate(a, b) => {
+                        let v = process::integrate(&d.spectrum, a, b);
+                        d.regions.push((a, b, v));
+                        if self.tab == Tab::Mixture {
+                            self.tab = Tab::Structure;
+                        }
+                        self.sheet = Sheet::Integrals;
+                        self.sheet_hidden = false;
+                    }
+                }
+                self.cache.clear()
+            }
+            Msg::Gain(f) => {
+                let v = &mut self.docs[self.active].view;
+                v.gain = (v.gain * f).clamp(0.05, 200.);
+                self.cache.clear()
+            }
+            Msg::Integration => {
+                if self.docs[self.active].spectrum.axes.len() == 2 {
+                    return Task::none();
+                }
+                self.pan = false;
+                self.integrate = !self.integrate;
+            }
+            Msg::Units(n) => {
+                self.checkpoint();
+                self.docs[self.active].integral_units = n;
+                self.cache.clear()
+            }
+            Msg::Clear => {
+                self.checkpoint();
+                self.docs[self.active].integral_units = 1;
+                self.docs[self.active].regions.clear();
+                self.cache.clear()
+            }
+            Msg::UndoRegion => {
+                self.checkpoint();
+                let d = &mut self.docs[self.active];
+                d.regions.pop();
+                if d.regions.is_empty() {
+                    d.integral_units = 1;
+                }
+                self.cache.clear()
+            }
+            Msg::ShowPeaks => {
+                self.hide_labels = !self.hide_labels;
+                self.cache.clear()
+            }
+            Msg::FitOffset(value) => {
+                self.fit_offset = value.min(100);
+                self.hide_simulation = false;
+                self.cache.clear();
+            }
+            Msg::Simulation => {
+                self.hide_simulation = !self.hide_simulation;
+                self.cache.clear()
+            }
+            Msg::EditStart(field, value) => {
+                self.simulation.edits.insert(field, value);
+                self.simulation.error = None;
+            }
+            Msg::EditModel => {
+                self.simulation.editing = !self.simulation.editing;
+                self.simulation.partner = None;
+            }
+            Msg::ChoosePartner(i) => self.simulation.partner = i,
+            Msg::SplitSite(_)
+            | Msg::JoinSite(_)
+            | Msg::RemoveCoupling(_)
+            | Msg::AddCoupling(_, _)
+            | Msg::ResetModel => {
+                let d = &self.docs[self.active];
+                if let Some(molecule) = &self.molecule
+                    && let Err(e) = self.simulation.change_model(
+                        molecule,
+                        &d.spectrum.axes[0].nucleus,
+                        d.analysis.as_deref(),
+                        msg,
+                    )
+                {
+                    self.simulation.error = Some(e);
+                    self.simulation.editing = false;
+                }
+            }
+            Msg::ResetStart => {
+                self.simulation = Default::default();
+                self.cache.clear();
+            }
+            Msg::ShowResidual => {
+                self.hide_residual = !self.hide_residual;
+                self.cache.clear()
+            }
+            Msg::BeforeBaseline => {
+                if self.preview_before_baseline && self.phase_preview.is_some() {
+                    self.phase_preview = None;
+                    self.cache.clear();
+                } else if self.docs[self.active].settings.baseline {
+                    self.preview_corrections(true);
+                }
+            }
+            Msg::PhasePivot(pivot) => {
+                let d = &self.docs[self.active];
+                if !d.can_phase_1d {
+                    return Task::none();
+                }
+                let Some(phase) = self.draft_phase(d) else {
+                    self.status = "Enter both phase angles before moving the pivot".into();
+                    return Task::none();
+                };
+                self.phase_pivot = pivot;
+                self.cache.clear();
+                [self.params[0], self.params[1]] = self.phase_fields(d, phase);
+            }
+            Msg::Phase(i, value) => {
+                if self.docs[self.active].can_phase_1d {
+                    return self.update(Msg::Parameter(i, format!("{value:.1}")));
+                }
+            }
+            Msg::Parameter(i, s) => {
+                self.params[i] = s;
+                if i < 2 && self.docs[self.active].can_phase_1d {
+                    self.preview_corrections(false);
+                } else {
+                    self.phase_preview = None;
+                    self.cache.clear();
+                }
+            }
+            Msg::BaselineAnchors(n) => {
+                self.opts.baseline_anchors = n;
+                self.preview_corrections(false);
+            }
+            Msg::BaselineMethod(method) => {
+                self.opts.baseline_method = method;
+                self.preview_corrections(false);
+            }
+            Msg::Estimate2D => {
+                if self.opts.signed_2d {
+                    self.opts.auto_phase_2d = !self.opts.auto_phase_2d;
+                    // A manual angle (e.g. −90° for the demo HSQC) is not an
+                    // offset from an estimate. Start a new mode at zero.
+                    let d = &self.docs[self.active];
+                    let original = self.processing_fields(d);
+                    for i in [0, 1, 5, 6] {
+                        self.params[i] = if self.opts.auto_phase_2d == d.settings.auto_phase_2d {
+                            original[i].clone()
+                        } else {
+                            "0".into()
+                        };
+                    }
+                }
+            }
+            Msg::Toggle(i) => {
+                self.phase_preview = None;
+                self.cache.clear();
+                let d = &self.docs[self.active];
+                match i {
+                    0 if d.can_phase_1d => {
+                        self.opts.auto_phase = !self.opts.auto_phase;
+                        let phase = if !self.opts.auto_phase {
+                            d.applied_phase()
+                        } else if d.settings.auto_phase {
+                            [d.settings.phase0, d.settings.phase1]
+                        } else {
+                            [0., 0.]
+                        };
+                        [self.params[0], self.params[1]] = self.phase_fields(d, phase);
+                    }
+                    5 if d.spectrum.axes.len() == 1 => {
+                        let inferred = process::phase_sensitive(&d.raw);
+                        let selected = !self.opts.mixed_sign.unwrap_or(inferred);
+                        self.opts.mixed_sign = (selected != inferred).then_some(selected);
+                    }
+                    1 => self.opts.baseline = !self.opts.baseline,
+                    2 => self.opts.auto_reference = !self.opts.auto_reference,
+                    3 => self.opts.zero_fill = if self.opts.zero_fill == 1 { 2 } else { 1 },
+                    4 => {
+                        self.opts.signed_2d = !self.opts.signed_2d;
+                        if !self.opts.signed_2d {
+                            self.opts.auto_phase_2d = false;
+                        }
+                    }
+                    _ => return Task::none(),
+                }
+                if (i < 2 || i == 5) && d.raw.axes.len() == 1 {
+                    if d.raw.processed {
+                        self.opts.reprocess_1d = self.opts.baseline || self.opts.auto_phase;
+                    }
+                    self.preview_corrections(false);
+                }
+            }
+            Msg::Inspect(ppm) => {
+                let d = &mut self.docs[self.active];
+                let a = &d.spectrum.axes[0];
+                let center = (a.ppm(0) - ppm) / (a.step_ppm() * (a.points - 1) as f64);
+                let span = (80. / a.width_hz).min(1.);
+                let start = (center - span / 2.).clamp(0., 1. - span);
+                let mut view = d.view;
+                view.x = [start, start + span];
+                self.last_zoom = None;
+                self.change_view(view);
+                self.hover = None;
+                self.hover_atom = None;
+                self.selected = Some(ppm);
+                self.atom = self.linked_site(&self.docs[self.active], ppm, None);
+                self.cache.clear();
+            }
+            Msg::FidStart => self.fid_start = !self.fid_start,
+            Msg::Background => {
+                self.background = !self.background;
+                self.status.clear();
+            }
+            Msg::BlankScale(value) => self.blank_scale = value,
+            Msg::Subtract(i) => {
+                let Some(blank) = self.docs.get(i) else {
+                    return Task::none();
+                };
+                if self.active == i {
+                    self.status = "Choose a separate blank acquisition".into();
+                    return Task::none();
+                }
+                let Ok(scale) = self.blank_scale.trim().parse::<f64>() else {
+                    self.status = "Enter the measured blank scale factor".into();
+                    return Task::none();
+                };
+                let d = &self.docs[self.active];
+                let (raw, background) = (d.raw.clone(), blank.raw.clone());
+                let (source, reference) = (d.name.clone(), blank.name.clone());
+                let mut options = d.settings.clone();
+                [options.phase0, options.phase1] = d.applied_phase();
+                options.auto_phase = false;
+                options.auto_reference = false;
+                options.shift_ppm = d.spectrum.axes[0].center_ppm - d.raw.axes[0].center_ppm;
+                let provenance = format!(
+                    "{} − {scale} × {}",
+                    source.rsplit('/').next().unwrap_or(&source),
+                    reference.rsplit('/').next().unwrap_or(&reference)
+                );
+                return self.run("Subtracting blank", move |_| {
+                    let mut raw = process::subtract_background(&raw, &background, scale)?;
+                    raw.warnings
+                        .push(format!("Sample {source} − {scale} × blank {reference}"));
+                    raw.warnings.push("Difference inherits the sample phase and reference offset. Verify the original reference.".into());
+                    let name = source.rsplit_once('/').map_or_else(||"Difference".into(), |(group,_)|format!("{group}/Difference"));
+                    let mut diff=Document::new(name,Arc::new(raw),options)?;
+                    diff.difference=Some(provenance);
+                    Ok(Work::Difference(Box::new(diff)))
+                });
+            }
+            Msg::UndoReference => {
+                let mut opts = self.docs[self.active].settings.clone();
+                opts.auto_reference = false;
+                let raw = self.docs[self.active].raw.clone();
+                let name = self.docs[self.active].name.clone();
+                return self.run("Removing reference", move |_| {
+                    Ok(Work::Process(
+                        Box::new(Document::new(name, raw, opts)?),
+                        false,
+                    ))
+                });
+            }
+            Msg::DiscardProcessing | Msg::Undo | Msg::Apply(_) => {
+                let d = &self.docs[self.active];
+                let undo = matches!(msg, Msg::Undo);
+                if undo
+                    && self.snapshots.last().is_some_and(|s| {
+                        s.active == self.active
+                            && s.documents[self.active].history.len() + 1 == d.history.len()
+                    })
+                {
+                    return self.update(Msg::Restore);
+                }
+                if matches!(msg, Msg::DiscardProcessing)
+                    || (matches!(msg, Msg::Apply(false)) && !self.processing_changed(d))
+                    || (matches!(msg, Msg::Apply(true)) && d.settings == Document::defaults(&d.raw))
+                {
+                    self.phase_pivot = None;
+                    self.opts = d.settings.clone();
+                    self.params = self.processing_fields(d);
+                    self.phase_preview = None;
+                    self.cache.clear();
+                    self.status = if matches!(msg, Msg::DiscardProcessing) {
+                        String::new()
+                    } else {
+                        "Settings already applied · analysis kept".into()
+                    };
+                    return Task::none();
+                }
+                let options = if undo {
+                    let Some(last) = d.history.last() else {
+                        return Task::none();
+                    };
+                    last.clone()
+                } else if matches!(msg, Msg::Apply(true)) {
+                    Document::defaults(&d.raw)
+                } else {
+                    let mut opts = self.opts.clone();
+                    let mut v = [0.; 7];
+                    for (i, s) in self.params.iter().enumerate().skip(2) {
+                        if (i == 3 && s.trim().is_empty()) || (!opts.signed_2d && i > 4) {
+                            continue;
+                        }
+                        let Ok(n) = s.trim().parse::<f64>() else {
+                            self.status = "Enter numeric processing values".into();
+                            return Task::none();
+                        };
+                        v[i] = n;
+                    }
+                    let original = self.processing_fields(d);
+                    if d.can_phase_1d || opts.signed_2d {
+                        let Some(phase) = self.draft_phase(d) else {
+                            self.status = "Enter numeric phase angles".into();
+                            return Task::none();
+                        };
+                        [opts.phase0, opts.phase1] = phase;
+                    }
+                    opts.shift_ppm = v[2];
+                    opts.indirect_shift_ppm = v[4];
+                    opts.indirect_phase0 = v[5];
+                    opts.indirect_phase1 = v[6];
+                    if self.params[3] != original[3] {
+                        opts.lb_hz = (!self.params[3].trim().is_empty()).then_some(v[3]);
+                    }
+                    opts
+                };
+                if !undo && options == d.settings {
+                    self.phase_preview = None;
+                    self.cache.clear();
+                    self.status = "Settings already applied · analysis kept".into();
+                    return Task::none();
+                }
+                let raw = d.raw.clone();
+                let name = d.name.clone();
+                return self.run("Processing", move |_| {
+                    Ok(Work::Process(
+                        Box::new(Document::new(name, raw, options)?),
+                        undo,
+                    ))
+                });
+            }
+            Msg::Input(s) => {
+                self.draft = s;
+                self.status.clear();
+            }
+            Msg::Paste => {
+                #[cfg(not(target_arch = "wasm32"))]
+                return Task::perform(super::clipboard::paste(), Msg::Pasted);
+                #[cfg(target_arch = "wasm32")]
+                return iced::clipboard::read()
+                    .map(|s| Msg::Pasted(s.ok_or("Paste SMILES directly in the field".into())));
+            }
+            Msg::Candidate(s) => {
+                self.tab = Tab::Structure;
+                self.replace_structure(s);
+                if let Some(results) = &self.results
+                    && let Some((_, fit)) =
+                        results.fits.iter().find(|(name, _)| name == &self.source)
+                {
+                    self.simulation = Default::default();
+                    self.docs[self.active].analysis = Some(fit.clone());
+                    self.atom = self.selected.and_then(|p| self.docs[self.active].site(p));
+                    self.cache.clear();
+                    self.sheet = Sheet::Assignments;
+                    self.status =
+                        "Candidate selected. Review the fit and alternative structures.".into();
+                }
+            }
+            Msg::Pasted(Ok(s)) => {
+                if let Err(e) = structure::parse(&s) {
+                    self.status = e;
+                } else {
+                    self.closed = false;
+                    self.replace_structure(s);
+                }
+            }
+            Msg::Atom(id) => {
+                self.atom = Some(id);
+                if let Some((x, y)) = self.linked_pair(id) {
+                    self.selected = Some(x);
+                    self.indirect_selected = Some(y);
+                } else {
+                    self.selected = self.position(id);
+                    self.indirect_selected = None;
+                }
+                self.cache.clear();
+                return self.reveal_row();
+            }
+            Msg::Pin(i) => {
+                if self.simulation.model.is_some() {
+                    self.status =
+                        "Fit or reset the pending model in Simulation before changing locks."
+                            .into();
+                    return Task::none();
+                }
+                self.checkpoint();
+                self.simulation
+                    .edits
+                    .remove(&crate::SimulationField::Shift(i));
+                if let Some(f) = &mut self.docs[self.active].analysis {
+                    let s = &mut Arc::make_mut(f).fit.system.spins[i];
+                    s.pinned = !s.pinned;
+                }
+            }
+            Msg::Formula(s) => {
+                self.cancel();
+                self.formula = s;
+                self.results = None
+            }
+            Msg::Include(i) => {
+                self.cancel();
+                if self.active == i {
+                    return Task::none();
+                }
+                self.checkpoint();
+                self.docs[i].include = !self.docs[i].include;
+                self.simulation = Default::default();
+                self.sheet = Sheet::Signals;
+                self.atom = None;
+                for doc in &mut self.docs {
+                    doc.analysis = None;
+                }
+                self.cache.clear();
+                self.results = None
+            }
+            Msg::Search => {
+                let data = self.spectra();
+                let formula = if self.compare {
+                    let choices: Vec<_> = self
+                        .choices
+                        .iter()
+                        .map(|c| c.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if choices.len() < 2 {
+                        self.status = "Enter at least two SMILES structures".into();
+                        return Task::none();
+                    }
+                    choices.join("|")
+                } else {
+                    self.formula.clone()
+                };
+                let active = self.docs[self.active].spectrum.clone();
+                return self.run("Screening candidates", move |stop| {
+                    let spectra: Vec<_> = data.iter().map(Arc::as_ref).collect();
+                    Rankings::evaluate(&formula, &active, &spectra, &stop).map(Work::Search)
+                });
+            }
+            Msg::Fit => {
+                if self.docs[self.active].spectrum.axes.len() != 1 || self.busy.is_some() {
+                    return Task::none();
+                }
+                let Some(m) = self.molecule.clone() else {
+                    return Task::none();
+                };
+                let d = &self.docs[self.active];
+                let s = d.spectrum.clone();
+                let prior = d.analysis.clone();
+                let all = self.spectra();
+                let text = self.source.clone();
+                let draft = self.simulation.clone();
+                return self.run("Fitting quantum spin system", move |stop| {
+                    let a = &s.axes[0];
+                    let model = draft.model(&m, &a.nucleus, prior.as_deref())?;
+                    let prediction = model.prediction;
+                    let initial = model.start;
+                    let mut fit_prior = prediction.system.clone();
+                    for (s, start) in fit_prior.spins.iter_mut().zip(&initial.spins) {
+                        if start.pinned {
+                            s.ppm = start.ppm;
+                            s.pinned = true;
+                        }
+                    }
+                    let ppm: Vec<_> = (0..a.points).map(|i| a.ppm(i)).collect();
+                    let y: Vec<_> = s.data.iter().map(|c| c.re).collect();
+                    let fit = spin::fit_from_with_cancel(
+                        &fit_prior,
+                        &initial,
+                        &ppm,
+                        &y,
+                        a.frequency_mhz,
+                        || stop.load(Ordering::Relaxed),
+                    )?;
+                    let checks =
+                        case::check(&text, &all.iter().map(Arc::as_ref).collect::<Vec<_>>());
+                    Ok(Work::Fit(Arc::new(Analysis {
+                        lines: spin::lines(&fit.system, a.frequency_mhz)?,
+                        fit,
+                        initial,
+                        prediction,
+                        checks,
+                    })))
+                });
+            }
+            Msg::Cancel => {
+                self.cancel();
+                self.status = "Cancelled".into()
+            }
+            Msg::Finished(id, r) => {
+                if id != self.job {
+                    return Task::none();
+                }
+                let pending = std::mem::take(&mut self.pending);
+                self.busy = None;
+                match r {
+                    Err(e) => {
+                        if self.sheet == Sheet::Simulation {
+                            self.simulation.error = Some(e.clone());
+                        }
+                        self.status = e;
+                    }
+                    Ok(Work::Mixture(result, library)) => {
+                        if self.docs[self.active].mixture.is_some() {
+                            self.checkpoint();
+                        }
+                        self.spin_library = Some(library);
+                        self.component = None;
+                        self.closed = false;
+                        self.docs[self.active].mixture = Some(result);
+                        self.hide_simulation = false;
+                        self.hide_residual = false;
+                        self.sheet_hidden = false;
+                        self.sheet = Sheet::Simulation;
+                        self.phase_preview = None;
+                        self.tab = Tab::Mixture;
+                        self.status =
+                            "Mixture comparison · switch sheets to leave the overlay".into();
+                        self.cache.clear();
+                    }
+                    Ok(Work::PeakTable(rows)) => {
+                        self.status = format!(
+                            "{} local peaks loaded · select a line to compare",
+                            rows.len()
+                        );
+                        self.peak_table = rows;
+                    }
+                    Ok(Work::Library(search)) => {
+                        self.status = format!(
+                            "{} reference spectra compared · similarity only",
+                            search.spectra_compared
+                        );
+                        self.library_hits = Some(search);
+                    }
+                    Ok(Work::Load(docs, errors)) => {
+                        if self.demo {
+                            self.docs.clear();
+                            self.demo = false;
+                            if self.source
+                                == include_str!("../../../fixtures/bmse000944/bmse000944.mol")
+                            {
+                                self.set_structure(String::new())
+                            }
+                        }
+                        self.snapshots.clear();
+                        let index = self.docs.len();
+                        self.docs.extend(docs);
+                        self.select(index);
+                        self.tab = if self.docs.len() > 1 {
+                            Tab::Experiments
+                        } else {
+                            Tab::Structure
+                        };
+                        self.closed = false;
+                        self.errors = errors;
+                        self.results = None;
+                        self.status = format!("Opened {} experiments", self.docs.len() - index);
+                    }
+                    Ok(Work::Difference(d)) => {
+                        self.checkpoint();
+                        let original = self.active;
+                        let blank_scale = self.blank_scale.clone();
+                        self.docs.push(*d);
+                        self.select(self.docs.len() - 1);
+                        self.blank_scale = blank_scale;
+                        self.overlay = Some(original);
+                        self.tab = Tab::Process;
+                        self.status =
+                            "Spectrum updated · difference in black, original overlaid".into();
+                    }
+                    Ok(Work::Process(mut d, undo)) => {
+                        self.checkpoint();
+                        let old = &mut self.docs[self.active];
+                        if d.spectrum
+                            .axes
+                            .iter()
+                            .zip(&old.spectrum.axes)
+                            .all(|(a, b)| a.center_ppm == b.center_ppm && a.width_hz == b.width_hz)
+                        {
+                            d.view = old.view;
+                        }
+                        let offset =
+                            d.spectrum.axes[0].center_ppm - old.spectrum.axes[0].center_ppm;
+                        let selection = self.selected.map(|p| p + offset);
+                        let phase_change = if old.estimated_phase.is_some()
+                            && d.estimated_phase.is_some()
+                        {
+                            let [a, b] = old.applied_phase();
+                            let [u, v] = d.applied_phase();
+                            ((u - a).abs() > 0.1 || (v - b).abs() > 0.1)
+                                .then(|| format!(" · phase change {:+.1}° / {:+.1}°", u - a, v - b))
+                        } else {
+                            None
+                        };
+                        d.difference = old.difference.clone();
+                        d.history = std::mem::take(&mut old.history);
+                        if undo {
+                            d.history.pop();
+                        } else {
+                            d.history.push(old.settings.clone())
+                        }
+                        d.include = old.include;
+                        d.area_units = old.area_units;
+                        let mut normalization = "";
+                        if let Some(p) = old.area_reference {
+                            let axis = &d.spectrum.axes[0];
+                            let tolerance = (1. / axis.frequency_mhz).max(1.5 * axis.step_ppm());
+                            let mut near = d
+                                .groups
+                                .iter()
+                                .filter(|g| g.area > 0. && (g.ppm - p - offset).abs() <= tolerance);
+                            if let Some(g) = near.next()
+                                && near.next().is_none()
+                            {
+                                d.area_reference = Some(g.ppm);
+                            } else {
+                                d.area_units = 1;
+                                normalization =
+                                    " · integration reference lost, reset to automatic 1 H";
+                            }
+                        }
+                        if old.pick_percent != d.pick_percent {
+                            d.pick_percent = old.pick_percent;
+                            d.repick();
+                        }
+                        let shared = d.include;
+                        *old = *d;
+                        if shared {
+                            for doc in &mut self.docs {
+                                doc.analysis = None;
+                            }
+                        }
+                        self.select(self.active);
+                        self.results = None;
+                        if self.docs[self.active].spectrum.axes.len() == 1 {
+                            self.selected = selection;
+                        }
+                        self.status = format!(
+                            "Spectrum updated{}{normalization}",
+                            phase_change.unwrap_or_default()
+                        );
+                        // Return keyboard shortcuts to the spectrum after Enter.
+                        return iced::widget::operation::focus("results-list");
+                    }
+                    Ok(Work::Fit(a)) => {
+                        self.checkpoint();
+                        self.hide_simulation = false;
+                        self.hide_residual = false;
+                        self.simulation = Default::default();
+                        self.sheet = Sheet::Assignments;
+                        self.sheet_hidden = false;
+                        self.tab = Tab::Structure;
+                        self.closed = false;
+                        self.status = if a.conflict() {
+                            "Poor match. Review unexplained signal."
+                        } else {
+                            "Fit complete. Review residual and assignments."
+                        }
+                        .into();
+                        self.docs[self.active].analysis = Some(a);
+                        self.atom = self.selected.and_then(|p| self.docs[self.active].site(p));
+                        self.cache.clear();
+                    }
+                    Ok(Work::Search(s)) => {
+                        self.status = format!("Screened {} structures", s.evidence.examined);
+                        self.results = Some(s)
+                    }
+                }
+                if !pending.is_empty() {
+                    return self.update(Msg::Picked(Ok(pending)));
+                }
+            }
+            Msg::Export(report) => {
+                let d = &self.docs[self.active];
+                let (name, bytes) = if report {
+                    super::export::workspace_report(self)
+                } else if self.sheet == Sheet::Simulation
+                    && let Some(m) = &self.docs[self.active].mixture
+                {
+                    super::export::mixture_csv(d, &m.fit)
+                } else {
+                    super::export::encode(d, false, &self.source, self.results.as_ref())
+                };
+                return Task::perform(platform::save(name, bytes), Msg::Saved);
+            }
+            Msg::Saved(Ok(name)) => self.status = format!("Saved {name}"),
+            Msg::Picked(Err(e)) | Msg::Pasted(Err(e)) | Msg::Saved(Err(e)) => self.status = e,
+        }
+        Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn imported(im: f64) -> Workspace {
+        let mut raw = Dataset {
+            processed: true,
+            axes: vec![renmr::Axis {
+                nucleus: "1H".into(),
+                points: 256,
+                width_hz: 4000.,
+                frequency_mhz: 400.,
+                center_ppm: 5.,
+                ..Default::default()
+            }],
+            data: vec![renmr::C::new(2., 0.); 256],
+            ..Default::default()
+        };
+        if im == 0. {
+            raw.data[64].re = 12.;
+            raw.data[192].re = 8.;
+        } else {
+            for (i, z) in raw.data.iter_mut().enumerate() {
+                for center in [64., 192.] {
+                    *z += renmr::C::new(10., im) / renmr::C::new(1., i as f64 - center);
+                }
+            }
+        }
+        let settings = Document::defaults(&raw);
+        let mut w = Workspace::default();
+        w.docs
+            .push(Document::new("Imported".into(), Arc::new(raw), settings).unwrap());
+        w.select(0);
+        w
+    }
+
+    #[test]
+    fn real_imports_can_preview_baseline_without_changing_applied_quality_or_enabling_phase() {
+        let mut w = imported(0.);
+        let _ = w.update(Msg::Toggle(0));
+        let _ = w.update(Msg::Phase(0, 15.));
+        assert!(!w.docs[0].can_phase_1d);
+        assert!(!w.processing_changed(&w.docs[0]));
+        assert!(!w.opts.reprocess_1d && !w.opts.baseline && !w.opts.auto_phase);
+        let _ = w.update(Msg::Toggle(1));
+        assert!(w.opts.reprocess_1d && w.opts.baseline && !w.opts.auto_phase);
+        assert!((w.phase_preview.as_ref().unwrap()[64] - 10.).abs() < 1e-8);
+        assert_eq!(w.docs[0].spectrum.data[64].re, 12.);
+        let report = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
+        assert!(report.contains("Review signal"));
+        assert!(report.contains("No measurable noise"));
+        assert!(report.contains("Baseline false"));
+        assert!(!report.contains("Manual phase"));
+        let doc = Document::new("Corrected".into(), w.docs[0].raw.clone(), w.opts.clone()).unwrap();
+        let _ = w.update(Msg::Finished(
+            w.job,
+            Ok(Work::Process(Box::new(doc), false)),
+        ));
+        let _ = w.update(Msg::BeforeBaseline);
+        assert_eq!(w.phase_preview.as_ref().unwrap()[64], 12.);
+        assert!(w.docs[0].quality.as_ref().unwrap().baseline_percent < 1e-8);
+        assert!(!w.processing_changed(&w.docs[0]));
+        let _ = w.update(Msg::Undo);
+        assert!(!w.opts.reprocess_1d && !w.opts.baseline);
+        assert!(w.phase_preview.is_none());
+    }
+
+    #[test]
+    fn pivot_holds_the_selected_peak_when_editing_first_order_on_a_complex_import() {
+        let mut w = imported(6.);
+        let _ = w.update(Msg::PhasePivot(Some(7.5)));
+        assert!(!w.processing_changed(&w.docs[0]));
+        let _ = w.update(Msg::Parameter(1, "80".into()));
+        assert_eq!(w.draft_phase(&w.docs[0]), Some([20., 80.]));
+        let preview = w.phase_preview.as_ref().unwrap();
+        assert!((preview[64] - w.docs[0].raw.data[64].re).abs() < 1e-8);
+        assert!((preview[192] - w.docs[0].raw.data[192].re).abs() > 1.);
+        let _ = w.update(Msg::PhasePivot(None));
+        assert_eq!(w.draft_phase(&w.docs[0]), Some([20., 80.]));
+        let _ = w.update(Msg::Toggle(0));
+        assert!(w.opts.reprocess_1d && w.opts.auto_phase && !w.opts.baseline);
+        assert_eq!(w.draft_phase(&w.docs[0]), Some([0., 0.]));
+        let doc = Document::new("Auto".into(), w.docs[0].raw.clone(), w.opts.clone()).unwrap();
+        assert!(doc.estimated_phase.is_some());
+        assert_eq!(
+            w.phase_preview.as_ref().unwrap()[64],
+            doc.spectrum.data[64].re
+        );
+    }
+
+    #[test]
+    fn before_baseline_uses_applied_grid_and_phase_despite_pending_edits() {
+        let mut w = Workspace::default();
+        w.docs.push(example().unwrap());
+        w.select(0);
+        let _ = w.update(Msg::Toggle(3));
+        let _ = w.update(Msg::Phase(0, 30.));
+        let _ = w.update(Msg::BeforeBaseline);
+        let d = &w.docs[0];
+        let before = process::process(
+            &d.raw,
+            &Options {
+                baseline: false,
+                ..d.settings.clone()
+            },
+        )
+        .unwrap();
+        let preview = w.phase_preview.as_ref().unwrap();
+        assert_eq!(preview.len(), d.spectrum.data.len());
+        assert!(preview.iter().zip(&before.data).all(|(actual, expected)| {
+            (actual - expected.re).abs() < 1e-7 * expected.re.abs().max(1.)
+        }));
+        let _ = w.update(Msg::BeforeBaseline);
+        assert!(w.phase_preview.is_none());
+    }
+
+    #[test]
+    fn asymmetric_baseline_previews_match_processing_and_discard_restores_the_original() {
+        let mut w = Workspace::default();
+        w.docs.push(example().unwrap());
+        w.select(0);
+        for method in [BaselineMethod::Asls, BaselineMethod::Arpls] {
+            let _ = w.update(Msg::BaselineMethod(method));
+            let _ = w.update(Msg::BaselineAnchors(24));
+            let expected = process::process(&w.docs[0].raw, &w.opts).unwrap();
+            let preview = w.phase_preview.as_ref().unwrap();
+            let scale = expected.data.iter().map(|z| z.re.abs()).fold(0., f64::max);
+            assert!(
+                preview
+                    .iter()
+                    .zip(&expected.data)
+                    .all(|(x, y)| (x - y.re).abs() < 1e-8 * scale)
+            );
+        }
+        let _ = w.update(Msg::DiscardProcessing);
+        assert_eq!(w.opts, w.docs[0].settings);
+        assert!(w.phase_preview.is_none());
+    }
+
+    #[test]
+    fn estimating_both_axes_starts_without_the_manual_hsqc_angle() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        w.select(2);
+        assert_eq!(w.params[0], "-90");
+        let _ = w.update(Msg::Estimate2D);
+        assert!(w.opts.auto_phase_2d);
+        assert!([0, 1, 5, 6].iter().all(|&i| w.params[i] == "0"));
+        let _ = w.update(Msg::Estimate2D);
+        assert_eq!(w.params[0], "-90");
+        let _ = w.update(Msg::Estimate2D);
+        let _ = w.update(Msg::Toggle(4));
+        assert!(!w.opts.signed_2d && !w.opts.auto_phase_2d);
+    }
+
+    #[test]
+    fn correcting_a_trace_keeps_the_normalization_target_and_undo_restores_the_fit() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let p = w.docs[0].group(3.457).unwrap().ppm;
+        let _ = w.update(Msg::Normalize(p));
+        let _ = w.update(Msg::AreaUnits(2));
+        let lib=br#"{"max_shift_ppm":0.1,"library":[{"name":"test","sites":[[2.28,3]],"J":[],"width":1.0}]}"#.to_vec();
+        let m = spin::fit_library(lib.as_slice(), &w.docs[0].spectrum).unwrap();
+        let _ = w.update(Msg::Finished(
+            w.job,
+            Ok(Work::Mixture(Arc::new(m), Arc::new(lib))),
+        ));
+        assert_eq!(w.tab, Tab::Mixture);
+        let _ = w.update(Msg::SeeComponent(0));
+        assert_eq!(w.component, Some(0));
+        assert!((w.selected.unwrap() - 2.28).abs() < 0.01);
+        let _ = w.update(Msg::SeeDifference(p));
+        assert_eq!(w.component, None);
+        assert_eq!(w.selected, Some(p));
+        let _ = w.update(Msg::Switch(2));
+        assert!(w.docs[2].mixture.is_none());
+        let _ = w.update(Msg::Switch(0));
+        assert_eq!(w.sheet, Sheet::Simulation);
+        assert_eq!(w.tab, Tab::Mixture);
+        let _ = w.update(Msg::Apply(false));
+        assert!(w.busy.is_none() && w.docs[0].mixture.is_some());
+        let settings = Options {
+            shift_ppm: 0.05,
+            ..Default::default()
+        };
+        let new = Document::new("shifted".into(), w.docs[0].raw.clone(), settings).unwrap();
+        let _ = w.update(Msg::Finished(
+            w.job,
+            Ok(Work::Process(Box::new(new), false)),
+        ));
+        assert!(w.docs[0].mixture.is_none());
+        assert_eq!(w.docs[0].area_units, 2);
+        assert!((w.docs[0].area_reference.unwrap() - p - 0.05).abs() < 0.001);
+        let _ = w.update(Msg::Restore);
+        assert!(w.docs[0].mixture.is_some());
+        assert_eq!(w.docs[0].area_reference, Some(p));
+        let mut new = w.docs[0].clone();
+        new.groups.clear();
+        let _ = w.update(Msg::Finished(
+            w.job,
+            Ok(Work::Process(Box::new(new), false)),
+        ));
+        assert_eq!(w.docs[0].area_units, 1);
+        assert!(w.status.contains("reference lost"));
+    }
+
+    #[test]
+    fn pending_shift_belongs_to_its_experiment() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let field = crate::SimulationField::Shift(0);
+        let _ = w.update(Msg::EditStart(field, "1.275".into()));
+        let _ = w.update(Msg::Switch(1));
+        assert!(w.simulation.edits.is_empty());
+        let _ = w.update(Msg::Switch(0));
+        assert_eq!(w.simulation.edits[&field], "1.275");
+        assert_eq!(w.sheet, Sheet::Simulation);
+    }
+
+    #[test]
+    fn select_comparison_keeps_measured_trace_and_switches_fit() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let measured = w.docs[0].spectrum.clone();
+        let result = Rankings::evaluate(
+            "COC | CCOC(=O)CC(C)=O",
+            &measured,
+            &[&measured],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(result.fits.len(), 2);
+        let first = result.fits[0].1.clone();
+        let name = result.fits[0].0.clone();
+        w.results = Some(result);
+        let _ = w.update(Msg::Candidate(name));
+        assert!(Arc::ptr_eq(&first, w.docs[0].analysis.as_ref().unwrap()));
+        let _ = w.update(Msg::Candidate("COC".into()));
+        assert!(Arc::ptr_eq(&measured, &w.docs[0].spectrum));
+        assert!(w.docs[0].analysis.as_ref().unwrap().conflict());
+        let _ = w.update(Msg::Formula("C3H6O".into()));
+        assert!(w.results.is_none());
+    }
+}

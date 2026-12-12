@@ -1,0 +1,29 @@
+name: Nightly builds
+
+on:
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.recent.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: recent
+        name: Skip unchanged days
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || $(git log -1 --format=%ct) -gt $(date -d yesterday +%s) ]]; then
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          fi
+  packages:
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
+    uses: ./.github/workflows/release.yml

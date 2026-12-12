@@ -1,0 +1,42 @@
+# Phase and baseline correction
+
+Start with the complex acquisition whenever possible. ReNMR corrects supported digital filter delays, applies an exponential window, zero fills, Fourier transforms and estimates phase before subtracting a baseline. Open **Process** with **B** to inspect the result.
+
+[![Applied signal checks, robust baseline, phase and direct FID](images/processing.png)](images/processing.png)
+
+## Decide what needs correction
+
+| Observation | First check |
+| --- | --- |
+| Peak tails point in opposite directions | Inspect phase with baseline correction off. |
+| Peaks look right at one end and dispersive at the other | Set a pivot and adjust first-order phase. |
+| A broad feature disappears after correction | Compare the uncorrected trace and reduce baseline flexibility. |
+| Ripples repeat beside strong lines | Inspect the FID tail, filter delay and line broadening. |
+| Negative peaks in an edited experiment | Check the [pulse sequence and polarity](signed.md) before changing phase. |
+| All peaks have the same ppm offset | Check the [chemical shift reference](references.md). |
+
+**Applied signal** summarizes the current result. A strong solvent can dominate peak S/N. Inspect weak signals locally even when this number is large. Review warnings help locate issues and cannot certify sample purity.
+
+## Repair the phase
+
+1. Select an isolated line and choose **Use peak**, or Shift-click the spectrum. The pivot marks the frequency that stays fixed as first order changes.
+2. Adjust zero order until the line has symmetric wings. Inspect a second line far from the pivot and adjust first order.
+3. Compare the orange preview with the applied trace. Choose **Discard** to cancel, or **Apply changes** to recalculate from the input. The preview uses the current sampling grid.
+4. With automatic phase enabled, the fields are adjustments to the estimate. With it disabled, edit the absolute angles. The report expresses the saved phase at the carrier.
+
+[![A first-order phase adjustment shown in orange, pivoted at 4.208 ppm](images/pivot.png)](images/pivot.png)
+
+A real-only spectrum has no measured quadrature channel for this correction. Reopen the original FID. Changing only 1D display broadening preserves the automatic phase estimate.
+
+## Preserve broad peaks
+
+Use **Show trace before baseline correction**. Compare the wings and area of a broad feature with correction on and off. Start with **Robust**, which downweights peaks of either sign. Fewer anchors make the baseline less flexible. Try **AsLS** or **arPLS** for mostly positive spectra. The [methods guide](processing-research.md) explains the weighting and diagnostics.
+
+## Subtract a recorded blank
+
+Open the sample and blank as separate raw 1D acquisitions. Check the sampling grid, phase, scans and receiver gain. Choose the sample, then **Process → Subtract a recorded blank**. Set the scale and choose the blank.
+
+The new trace starts from the complex sample FID minus the scaled blank FID, before the FFT. Compare the difference with the original at the same scale. If expected sample peaks also shrink or acquire dispersive tails, check the scale and phase before interpreting the difference.
+
+!!! warning "Save a fit before reprocessing"
+    Applying changes clears the affected integrals and fits. Reprocessing a shared experiment can clear fits elsewhere in the study. **Undo** restores the previous analysis.

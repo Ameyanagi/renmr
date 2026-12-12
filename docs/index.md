@@ -1,0 +1,41 @@
+# Your first spectrum
+
+ReNMR opens with three recordings of **ethyl acetoacetate**. Use the proton spectrum to test the proposed structure, then follow an unexplained line into the HSQC and carbon spectra. The whole exercise runs locally.
+
+[Download ReNMR](releases.md){ .md-button .md-button--primary } [Open your own files](formats.md){ .md-button } [Build from source](install.md)
+
+[![Proton spectrum with a selected quartet, measured coupling and ReShiki drawing](images/workspace.png)](images/workspace.png)
+
+## 1. Check the recording
+
+Start on **¹H**. Choose **Process** or press **B**. The lower pane shows the original complex signal, called the free induction decay (FID). The strip below it records the filter delay, window, FFT size, phase and baseline settings.
+
+In this example, the tail still contains signal. Check for ripples either side of a strong peak. Use [phase and baseline correction](processing.md) if needed. Press **Esc** to return.
+
+## 2. Choose the evidence
+
+In **Experiments**, include only recordings from the same sample. A raw acquisition and its vendor-processed spectrum represent the same measurement. Keep just one as evidence. Changing the included set clears current structure fits.
+
+The example already has a structure. When using your own data, paste a drawing or SMILES under **Structure**, or open the analysis from [ReShiki](reshiki.md). You can inspect peaks and integrals without a candidate.
+
+## 3. Fit the proton spectrum
+
+Choose **Fit & assign**. The measured trace is black, the fitted trace blue and the difference red. Choose **Offset** to separate the traces vertically. Open **Simulation** to compare each start with its fitted value, including linewidth.
+
+[![Provisional assignment with measured and fitted traces, residuals and the linked structure](images/assignment.png)](images/assignment.png)
+
+The four main proton groups can agree with the drawing while smaller signals remain unexplained. Check the [fit and its residuals](fitting.md) before accepting assignments.
+
+## 4. Follow an unexplained line
+
+1. Open **Residuals** and select the line near **1.96 ppm**.
+2. Follow the HSQC link near **1.97 / 21.2 ppm**.
+3. Follow the nearby **¹³C** line around **21.23 ppm**.
+
+The extra correlation is evidence worth investigating. The deposited drawing shows the keto form. A minor enol form could account for some extra signals, but this comparison alone cannot identify them.
+
+## 5. Save the analysis
+
+Use **Export** to save the study report or a CSV. Check the report for applied processing settings and unresolved evidence. The active session lives in memory. Export before closing or trying a different model.
+
+The example recordings and structure come from [BMRB bmse000944](https://doi.org/10.13018/BMSE000944). See [licenses and attribution](licenses.md).

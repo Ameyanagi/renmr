@@ -1,0 +1,1218 @@
+//! Isotropic, liquid-state spin-½ spectra and whole-trace refinement.
+//! Frequencies are positive offsets in Hz from 0 ppm. A single, common
+//! Lorentzian full width at half maximum is fitted to an absorptive trace.
+
+use crate::Result;
+
+mod mixture;
+mod quantum;
+pub use mixture::{Contribution, Evidence, LibraryFit, MixtureFit, fit_library, fit_mixture};
+use quantum::Hamiltonian;
+mod compare;
+pub use compare::{CandidateFit, Comparison, compare, compare_with_cancel};
+mod report;
+pub use report::{Multiplet, multiplets};
+
+#[derive(Clone, Debug)]
+pub struct Spin {
+    pub ppm: f64,
+    /// Standard deviation of the prior, unchanged by refinement.
+    pub sigma_ppm: f64,
+    /// Number of magnetically equivalent nuclei at this site.
+    pub count: usize,
+    /// Hold the chemical shift fixed, including during assignment.
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Coupling {
+    /// Indices into System::spins. Each unordered pair occurs at most once.
+    pub a: usize,
+    pub b: usize,
+    /// Signed coupling between each pair of nuclei across these sites.
+    pub hz: f64,
+    pub sigma_hz: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct System {
+    pub spins: Vec<Spin>,
+    pub couplings: Vec<Coupling>,
+    pub linewidth_hz: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Line {
+    pub ppm: f64,
+    /// Integrated weight, summed to one per nucleus.
+    pub intensity: f64,
+    /// Site with the largest transition amplitude. Strongly mixed transitions
+    /// can belong to multiple sites, so this is only a display association.
+    pub spin: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Fit {
+    pub system: System,
+    pub simulated: Vec<f64>,
+    /// Measured minus simulated, including unassigned peaks.
+    pub residual: Vec<f64>,
+    pub scale: f64,
+    /// Ratio of residual and experimental L2 norms.
+    pub relative_error: f64,
+    /// Relative L2 error within ±20 Hz of supported spin centers. Each
+    /// measured point counts once, including any unresolved overlapping lines.
+    pub site_error: Option<f64>,
+    /// Robust residual loss relative to a blank model plus prior penalties.
+    /// Smaller is better. This is neither a probability nor an identity test.
+    pub score: f64,
+    /// Fraction of predicted intensity supported by data at each site.
+    pub support: Vec<f64>,
+    /// Positive observed maxima remaining after the fit, strongest first.
+    pub unexplained_ppm: Vec<f64>,
+    pub poor_match: bool,
+    pub warnings: Vec<String>,
+    pub evaluations: usize,
+}
+
+// Descriptive warnings shared by comparisons of fit starts and structures.
+const CLOSE_SCORE: f64 = 0.02;
+
+fn limited_resolution(width_hz: f64, bin_hz: f64) -> bool {
+    width_hz > 3.0 || bin_hz > width_hz
+}
+
+fn validate(system: &System, mhz: f64) -> Result<()> {
+    if !(mhz.is_finite()
+        && mhz > 0.0
+        && system.linewidth_hz.is_finite()
+        && system.linewidth_hz > 0.0)
+    {
+        return Err("Field frequency and linewidth must be positive and finite".into());
+    }
+    if system.spins.is_empty()
+        || system.spins.iter().any(|s| {
+            !s.ppm.is_finite()
+                || !(1..=64).contains(&s.count)
+                || !s.sigma_ppm.is_finite()
+                || s.sigma_ppm < 0.0
+        })
+    {
+        return Err("Expected finite shifts and uncertainties, with 1–64 nuclei per site".into());
+    }
+    let mut pairs = std::collections::BTreeSet::new();
+    for j in &system.couplings {
+        if j.a == j.b
+            || j.a.max(j.b) >= system.spins.len()
+            || !j.hz.is_finite()
+            || !j.sigma_hz.is_finite()
+            || j.sigma_hz < 0.0
+            || !pairs.insert((j.a.min(j.b), j.a.max(j.b)))
+        {
+            return Err("Invalid coupling, site index or duplicate coupling pair".into());
+        }
+    }
+    Ok(())
+}
+
+// First-order templates provide initial shift guesses only. They are
+// never used to evaluate a starting point, a trial step or a fitted trace.
+fn seed_template(system: &System, i: usize, mhz: f64) -> Vec<Line> {
+    let s = &system.spins[i];
+    let mut local = vec![Line {
+        spin: i,
+        ppm: s.ppm,
+        intensity: s.count as f64,
+    }];
+    for j in &system.couplings {
+        let other = if j.a == i {
+            j.b
+        } else if j.b == i {
+            j.a
+        } else {
+            continue;
+        };
+        split(&mut local, j.hz / mhz, system.spins[other].count);
+    }
+    local
+}
+
+// Binomial weights for n equivalent spin-½ neighbours. Limit the number of
+// satellites retained per split site in large networks.
+fn split(lines: &mut Vec<Line>, j_ppm: f64, n: usize) {
+    if j_ppm == 0.0 {
+        return;
+    }
+    let old = std::mem::take(lines);
+    let mut weight = 0.5_f64.powi(n as i32);
+    for k in 0..=n {
+        let offset = (k as f64 - n as f64 * 0.5) * j_ppm;
+        lines.extend(old.iter().map(|l| Line {
+            ppm: l.ppm + offset,
+            intensity: l.intensity * weight,
+            spin: l.spin,
+        }));
+        weight *= (n - k) as f64 / (k + 1) as f64;
+    }
+    const MAX: usize = 512;
+    if lines.len() > MAX {
+        lines.sort_unstable_by(|a, b| a.ppm.total_cmp(&b.ppm));
+        lines.dedup_by(|a, b| {
+            if (a.ppm - b.ppm).abs() > 1e-9 {
+                return false;
+            }
+            b.intensity += a.intensity;
+            true
+        });
+        if lines.len() > MAX {
+            // Replace contiguous bins by their intensity-weighted centroids.
+            let sorted = std::mem::take(lines);
+            for bin in sorted.chunks(sorted.len().div_ceil(MAX)) {
+                let intensity = bin.iter().map(|l| l.intensity).sum::<f64>();
+                lines.push(Line {
+                    spin: bin[0].spin,
+                    intensity,
+                    ppm: bin.iter().map(|l| l.ppm * l.intensity).sum::<f64>() / intensity,
+                });
+            }
+        }
+    }
+}
+
+/// Compute transition positions and integrated intensities before broadening.
+/// Every connected component retains all isotropic couplings. A component
+/// exceeding 4096 basis states across equivalent-spin sectors or 128 states
+/// per magnetization block returns an error.
+pub fn lines(system: &System, mhz: f64) -> Result<Vec<Line>> {
+    validate(system, mhz)?;
+    Hamiltonian::new(system, false)?.lines(system, mhz)
+}
+
+/// Generate a complex direct FID for a nonselective pulse from the full
+/// spin-½ Hamiltonian. The direct FFT convention here is descending ppm
+/// without conjugation. The supplied angles are the phase corrections in
+/// degrees at the carrier and across the sweep. Each transition decays with
+/// the system's common Lorentzian linewidth. No first-point weighting, noise,
+/// receiver transient or digital filter is included.
+pub fn simulate_fid(
+    system: &System,
+    axis: &crate::Axis,
+    phase_deg: [f64; 2],
+) -> Result<Vec<crate::C>> {
+    use crate::C;
+    use std::f64::consts::{PI, TAU};
+    if axis.mode != crate::Mode::Direct
+        || axis.points == 0
+        || axis.delay != 0.
+        || axis.conjugate
+        || !axis.width_hz.is_finite()
+        || axis.width_hz <= 0.
+        || !axis.center_ppm.is_finite()
+        || phase_deg.iter().any(|x| !x.is_finite())
+    {
+        return Err("Expected a calibrated direct axis without delay or conjugation and finite phase angles".into());
+    }
+    let transitions = lines(system, axis.frequency_mhz)?;
+    let mut fid = Vec::new();
+    fid.try_reserve_exact(axis.points)
+        .map_err(|_| "FID too large")?;
+    fid.resize(axis.points, C::ZERO);
+    let decay = (-PI * system.linewidth_hz / axis.width_hz).exp();
+    for line in transitions {
+        let offset = (axis.center_ppm - line.ppm) * axis.frequency_mhz / axis.width_hz;
+        if offset.abs() >= 0.5 {
+            return Err(
+                "Transition outside the acquisition window. Increase the sweep width.".into(),
+            );
+        }
+        let step = C::from_polar(decay, TAU * offset);
+        let mut z = C::from_polar(
+            line.intensity,
+            -(phase_deg[0] + phase_deg[1] * offset).to_radians(),
+        );
+        for v in &mut fid {
+            *v += z;
+            z *= step;
+        }
+    }
+    Ok(fid)
+}
+
+struct Grid {
+    start: f64,
+    step: f64,
+    hz: f64,
+}
+
+impl Grid {
+    fn new(ppm: &[f64], mhz: f64) -> Result<Self> {
+        if ppm.len() < 2 {
+            return Err("Need at least two spectral samples".into());
+        }
+        let step = (ppm[ppm.len() - 1] - ppm[0]) / (ppm.len() - 1) as f64;
+        if step == 0.0
+            || !step.is_finite()
+            || ppm.iter().enumerate().any(|(i, x)| {
+                !x.is_finite() || (x - (ppm[0] + i as f64 * step)).abs() > step.abs() * 1e-4
+            })
+        {
+            return Err("Expected a uniform, finite ppm axis".into());
+        }
+        Ok(Self {
+            start: ppm[0],
+            step,
+            hz: step.abs() * mhz,
+        })
+    }
+
+    fn index(&self, ppm: f64) -> f64 {
+        (ppm - self.start) / self.step
+    }
+
+    fn render(&self, lines: &[Line], linewidth: f64, y: &mut [f64]) {
+        let half = 0.5 * linewidth / self.hz;
+        // Truncate distant Lorentzian tails below 0.025% of line height.
+        let radius = (64.0 * half).ceil() as usize;
+        y.fill(0.0);
+        for line in lines {
+            let x = self.index(line.ppm);
+            // Include exactly the samples within the symmetric tail cutoff,
+            // regardless of whether shifts run high-to-low or low-to-high.
+            let start = (x - radius as f64).ceil() as usize;
+            let end = (((x + radius as f64).floor() + 1.) as usize).min(y.len());
+            if end <= start {
+                continue;
+            }
+            let amplitude = line.intensity * 2.0 / (std::f64::consts::PI * linewidth);
+            for (i, point) in y[start..end].iter_mut().enumerate() {
+                let t = ((start + i) as f64 - x) / half;
+                *point += amplitude / (1.0 + t * t);
+            }
+        }
+    }
+}
+
+/// Sample an area-normalized absorption spectrum on a uniform ppm grid,
+/// ascending or descending. Intensities are per Hz.
+pub fn simulate(system: &System, ppm: &[f64], mhz: f64) -> Result<Vec<f64>> {
+    let sticks = lines(system, mhz)?;
+    let grid = Grid::new(ppm, mhz)?;
+    let mut y = vec![0.0; ppm.len()];
+    grid.render(&sticks, system.linewidth_hz, &mut y);
+    Ok(y)
+}
+
+fn free(s: &Spin) -> bool {
+    !s.pinned && s.sigma_ppm > 0.0
+}
+
+// A robust Huber loss in units of the largest measured absorption.
+// Outliers such as a residual solvent peak still contribute to the score.
+const HUBER: f64 = 0.065;
+fn loss(x: f64) -> f64 {
+    let a = x.abs();
+    if a <= HUBER {
+        a * a
+    } else {
+        HUBER * (2.0 * a - HUBER)
+    }
+}
+
+// Coordinates are in ppm, Hz and log linewidth. A parameter's prior
+// supplies both its search interval and its quadratic penalty.
+#[derive(Clone, Copy)]
+enum Parameter {
+    Shift(usize),
+    Coupling(usize),
+    Width,
+}
+
+impl Parameter {
+    fn value(self, system: &System) -> f64 {
+        match self {
+            Self::Shift(i) => system.spins[i].ppm,
+            Self::Coupling(i) => system.couplings[i].hz,
+            Self::Width => system.linewidth_hz.ln(),
+        }
+    }
+
+    fn assign(self, system: &mut System, x: f64) {
+        match self {
+            Self::Shift(i) => system.spins[i].ppm = x,
+            Self::Coupling(i) => system.couplings[i].hz = x,
+            Self::Width => system.linewidth_hz = x.exp(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Coordinate {
+    parameter: Parameter,
+    center: f64,
+    radius: f64,
+    penalty: f64,
+}
+
+impl Coordinate {
+    fn step(self, width: f64, mhz: f64) -> f64 {
+        match self.parameter {
+            Parameter::Shift(_) => width / mhz,
+            Parameter::Coupling(_) => width.min(self.radius / 3.5),
+            Parameter::Width => 0.6,
+        }
+    }
+
+    fn move_by(self, system: &mut System, delta: f64) {
+        let x = self.parameter.value(system) + delta;
+        self.parameter.assign(
+            system,
+            x.clamp(self.center - self.radius, self.center + self.radius),
+        );
+    }
+}
+
+// Gaussian elimination for the positive definite, damped normal equations.
+fn solve_damped(matrix: &mut [Vec<f64>], step: &mut [f64]) {
+    let n = step.len();
+    for i in 0..n {
+        for j in i + 1..n {
+            let (above, below) = matrix.split_at_mut(j);
+            let (pivot, row) = (&above[i], &mut below[0]);
+            let factor = row[i] / pivot[i];
+            for (entry, &x) in row.iter_mut().zip(pivot).skip(i + 1) {
+                *entry -= factor * x;
+            }
+            step[j] -= factor * step[i];
+        }
+    }
+    for i in (0..n).rev() {
+        for j in i + 1..n {
+            step[i] -= matrix[i][j] * step[j];
+        }
+        step[i] /= matrix[i][i];
+    }
+}
+struct Trace<'a> {
+    prior: &'a System,
+    quantum: Hamiltonian,
+    coordinates: Vec<Coordinate>,
+    mhz: f64,
+    grid: Grid,
+    data: Vec<f64>,
+    blank: f64,
+    peaks: Vec<usize>,
+    model: Vec<f64>,
+    evaluations: usize,
+}
+
+impl Trace<'_> {
+    // Match translated first-order templates against the remaining signal.
+    // Each resolved line may anchor the template; no experimental multiplet
+    // boundaries, pattern labels or pre-assigned peaks are needed.
+    fn seed(&self, reverse: bool, width: f64, cancelled: &impl Fn() -> bool) -> Result<System> {
+        let mut system = self.prior.clone();
+        system.linewidth_hz = width;
+        let mut templates = Vec::new();
+        for (i, s) in system.spins.iter().enumerate() {
+            let mut local = seed_template(&system, i, self.mhz);
+            local.sort_unstable_by(|a, b| b.intensity.total_cmp(&a.intensity));
+            let mut anchors: Vec<f64> = Vec::new();
+            for l in &local {
+                if anchors
+                    .iter()
+                    .all(|&p| (p - l.ppm).abs() * self.mhz > width * 0.5)
+                {
+                    anchors.push(l.ppm);
+                    if anchors.len() == 8 {
+                        break;
+                    }
+                }
+            }
+            let profile = |p: f64| {
+                local
+                    .iter()
+                    .map(|l| l.intensity / (1.0 + (2.0 * self.mhz * (p - l.ppm) / width).powi(2)))
+                    .sum::<f64>()
+            };
+            let height = anchors.iter().copied().map(profile).fold(0.0_f64, f64::max);
+            let mut candidates = vec![s.ppm];
+            if free(s) {
+                for &peak in &self.peaks {
+                    let x = self.grid.start + peak as f64 * self.grid.step;
+                    for &anchor in &anchors {
+                        if (x - anchor).abs() <= 3.5 * s.sigma_ppm {
+                            candidates.push(s.ppm + (x - anchor));
+                        }
+                    }
+                }
+            }
+            templates.push((i, local, height, candidates));
+        }
+        let max_height = templates.iter().map(|t| t.2).fold(0.0_f64, f64::max);
+        templates.sort_by(|a, b| {
+            let first = free(&system.spins[a.0]).cmp(&free(&system.spins[b.0]));
+            first.then_with(|| {
+                if reverse {
+                    a.2.total_cmp(&b.2)
+                } else {
+                    b.2.total_cmp(&a.2)
+                }
+            })
+        });
+        let mut remaining = self.data.clone();
+        let mut model = vec![0.0; remaining.len()];
+        for (i, mut local, _, candidates) in templates {
+            if cancelled() {
+                return Err("Fit cancelled".into());
+            }
+            let s = &mut system.spins[i];
+            let mut best = f64::NEG_INFINITY;
+            let mut offset = 0.0;
+            for center in candidates {
+                let delta = center - s.ppm;
+                let mut reward = 0.0;
+                for l in &local {
+                    let x = self.grid.index(l.ppm + delta).round();
+                    let radius = (width / self.grid.hz * 0.6).ceil().min(12.0);
+                    let a = ((x - radius) as usize).min(remaining.len());
+                    let b = ((x + radius + 1.0) as usize).min(remaining.len());
+                    let y = remaining[a..b].iter().copied().fold(0.0_f64, f64::max);
+                    // Saturation limits the leverage of isolated strong peaks.
+                    reward += l.intensity * (y * max_height / l.intensity).min(1.0);
+                }
+                reward /= s.count as f64;
+                if free(s) {
+                    reward -= 0.035 * (delta / s.sigma_ppm).powi(2);
+                }
+                if reward > best {
+                    best = reward;
+                    offset = delta;
+                }
+            }
+            s.ppm += offset;
+            for l in &mut local {
+                l.ppm += offset;
+            }
+            self.grid.render(&local, width, &mut model);
+            let scale = std::f64::consts::PI * width / (2.0 * max_height);
+            for (y, x) in remaining.iter_mut().zip(&model) {
+                *y -= scale * x;
+            }
+        }
+        Ok(system)
+    }
+
+    fn evaluate(&mut self, system: &System) -> Result<(f64, f64)> {
+        self.evaluations += 1;
+        let sticks = self.quantum.lines(system, self.mhz)?;
+        self.grid
+            .render(&sticks, system.linewidth_hz, &mut self.model);
+        // Eliminate a single common nonnegative amplitude by iteratively
+        // reweighted projection. Relative site integrals remain constrained.
+        let mut scale = 0.0;
+        for iter in 0..3 {
+            let (mut xy, mut xx) = (0.0, 0.0);
+            for (&x, &y) in self.model.iter().zip(&self.data) {
+                if x == 0.0 {
+                    continue;
+                }
+                let r: f64 = y - x * scale;
+                let w = if iter == 0 || r.abs() <= HUBER {
+                    1.0
+                } else {
+                    HUBER / r.abs()
+                };
+                xy += w * x * y;
+                xx += w * x * x;
+            }
+            if xx > 0.0 {
+                scale = (xy / xx).max(0.0);
+            }
+        }
+        let error = self
+            .model
+            .iter()
+            .zip(&self.data)
+            .map(|(&x, &y)| loss(y - x * scale))
+            .sum::<f64>()
+            / self.blank;
+        let penalty: f64 = self
+            .coordinates
+            .iter()
+            .map(|c| c.penalty * (c.parameter.value(system) - c.center).powi(2))
+            .sum();
+        Ok((error + penalty, scale))
+    }
+
+    fn refine(
+        &mut self,
+        mut system: System,
+        mut best: f64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(System, f64)> {
+        // Coordinate pattern search at successively finer physical scales.
+        // Couplings are shared edges, so both sides move together.
+        for factor in [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125] {
+            // Dense systems exceed the joint solver limit. Repeat a sweep when
+            // moving one coordinate changes the optimum of its neighbors.
+            let passes = if self.coordinates.len() > 12 { 3 } else { 1 };
+            for _ in 0..passes {
+                let prev = best;
+                let width = system.linewidth_hz.max(self.grid.hz);
+                for i in 0..self.coordinates.len() {
+                    if cancelled() {
+                        return Err("Fit cancelled".into());
+                    }
+                    let c = self.coordinates[i];
+                    let value = c.parameter.value(&system);
+                    let mut chosen = value;
+                    for sign in [-1.0, 1.0] {
+                        c.parameter.assign(&mut system, value);
+                        c.move_by(&mut system, sign * factor * c.step(width, self.mhz));
+                        let score = self.evaluate(&system)?.0;
+                        if score < best {
+                            chosen = c.parameter.value(&system);
+                            best = score;
+                        }
+                    }
+                    c.parameter.assign(&mut system, chosen);
+                }
+                if prev - best < 1e-6 {
+                    break;
+                }
+            }
+        }
+        Ok((system, best))
+    }
+
+    // Joint damped Gauss-Newton steps resolve correlated shifts and J that
+    // stall coordinate search. Limit the storage of full-trace derivatives.
+    fn polish(
+        &mut self,
+        system: &mut System,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Option<f64>> {
+        let n = self.coordinates.len();
+        if n > 12 || self.grid.hz > system.linewidth_hz {
+            return Ok(None);
+        }
+        let mut improved = None;
+        for _ in 0..4 {
+            let (best, scale) = self.evaluate(system)?;
+            let predicted: Vec<_> = self.model.iter().map(|x| x * scale).collect();
+            let residual: Vec<_> = self
+                .data
+                .iter()
+                .zip(&predicted)
+                .map(|(y, x)| y - x)
+                .collect();
+            let weights: Vec<_> = residual
+                .iter()
+                .map(|r| (HUBER / r.abs()).min(1.) / self.blank)
+                .collect();
+            let mut columns = Vec::with_capacity(n);
+            for i in 0..n {
+                if cancelled() {
+                    return Err("Fit cancelled".into());
+                }
+                let c = self.coordinates[i];
+                let mut trial = system.clone();
+                let delta = 0.001 * c.step(system.linewidth_hz, self.mhz);
+                c.parameter
+                    .assign(&mut trial, c.parameter.value(system) + delta);
+                let (_, scale) = self.evaluate(&trial)?;
+                let column: Vec<_> = self
+                    .model
+                    .iter()
+                    .zip(&predicted)
+                    .map(|(x, base)| (x * scale - base) / delta)
+                    .collect();
+                columns.push(column);
+            }
+            // Normal equations include the same Huber weights and priors
+            // as the score. Damping keeps the system positive definite.
+            let dot = |a: &[f64], b: &[f64]| {
+                a.iter()
+                    .zip(b)
+                    .zip(&weights)
+                    .map(|((x, y), w)| x * y * w)
+                    .sum::<f64>()
+            };
+            let mut matrix = vec![vec![0.; n]; n];
+            let mut step = vec![0.; n];
+            for (i, c) in self.coordinates.iter().enumerate() {
+                step[i] = dot(&columns[i], &residual)
+                    + c.penalty * (c.center - c.parameter.value(system));
+                for j in 0..=i {
+                    let value = dot(&columns[i], &columns[j]);
+                    matrix[i][j] = value;
+                    matrix[j][i] = value;
+                }
+                matrix[i][i] = (matrix[i][i] + c.penalty) * 1.001;
+            }
+            solve_damped(&mut matrix, &mut step);
+            let mut trial = system.clone();
+            for (&c, delta) in self.coordinates.iter().zip(step) {
+                c.move_by(&mut trial, delta);
+            }
+            let score = self.evaluate(&trial)?.0;
+            if score >= best {
+                break;
+            }
+            *system = trial;
+            improved = Some(score);
+            if best - score < 1e-9 {
+                break;
+            }
+        }
+        Ok(improved)
+    }
+}
+
+/// Fit shifts, signed couplings, a shared linewidth and a shared amplitude.
+/// Set a parameter's prior uncertainty to zero to hold it fixed.
+pub fn fit(system: &System, ppm: &[f64], measured: &[f64], mhz: f64) -> Result<Fit> {
+    fit_with_cancel(system, ppm, measured, mhz, || false)
+}
+
+/// Interruptible variant. No partial fit is returned after cancellation.
+pub fn fit_with_cancel(
+    system: &System,
+    ppm: &[f64],
+    measured: &[f64],
+    mhz: f64,
+    cancelled: impl Fn() -> bool,
+) -> Result<Fit> {
+    fit_from_with_cancel(system, system, ppm, measured, mhz, cancelled)
+}
+
+/// Fit from an explicit starting point. The prior system supplies the spin
+/// topology, fixed parameters, uncertainties and centers for the penalties.
+/// Initial values change only the first start, which is always refined when edited.
+pub fn fit_from_with_cancel(
+    system: &System,
+    initial: &System,
+    ppm: &[f64],
+    measured: &[f64],
+    mhz: f64,
+    cancelled: impl Fn() -> bool,
+) -> Result<Fit> {
+    validate(system, mhz)?;
+    if !system
+        .spins
+        .iter()
+        .map(|s| s.count)
+        .eq(initial.spins.iter().map(|s| s.count))
+        || !system
+            .couplings
+            .iter()
+            .map(|j| (j.a, j.b))
+            .eq(initial.couplings.iter().map(|j| (j.a, j.b)))
+    {
+        return Err("Initial values must match the prior sites and coupling pairs in order".into());
+    }
+    let mut start = system.clone();
+    start.linewidth_hz = initial.linewidth_hz;
+    let mut edited = start.linewidth_hz != system.linewidth_hz;
+    for (s, guess) in start.spins.iter_mut().zip(&initial.spins) {
+        if free(s) {
+            edited |= s.ppm != guess.ppm;
+            s.ppm = guess.ppm;
+        }
+    }
+    for (j, guess) in start.couplings.iter_mut().zip(&initial.couplings) {
+        if j.sigma_hz > 0. {
+            edited |= j.hz != guess.hz;
+            j.hz = guess.hz;
+        }
+    }
+    if edited {
+        validate(&start, mhz)?;
+    }
+    let grid = Grid::new(ppm, mhz)?;
+    let max = measured.iter().copied().fold(0.0_f64, f64::max);
+    if measured.len() != ppm.len() || max <= 0.0 || measured.iter().any(|y| !y.is_finite()) {
+        return Err("Expected a finite absorptive trace matching the ppm grid".into());
+    }
+    if cancelled() {
+        return Err("Fit cancelled".into());
+    }
+    let data: Vec<_> = measured.iter().map(|&y| y / max).collect();
+    let mut peaks: Vec<_> = (1..data.len() - 1)
+        .filter(|&i| data[i] > 0.005 && data[i] > data[i - 1] && data[i] >= data[i + 1])
+        .collect();
+    peaks.sort_unstable_by(|&a, &b| data[b].total_cmp(&data[a]));
+    peaks.truncate(256);
+    let blank = data.iter().copied().map(loss).sum();
+    let mut coordinates = vec![];
+    let penalty = 0.025 / system.spins.len() as f64;
+    for (i, s) in system.spins.iter().enumerate().filter(|(_, s)| free(s)) {
+        coordinates.push(Coordinate {
+            parameter: Parameter::Shift(i),
+            center: s.ppm,
+            radius: 3.5 * s.sigma_ppm,
+            penalty: penalty / s.sigma_ppm.powi(2),
+        });
+    }
+    for (i, j) in system
+        .couplings
+        .iter()
+        .enumerate()
+        .filter(|(_, j)| j.sigma_hz > 0.)
+    {
+        coordinates.push(Coordinate {
+            parameter: Parameter::Coupling(i),
+            center: j.hz,
+            radius: 3.5 * j.sigma_hz,
+            penalty: penalty / j.sigma_hz.powi(2),
+        });
+    }
+    coordinates.push(Coordinate {
+        parameter: Parameter::Width,
+        center: system.linewidth_hz.ln(),
+        radius: 2.3,
+        penalty: 0.008,
+    });
+    let mut trace = Trace {
+        prior: system,
+        coordinates,
+        quantum: Hamiltonian::new(system, true)?,
+        mhz,
+        grid,
+        data,
+        peaks,
+        blank,
+        model: vec![0.0; ppm.len()],
+        evaluations: 0,
+    };
+    let mut starts = vec![start.clone()];
+    if system.spins.iter().any(free) {
+        starts.push(trace.seed(false, system.linewidth_hz, &cancelled)?);
+        starts.push(trace.seed(true, system.linewidth_hz * 1.7, &cancelled)?);
+    }
+    // Nearly coincident priors can all choose the same lines. Also propose
+    // starts at twice the linewidth so a small phase or baseline change
+    // cannot so easily hide a neighboring resonance. Rank every proposal
+    // using the complete Hamiltonian, retaining the user start when edited.
+    if system.spins.iter().enumerate().any(|(i, s)| {
+        free(s)
+            && system.spins[..i]
+                .iter()
+                .any(|t| (s.ppm - t.ppm).abs() * mhz <= 2. * system.linewidth_hz)
+    }) {
+        for reverse in [false, true] {
+            starts.push(trace.seed(reverse, 2. * system.linewidth_hz, &cancelled)?);
+        }
+    }
+    let mut ranked = Vec::new();
+    for (i, candidate) in starts.into_iter().enumerate() {
+        let score = trace.evaluate(&candidate)?.0;
+        ranked.push((candidate, score, edited && i == 0));
+    }
+    ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.total_cmp(&b.1)));
+    let mut finalists = Vec::new();
+    for (candidate, score, _) in ranked.into_iter().take(if edited { 3 } else { 2 }) {
+        finalists.push(trace.refine(candidate, score, &cancelled)?);
+    }
+    let (best, score) = finalists
+        .iter_mut()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    if let Some(improved) = trace.polish(best, &cancelled)? {
+        *score = improved;
+    }
+    // A coarse step on one shift can break a nearly symmetric multiplet or
+    // send a correlated J away from the solution. Also try a joint refinement
+    // directly from the supplied parameters, with the same loss and priors.
+    if let Some(score) = trace.polish(&mut start, &cancelled)? {
+        finalists.push((start, score));
+    }
+    finalists.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let (system, _) = finalists.pop().unwrap();
+    let (score, unit_scale) = trace.evaluate(&system)?;
+    let scale = unit_scale * max;
+    let simulated: Vec<_> = trace.model.iter().map(|&x| scale * x).collect();
+    let residual: Vec<_> = measured
+        .iter()
+        .zip(&simulated)
+        .map(|(y, m)| y - m)
+        .collect();
+    let relative_error = (residual.iter().map(|x| x * x).sum::<f64>()
+        / measured.iter().map(|x| x * x).sum::<f64>())
+    .sqrt();
+    let mut support = vec![0.0; system.spins.len()];
+    let mut totals = vec![0.0; support.len()];
+    for l in trace.quantum.lines(&system, mhz)? {
+        totals[l.spin] += l.intensity;
+        let x = trace.grid.index(l.ppm).round();
+        if x >= 0.0 && x < ppm.len() as f64 && simulated[x as usize] > 0.0 {
+            let i = x as usize;
+            support[l.spin] += l.intensity * (measured[i] / simulated[i]).clamp(0.0, 1.0);
+        }
+    }
+    let mut warnings = vec![];
+    if finalists.iter().any(|(alternative, other_score)| {
+        (other_score - score).abs() < CLOSE_SCORE
+            && alternative
+                .spins
+                .iter()
+                .zip(&system.spins)
+                .any(|(a, b)| (a.ppm - b.ppm).abs() * mhz > system.linewidth_hz)
+    }) {
+        warnings.push("Another fit with different site assignments has a similar score".into());
+    }
+    let mut missing = 0;
+    for (i, (value, total)) in support.iter_mut().zip(totals).enumerate() {
+        if total == 0.0 {
+            warnings.push(format!(
+                "Site {} has no separately resolved transitions",
+                i + 1
+            ));
+            continue;
+        }
+        *value /= total;
+        if *value < 0.4 {
+            warnings.push(format!(
+                "Weak or missing signal for site {} near {:.3} ppm",
+                i + 1,
+                system.spins[i].ppm
+            ));
+            missing += 1;
+        }
+        let p = &trace.prior.spins[i];
+        if (system.spins[i].ppm - p.ppm).abs() > 2.0 * p.sigma_ppm {
+            warnings.push(format!(
+                "Site {} moved over two prior standard deviations",
+                i + 1
+            ));
+        }
+    }
+    for (j, p) in system.couplings.iter().zip(&trace.prior.couplings) {
+        if (j.hz - p.hz).abs() > 2.0 * p.sigma_hz {
+            warnings.push(format!(
+                "Coupling {}–{} differs from the prior by over two standard deviations",
+                j.a + 1,
+                j.b + 1
+            ));
+        }
+    }
+    // Leave solvent and reference signals in the residual. The caller can
+    // annotate likely origins using acquisition metadata unavailable here.
+    let mut unexplained_ppm: Vec<f64> = Vec::new();
+    for &i in &trace.peaks {
+        if residual[i] > 0.008 * max
+            && residual[i] > measured[i] * 0.5
+            && unexplained_ppm
+                .iter()
+                .all(|&p| (p - ppm[i]).abs() * mhz > system.linewidth_hz * 2.)
+        {
+            unexplained_ppm.push(if ppm[i].abs() < 0.0005 { 0. } else { ppm[i] });
+        }
+    }
+    // Heuristic review flags, not thresholds for assigning identity.
+    let poor_match = score > 0.45 || missing * 3 >= system.spins.len();
+    if poor_match {
+        warnings.push("Poor match. Check the candidate, referencing and additional species".into());
+    }
+    if limited_resolution(system.linewidth_hz, trace.grid.hz) {
+        warnings.push("Linewidth or sampling may obscure diagnostic splittings".into());
+    }
+    // Union of the same windows used in the assignment table, in sample
+    // order so the result is independent of axis direction and site order.
+    let radius = 20. / trace.grid.hz;
+    let mut centers: Vec<_> = system
+        .spins
+        .iter()
+        .zip(&support)
+        .filter(|(_, fraction)| **fraction >= 0.4)
+        .map(|(spin, _)| trace.grid.index(spin.ppm))
+        .collect();
+    centers.sort_unstable_by(f64::total_cmp);
+    let (mut end, mut error, mut power) = (0, 0., 0.);
+    for center in centers {
+        let start = end.max((center - radius).round() as usize);
+        end = ((center + radius).round() as usize).min(measured.len());
+        for i in start..end {
+            error += residual[i].powi(2);
+            power += measured[i].powi(2);
+        }
+    }
+    let site_error = (power > 0.).then(|| (error / power).sqrt());
+    Ok(Fit {
+        system,
+        simulated,
+        residual,
+        scale,
+        relative_error,
+        site_error,
+        score,
+        support,
+        unexplained_ppm,
+        poor_match,
+        warnings,
+        evaluations: trace.evaluations,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn pair(a: (f64, usize), b: (f64, usize), hz: f64) -> System {
+        System {
+            spins: [a, b]
+                .into_iter()
+                .map(|(ppm, count)| Spin {
+                    ppm,
+                    count,
+                    sigma_ppm: 0.3,
+                    pinned: false,
+                })
+                .collect(),
+            couplings: vec![Coupling {
+                a: 0,
+                b: 1,
+                hz,
+                sigma_hz: 1.5,
+            }],
+            linewidth_hz: 1.0,
+        }
+    }
+
+    #[test]
+    fn strongly_coupled_ab_roof_matches_analytic_solution() {
+        // Delta nu = 6 Hz, J = 8 Hz. The hypotenuse is 10 Hz.
+        let mut sticks = lines(&pair((0.994, 1), (1.006, 1), 8.0), 500.0).unwrap();
+        sticks.sort_by(|a, b| a.ppm.total_cmp(&b.ppm));
+        assert_eq!(sticks.len(), 4);
+        for (l, (hz, intensity)) in
+            sticks
+                .iter()
+                .zip([(491., 0.1), (499., 0.9), (501., 0.9), (509., 0.1)])
+        {
+            assert!((l.ppm * 500. - hz).abs() < 1e-8);
+            assert!((l.intensity - intensity).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn refines_strongly_coupled_ab_against_analytic_lineshape() {
+        // Independent Lorentzian sum for the AB quartet above, FWHM = 1 Hz.
+        let ppm: Vec<_> = (0..=1000)
+            .map(|i| (480. + i as f64 * 0.04) / 500.)
+            .collect();
+        let measured: Vec<_> = ppm
+            .iter()
+            .map(|&p| {
+                [(491., 0.1), (499., 0.9), (501., 0.9), (509., 0.1)]
+                    .into_iter()
+                    .map(|(hz, area)| area / (1. + (2. * (500. * p - hz)).powi(2)))
+                    .sum::<f64>()
+            })
+            .collect();
+        let prior = pair((0.9945, 1), (1.0065, 1), 7.5);
+        let result = fit(&prior, &ppm, &measured, 500.).unwrap();
+        assert!(result.relative_error < 0.02, "{:?}", result.system);
+        assert!((result.system.spins[0].ppm - 0.994).abs() * 500. < 0.04);
+        assert!((result.system.spins[1].ppm - 1.006).abs() * 500. < 0.04);
+        assert!((result.system.couplings[0].hz - 8.).abs() < 0.1);
+    }
+
+    #[test]
+    fn equivalent_sectors_match_eight_individual_nuclei_in_simulation_and_fit() {
+        let mut grouped = pair((0.998, 3), (1.011, 2), 7.4);
+        grouped.spins.push(Spin {
+            ppm: 1.022,
+            count: 3,
+            ..grouped.spins[0].clone()
+        });
+        grouped.couplings.push(Coupling {
+            a: 1,
+            b: 2,
+            hz: -6.1,
+            sigma_hz: 1.5,
+        });
+        let mut expanded = System {
+            spins: vec![],
+            couplings: vec![],
+            linewidth_hz: 1.,
+        };
+        for site in &grouped.spins {
+            expanded.spins.extend(std::iter::repeat_n(
+                Spin {
+                    count: 1,
+                    ..site.clone()
+                },
+                site.count,
+            ));
+        }
+        for b in 3..5 {
+            for (a, hz) in (0..3).map(|i| (i, 7.4)).chain((5..8).map(|i| (i, -6.1))) {
+                expanded.couplings.push(Coupling {
+                    a,
+                    b,
+                    hz,
+                    sigma_hz: 1.5,
+                });
+            }
+        }
+        let ppm: Vec<_> = (0..1000).map(|i| 0.96001 + i as f64 * 0.0001).collect();
+        let expected = simulate(&expanded, &ppm, 500.).unwrap();
+        let actual = simulate(&grouped, &ppm, 500.).unwrap();
+        for (a, b) in actual.iter().zip(&expected) {
+            assert!((a - b).abs() < 1e-8, "{a} versus {b}");
+        }
+        let total: f64 = lines(&grouped, 500.)
+            .unwrap()
+            .iter()
+            .map(|l| l.intensity)
+            .sum();
+        assert!((total - 8.).abs() < 1e-9);
+        grouped.couplings[1].hz -= 0.25;
+        let result = fit(&grouped, &ppm, &expected, 500.).unwrap();
+        assert!(result.relative_error < 0.02, "{:?}", result.system);
+        assert!((result.system.couplings[1].hz + 6.1).abs() < 0.1);
+    }
+
+    #[test]
+    fn oversize_components_fail_instead_of_splitting_couplings() {
+        let mut system = pair((1., 1), (2., 1), 7.);
+        for i in 2..10 {
+            system.spins.push(system.spins[0].clone());
+            system.couplings.push(Coupling {
+                a: i - 1,
+                b: i,
+                hz: 0.01,
+                sigma_hz: 1.,
+            });
+        }
+        assert!(
+            lines(&system, 500.)
+                .unwrap_err()
+                .contains("magnetization block")
+        );
+        assert!(
+            fit(&system, &[0., 1.], &[0., 1.], 500.)
+                .unwrap_err()
+                .contains("magnetization block")
+        );
+        // A zero fixed link factors exactly. A zero starting J is still adjustable.
+        system.couplings[4].hz = 0.;
+        assert!(lines(&system, 500.).is_ok());
+        assert!(fit(&system, &[0., 1.], &[0., 1.], 500.).is_err());
+        system.couplings[4].sigma_hz = 0.;
+        assert!(fit(&system, &[0., 1.], &[0., 1.], 500.).is_ok());
+        assert!(
+            lines(&pair((1., 64), (2., 64), 1.), 500.)
+                .unwrap_err()
+                .contains("basis states")
+        );
+    }
+
+    #[test]
+    fn edited_start_preserves_prior_constraints_and_penalty() {
+        let mut prior = pair((1., 1), (1.10, 1), 4.);
+        prior.couplings[0].sigma_hz = 3.;
+        prior.spins[0].pinned = true;
+        let mut initial = pair((1., 1), (1.012, 1), 8.);
+        initial.linewidth_hz = 1.4;
+        let ppm: Vec<_> = (0..1000).map(|i| 0.95 + i as f64 / 5000.).collect();
+        let measured = simulate(&initial, &ppm, 500.).unwrap();
+        initial.spins[0].ppm = 2.;
+        initial.couplings[0].sigma_hz = 0.;
+        let result =
+            fit_from_with_cancel(&prior, &initial, &ppm, &measured, 500., || false).unwrap();
+        assert_eq!(result.system.spins[0].ppm, 1.);
+        assert!(result.system.spins[0].pinned);
+        assert_eq!(result.system.couplings[0].sigma_hz, 3.);
+        assert!(
+            (result.system.couplings[0].hz - 8.).abs() < 0.15,
+            "{:?}",
+            result.system
+        );
+        assert!((result.system.linewidth_hz - 1.4).abs() < 0.1);
+        assert!(result.score > 0.02);
+        initial.spins[0].count = 2;
+        assert!(fit_from_with_cancel(&prior, &initial, &ppm, &measured, 500., || false).is_err());
+    }
+
+    #[test]
+    fn first_order_weak_limit_matches_exact_ethyl_profile() {
+        let ethyl = pair((1.25, 3), (4.1, 2), 7.0);
+        let ppm: Vec<_> = (0..15000).map(|i| 5.0 - i as f64 / 3000.0).collect();
+        let grid = Grid::new(&ppm, 600.0).unwrap();
+        let full = simulate(&ethyl, &ppm, 600.0).unwrap();
+        let mut approximate = vec![0.0; ppm.len()];
+        let sticks: Vec<_> = (0..2)
+            .flat_map(|i| seed_template(&ethyl, i, 600.))
+            .collect();
+        assert_eq!(sticks.len(), 7);
+        grid.render(&sticks, 1.0, &mut approximate);
+        let sse: f64 = full
+            .iter()
+            .zip(approximate)
+            .map(|(y, x)| (y - x).powi(2))
+            .sum();
+        let norm: f64 = full.iter().map(|x| x * x).sum();
+        assert!((sse / norm).sqrt() < 0.05);
+        let larger = pair((1.0, 6), (3.0, 3), 6.9);
+        let total: f64 = lines(&larger, 600.)
+            .unwrap()
+            .iter()
+            .map(|l| l.intensity)
+            .sum();
+        assert!((total - 9.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn fits_shared_j_and_width_without_moving_pinned_site() {
+        let ppm: Vec<_> = (0..10000).map(|i| i as f64 / 2000.0).collect();
+        let mut truth = pair((1.29, 3), (4.21, 2), 7.2);
+        truth.linewidth_hz = 1.3;
+        let mut data = simulate(&truth, &ppm, 500.0).unwrap();
+        for y in &mut data {
+            *y *= 16.;
+        }
+        data[5500] += 1.5;
+        let mut prior = pair((1.29, 3), (4.12, 2), 7.0);
+        prior.spins[0].pinned = true;
+        let f = fit(&prior, &ppm, &data, 500.0).unwrap();
+        assert_eq!(prior.spins[0].ppm, f.system.spins[0].ppm);
+        assert!((f.system.spins[1].ppm - 4.21).abs() < 0.0002);
+        assert!((f.system.couplings[0].hz - 7.2).abs() < 0.1);
+        assert!((f.system.linewidth_hz - 1.3).abs() < 0.1);
+        assert!(f.residual[5500] > 1.4);
+        assert!(f.site_error.unwrap() < f.relative_error);
+        let selected = (0..data.len()).filter(|&i| {
+            f.system
+                .spins
+                .iter()
+                .any(|s| (ppm[i] - s.ppm).abs() * 500. < 20.)
+        });
+        let (err, power) = selected.fold((0., 0.), |(r, p), i| {
+            (r + f.residual[i].powi(2), p + data[i].powi(2))
+        });
+        assert!((f.site_error.unwrap() - (err / power).sqrt()).abs() < 0.0001);
+        assert!(!f.poor_match);
+        let bad = pair((0.4, 3), (2.0, 2), 7.0);
+        assert!(fit(&bad, &ppm, &data, 500.0).unwrap().poor_match);
+    }
+
+    #[test]
+    fn malformed_inputs_and_cancellation() {
+        let mut s = pair((1.0, 1), (2.0, 1), 7.);
+        assert!(
+            fit_with_cancel(&s, &[0., 1.], &[0., 1.], 500., || true)
+                .unwrap_err()
+                .contains("cancelled")
+        );
+        assert!(fit(&s, &[0., 1.], &[0., 0.], 500.).is_err());
+        assert!(simulate(&s, &[0., 1., 1.], 500.).is_err());
+        s.couplings.push(Coupling {
+            a: 1,
+            b: 0,
+            hz: -7.,
+            sigma_hz: 0.,
+        });
+        assert!(lines(&s, 500.).is_err());
+    }
+}

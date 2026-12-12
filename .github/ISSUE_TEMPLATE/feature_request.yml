@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest an improvement to ReNMR's library, interface or documentation.
+title: "[Feature] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Prefer synthetic or published examples. Share only material
+        you may redistribute and remove private details from screenshots and metadata.
+  - type: textarea
+    id: use_case
+    attributes:
+      label: What would you like to do?
+      description: Describe the task, where you use ReNMR and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: What would a successful result look like?
+      description: An example input and expected output, a sketch or a published reference can help us test the change.

@@ -1,0 +1,319 @@
+//! Local complex line fitting and robust circular regression. A line has an
+//! absorption and a dispersion channel. Fitting them together distinguishes
+//! a phase error from an off-grid line center or a slowly varying background.
+use crate::C;
+use std::f64::consts::{PI, TAU};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Line {
+    pub(super) x: f64,
+    pub(super) width: f64,
+    pub(super) angle: f64,
+    pub(super) weight: f64,
+}
+
+const R: usize = 6;
+const N: usize = 2 * R + 1;
+
+// Fit z(t) = b0 + b1*t + a/(t-p). Multiplying by t-p leaves a quadratic.
+// Projecting off 1, t and t² gives the complex pole p in one least-squares
+// step. The imaginary coordinate is the half width in sample units.
+fn fit(z: [C; N], noise: f64) -> Option<Line> {
+    let t = std::array::from_fn::<_, N, _>(|i| i as f64 - R as f64);
+    let linear = |values: &mut [C; N]| {
+        let mean = values.iter().sum::<C>() / N as f64;
+        let slope = values.iter().zip(t).map(|(v, x)| v * x).sum::<C>() / 182.;
+        for (v, x) in values.iter_mut().zip(t) {
+            *v -= mean + slope * x
+        }
+    };
+    let inner = |a: &[C; N], b: &[C; N]| a.iter().zip(b).map(|(x, y)| x.conj() * y).sum::<C>();
+    let energy = |a: &[C; N]| a.iter().map(|x| x.norm_sqr()).sum::<f64>();
+    let quad = |mut values: [C; N]| {
+        linear(&mut values);
+        let basis = t.map(|x| x * x - 14.);
+        let coefficient = values.iter().zip(basis).map(|(v, x)| v * x).sum::<C>() / 2002.;
+        for (v, x) in values.iter_mut().zip(basis) {
+            *v -= coefficient * x
+        }
+        values
+    };
+    let a = quad(z);
+    let b = quad(std::array::from_fn(|i| t[i] * z[i]));
+    let mut p = inner(&a, &b) / energy(&a);
+    let mut y = z;
+    linear(&mut y);
+    let power = energy(&y);
+    if power <= 100. * noise * noise {
+        return None;
+    }
+    // Refine the pole using variable projection. At each iteration project
+    // the derivative off the nuisance background and complex amplitude.
+    for iteration in 0..=4 {
+        if !(0.28..=5.).contains(&p.im) || p.re.abs() > 2. {
+            return None;
+        }
+        let mut h = t.map(|x| (C::from(x) - p).inv());
+        let mut dh = h.map(|v| v * v);
+        linear(&mut h);
+        let hh = energy(&h);
+        let amp = inner(&h, &y) / hh;
+        let residual = std::array::from_fn(|i| y[i] - h[i] * amp);
+        if iteration == 4 {
+            let error = (energy(&residual) / power).sqrt();
+            if error > 0.24 || p.re.abs() > 1.5 || p.im > 3.8 {
+                return None;
+            }
+            let snr = (power / N as f64).sqrt() / noise;
+            let precision = (error + 0.4 / snr + 0.009).recip();
+            return Some(Line {
+                x: p.re,
+                width: p.im,
+                angle: -(C::i() * amp).arg(),
+                weight: precision * (p.im / 1.8).min(1.),
+            });
+        }
+        linear(&mut dh);
+        let proj = inner(&h, &dh) / hh;
+        for i in 0..N {
+            dh[i] = (dh[i] - proj * h[i]) * amp
+        }
+        p += inner(&dh, &residual) / energy(&dh);
+    }
+    None
+}
+
+// Multiscale curvature suppresses slow baseline drift and does not require a
+// phase estimate. Use a robust noise floor for each spacing independently.
+fn lines(data: &[C]) -> Vec<Line> {
+    let n = data.len();
+    let mut found = Vec::new();
+    let mut power = Vec::with_capacity(n);
+    let mut sample = Vec::with_capacity(n.min(8192));
+    let mut step = 1;
+    while step <= (n / 96).max(1) && 2 * step * R < n {
+        let d = step * 2;
+        power.clear();
+        for i in d..n - d {
+            power.push(((data[i] - data[i - d]) + (data[i] - data[i + d])).norm_sqr());
+        }
+        sample.clear();
+        sample.extend(power.iter().step_by(n.div_ceil(8192)));
+        let mid = sample.len() / 2;
+        let median = *sample.select_nth_unstable_by(mid, f64::total_cmp).1;
+        let max = power.iter().copied().fold(0., f64::max);
+        let threshold = (median * 48.).max(max * 1e-10);
+        let noise = (median / 8.32).sqrt().max(max.sqrt() * 1e-8);
+        let mut candidates = Vec::new();
+        for (j, w) in power.windows(3).enumerate() {
+            let i = j + 1 + d;
+            if w[1] > threshold && w[1] >= w[0] && w[1] > w[2] && i >= step * R && i + step * R < n
+            {
+                candidates.push((w[1], i));
+            }
+        }
+        candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        for &(_, i) in candidates.iter().take(256) {
+            let z = std::array::from_fn(|j| data[i - step * R + j * step]);
+            if let Some(mut line) = fit(z, noise) {
+                line.x = (i as f64 + line.x * step as f64) / n as f64 - 0.5;
+                line.width *= step as f64 / n as f64;
+                found.push(line);
+            }
+        }
+        step *= 2;
+    }
+    found.sort_unstable_by(|a, b| b.weight.total_cmp(&a.weight));
+    let mut chosen = Vec::<Line>::new();
+    for line in found {
+        if chosen
+            .iter()
+            .all(|other| (line.x - other.x).abs() > 1.5 * line.width.max(other.width))
+        {
+            chosen.push(line);
+            if chosen.len() == 128 {
+                break;
+            }
+        }
+    }
+    chosen
+}
+
+fn wrap(x: f64, period: f64) -> f64 {
+    (x + period / 2.).rem_euclid(period) - period / 2.
+}
+
+// A crowded multiplet or a non-Lorentzian line can bias a local pole fit.
+// Compute a second candidate on the full sweep, accumulating the coherent
+// moment in narrow bins and searching only the first-order term. The optimal
+// zero-order phase for each slope is the negative angle of that moment.
+fn coherent(data: &[C]) -> [f64; 2] {
+    let bins = data.len().min(1024);
+    let mut moments = vec![C::ZERO; bins];
+    for (i, z) in data.iter().enumerate() {
+        let magnitude = z.norm();
+        moments[i * bins / data.len()] += z * magnitude * magnitude.sqrt();
+    }
+    let mut best = (0., [0.; 2]);
+    for deg in (-360..=360).step_by(2) {
+        let b = (deg as f64).to_radians();
+        let step = C::from_polar(1., b / bins as f64);
+        let mut phase = C::from_polar(1., b * (0.5 / bins as f64 - 0.5));
+        let mut total = C::ZERO;
+        for z in &moments {
+            total += z * phase;
+            phase *= step
+        }
+        let score = total.norm() * (1. - 0.001 * (b / TAU).powi(2));
+        if score > best.0 {
+            best = (score, [-total.arg(), b])
+        }
+    }
+    best.1
+}
+
+/// Estimate in radians at the carrier and across the entire sweep. Signed
+/// spectra skip the absorption-only score to avoid flipping inverted lines.
+pub(super) fn estimate(
+    data: &[C],
+    signed: bool,
+    warnings: &mut Vec<String>,
+) -> crate::Result<Option<[f64; 2]>> {
+    let found = lines(data);
+    let proposal = if signed {
+        signed_regression(&found)
+    } else {
+        regress(&found, false)
+    };
+    let Some(local) = proposal else {
+        return Ok(None);
+    };
+    let first = found[0];
+    let span = found
+        .iter()
+        .filter(|l| l.weight > first.weight * 0.05)
+        .map(|l| (l.x - first.x).abs())
+        .fold(0., f64::max);
+    if span < 0.015 {
+        warnings.push(
+            "Automatic phase limited to a constant. Peaks span too little of the sweep.".into(),
+        );
+        return Ok(Some(local));
+    }
+    if signed {
+        return Ok(Some(local));
+    }
+    let global = coherent(data);
+    let discrepancy = found
+        .iter()
+        .map(|l| wrap(local[0] - global[0] + l.x * (local[1] - global[1]), TAU).abs())
+        .fold(0., f64::max);
+    if discrepancy < 0.02 {
+        return Ok(Some(local));
+    }
+    // Use the same robust real-channel background for both trials, regardless
+    // of the final display settings. Neither trial overwrites the input.
+    let cost = |[a, b]: [f64; 2]| -> crate::Result<f64> {
+        let mut trial = data.to_vec();
+        super::rotate(&mut trial, a, b);
+        super::baseline(&mut trial, 48, super::BaselineMethod::Robust)?;
+        Ok(trial.iter().map(|z| z.re.min(0.).powi(2)).sum())
+    };
+    let (l, g) = (cost(local)?, cost(global)?);
+    let choice = if g < 0.90 * l { global } else { local };
+    if discrepancy > 0.35 && g.min(l) > 0.7 * g.max(l) {
+        warnings.push(
+            "Automatic phase estimates disagree. Check strong lines at both ends of the spectrum."
+                .into(),
+        );
+    }
+    Ok(Some(choice))
+}
+
+pub(super) fn signed_regression(lines: &[Line]) -> Option<[f64; 2]> {
+    let [a, b] = regress(lines, true)?;
+
+    // Demand coherent support for a ramp. A narrow cluster only determines
+    // its local phase, and a small improvement may simply fit scatter.
+    let total: f64 = lines.iter().map(|l| l.weight).sum();
+    let coherence = |slope: f64| {
+        lines
+            .iter()
+            .map(|l| C::from_polar(l.weight, 2. * (l.angle - slope * l.x)))
+            .sum::<C>()
+            / total
+    };
+    let flat = coherence(0.);
+    let score = (coherence(b) * C::from_polar(1., -2. * a)).re;
+    let (lo, hi) = lines
+        .iter()
+        .filter(|l| l.weight > 0.1 * lines[0].weight)
+        .fold((lines[0].x, lines[0].x), |(lo, hi), l| {
+            (lo.min(l.x), hi.max(l.x))
+        });
+    let span = hi - lo;
+    if span < 0.05 || score < flat.norm() + 0.01 {
+        return (flat.norm() > 0.8).then_some([flat.arg() / 2., 0.]);
+    }
+    // With sparse coverage a half-turn between the outer peaks can give
+    // an equally good fit but reverse their relative signs. Decline if
+    // another ordinary (±180° per sweep) ramp does that.
+    for other in [b - PI / span, b + PI / span] {
+        if other.abs() <= PI && coherence(other).norm() >= score - 0.01 {
+            return None;
+        }
+    }
+    (score > 0.8).then_some([a, b])
+}
+
+fn regress(found: &[Line], signed: bool) -> Option<[f64; 2]> {
+    let first = found.first()?;
+    let mult = if signed { 2. } else { 1. };
+    let period = TAU / mult;
+    let mut weights = [0.; 64];
+    for l in found {
+        weights[((l.x + 0.5) * 64.) as usize] += l.weight;
+    }
+    let weight = |l: &Line| l.weight / weights[((l.x + 0.5) * 64.) as usize].max(first.weight);
+    // A single cluster gives no independent evidence for a phase ramp.
+    let span = found
+        .iter()
+        .filter(|l| l.weight > first.weight * 0.05)
+        .map(|l| (l.x - first.x).abs())
+        .fold(0., f64::max);
+    let slope_limit = if span < 0.015 { 0 } else { 360 };
+    let mut best = (f64::NEG_INFINITY, 0., 0.);
+    for deg in (-slope_limit..=slope_limit).step_by(2) {
+        let slope = (deg as f64).to_radians();
+        let sum = found
+            .iter()
+            .map(|l| C::from_polar(weight(l), mult * (l.angle - l.x * slope)))
+            .sum::<C>();
+        let score = sum.norm() * (1. - 0.00025 * (slope / TAU).powi(2));
+        if score > best.0 {
+            best = (score, sum.arg() / mult, slope)
+        }
+    }
+    let (_, mut a, mut b) = best;
+    for tol in [30., 12., 6., 3., 2., 2., 2.] {
+        let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0., 0., 0., 0., 0.);
+        for l in found {
+            let error = wrap(l.angle - a - b * l.x, period);
+            let w = weight(l) / (1. + (error.to_degrees() / tol).powi(2));
+            sw += w;
+            sx += w * l.x;
+            sy += w * error;
+            sxx += w * l.x * l.x;
+            sxy += w * l.x * error;
+        }
+        let variance = sxx - sx * sx / sw;
+        let db = if slope_limit > 0 && variance > sw * 1e-6 {
+            ((sxy - sx * sy / sw) / variance).clamp(-TAU - b, TAU - b)
+        } else {
+            0.
+        };
+        a += (sy - sx * db) / sw;
+        b += db;
+    }
+    Some([wrap(a, if signed { PI } else { TAU }), b])
+}

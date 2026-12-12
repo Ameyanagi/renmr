@@ -1,0 +1,951 @@
+//! The measured trace stays in place as the chemist changes tools.
+use crate::{
+    NUM_FONT, UI_FONT,
+    icons::{Icon, IconArt},
+    lens::Lens,
+    molecule, plot,
+    work::*,
+};
+use iced::{
+    Border, Center, Color, Element, Fill, Font, Length, Padding, Right, Size, Theme, color, font,
+    widget::{
+        Column, Row, Space, button, canvas, column, container, mouse_area, opaque, pin, responsive,
+        row, scrollable, stack, text, text_input, tooltip,
+    },
+};
+mod advanced;
+mod inspector;
+mod recording;
+mod sheet;
+mod simulation;
+
+pub(super) const INK: Color = color!(0x202939);
+const MUTED: Color = color!(0x586779);
+const LINE: Color = color!(0xdfe4ec);
+const PANEL: Color = color!(0xf6f8fb);
+const WHITE: Color = Color::WHITE;
+const BLUE: Color = color!(0x245eea);
+const PALE: Color = color!(0xeaf1ff);
+const WARN: Color = color!(0x864607);
+const RED: Color = color!(0xb43145);
+const VIOLET: Color = color!(0x8051bb);
+const MED: Font = Font {
+    weight: font::Weight::Medium,
+    ..UI_FONT
+};
+const BOLD: Font = Font {
+    weight: font::Weight::Bold,
+    ..UI_FONT
+};
+type El<'a> = Element<'a, Msg>;
+fn txt<'a>(v: impl Into<String>, size: f32, c: Color) -> iced::widget::Text<'a> {
+    text(v.into()).font(UI_FONT).size(size).color(c)
+}
+fn sub<'a>(v: impl Into<String>) -> iced::widget::Text<'a> {
+    txt(v, 12., MUTED)
+}
+fn title<'a>(v: impl Into<String>) -> iced::widget::Text<'a> {
+    txt(v, 15., INK).font(MED)
+}
+fn num<'a>(v: impl Into<String>) -> iced::widget::Text<'a> {
+    txt(v, 12., INK).font(NUM_FONT)
+}
+fn shorten(v: &str, n: usize) -> String {
+    if v.chars().count() > n {
+        format!("{}…", v.chars().take(n - 1).collect::<String>())
+    } else {
+        v.to_owned()
+    }
+}
+fn solvent(v: &str) -> String {
+    v.replace("CDCl3", "CDCl₃")
+        .replace("DMSO-d6", "DMSO-d₆")
+        .replace("D2O", "D₂O")
+        .replace("CD3", "CD₃")
+}
+fn gap() -> Space {
+    Space::new().width(Fill)
+}
+fn surface(bg: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style::default().background(bg)
+}
+fn hair<'a>() -> El<'a> {
+    container(Space::new())
+        .height(1)
+        .width(Fill)
+        .style(surface(LINE))
+        .into()
+}
+fn divider<'a>(height: Length) -> El<'a> {
+    container(Space::new())
+        .width(1)
+        .height(height)
+        .style(surface(LINE))
+        .into()
+}
+fn sep<'a>() -> El<'a> {
+    container(divider(Length::Fixed(18.)))
+        .padding([0, 5])
+        .into()
+}
+fn icon<'a>(i: Icon, c: Color, n: f32) -> El<'a> {
+    canvas(IconArt(i, c)).width(n).height(n).into()
+}
+fn hint<'a>(content: impl Into<El<'a>>, tip: impl Into<String>) -> El<'a> {
+    tooltip(
+        content,
+        container(txt(tip, 12., WHITE)).padding([6, 9]).style(|_| {
+            container::Style::default()
+                .background(INK)
+                .border(Border::default().rounded(4))
+        }),
+        tooltip::Position::Bottom,
+    )
+    .gap(5)
+    .delay(iced::time::Duration::from_millis(400))
+    .into()
+}
+fn flat(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let fill = match status {
+            button::Status::Pressed => color!(0xdce6f9),
+            button::Status::Hovered if !active => color!(0xeef1f6),
+            _ if active => PALE,
+            _ => Color::TRANSPARENT,
+        };
+        button::Style {
+            background: Some(fill.into()),
+            text_color: if active { BLUE } else { INK },
+            border: Border::default().rounded(5),
+            ..Default::default()
+        }
+    }
+}
+fn ghost<'a>(v: impl Into<String>, m: Msg) -> iced::widget::Button<'a, Msg> {
+    button(txt(v, 13., INK).font(MED))
+        .padding([6, 9])
+        .on_press(m)
+        .style(flat(false))
+}
+fn tool<'a>(i: Icon, v: &str, m: Msg, on: bool) -> iced::widget::Button<'a, Msg> {
+    let c = if on { BLUE } else { INK };
+    let mut contents = row![icon(i, c, 16.)].align_y(Center).spacing(6);
+    if !v.is_empty() {
+        contents = contents.push(txt(v, 13., c).font(MED))
+    }
+    button(contents).padding([7, 8]).style(flat(on)).on_press(m)
+}
+fn primary<'a>(label: &str, action: Msg) -> iced::widget::Button<'a, Msg> {
+    button(txt(label, 13., WHITE).font(MED).align_x(Center).width(Fill))
+        .style(|_, s| button::Style {
+            text_color: WHITE,
+            background: Some(
+                match s {
+                    button::Status::Hovered => color!(0x1c4fcc),
+                    button::Status::Pressed => color!(0x133da6),
+                    button::Status::Disabled => MUTED,
+                    _ => BLUE,
+                }
+                .into(),
+            ),
+            border: Border::default().rounded(6),
+            ..Default::default()
+        })
+        .padding([10, 13])
+        .on_press(action)
+}
+fn check<'a>(name: &str, active: bool, action: Msg, c: Color) -> El<'a> {
+    let mark = container(if active {
+        icon(Icon::Check, WHITE, 10.)
+    } else {
+        Space::new().into()
+    })
+    .center(14)
+    .style(move |_| {
+        container::Style::default()
+            .background(if active { c } else { WHITE })
+            .border(Border::default().rounded(3).width(1).color(if active {
+                c
+            } else {
+                color!(0xa8b3c4)
+            }))
+    });
+    button(
+        row![mark, txt(name, 12., if active { INK } else { MUTED })]
+            .align_y(Center)
+            .spacing(6),
+    )
+    .padding([6, 5])
+    .style(flat(false))
+    .on_press(action)
+    .into()
+}
+fn status_text<'a>(s: &str) -> El<'a> {
+    let c = if s.starts_with("Opened")
+        || s.starts_with("Fit complete")
+        || s.starts_with("Example")
+        || s.ends_with("restored")
+        || s.starts_with("Screened")
+        || s.starts_with("Spectrum updated")
+    {
+        MUTED
+    } else {
+        WARN
+    };
+    txt(s, 12., c).into()
+}
+fn sample_group(d: &Document) -> String {
+    let path = d
+        .name
+        .rsplit_once("/pdata/")
+        .map_or(d.name.as_str(), |(a, _)| a);
+    path.rsplit_once('/')
+        .map_or_else(String::new, |(a, _)| a.to_owned())
+}
+fn sample(d: &Document) -> String {
+    let mut parts = d.name.rsplit('/');
+    let name = parts.next().unwrap_or_default();
+    if let Some("pdata") = parts.next() {
+        format!("{} · processed {name}", parts.next().unwrap_or("Bruker"))
+    } else {
+        name.to_string()
+    }
+}
+impl Workspace {
+    pub fn view(&self) -> El<'_> {
+        responsive(move |size| self.layout(size)).into()
+    }
+    fn layout(&self, size: Size) -> El<'_> {
+        let narrow = size.width < 1000.;
+        let left = if narrow { 10 } else { 17 };
+        let current = self.docs.get(self.active);
+        let mut head = row![
+            icon(Icon::Wave, BLUE, 23.),
+            txt("ReNMR", 18., INK).font(BOLD),
+            sep(),
+            button(
+                row![
+                    icon(Icon::Folder, INK, 17.),
+                    txt("Open", 13., INK).font(MED),
+                    icon(Icon::Down, MUTED, 11.)
+                ]
+                .align_y(Center)
+                .spacing(6)
+            )
+            .on_press(Msg::OpenMenu(Some(Menu::Open)))
+            .padding([7, 8])
+            .style(flat(self.menu == Some(Menu::Open)))
+        ]
+        .spacing(7)
+        .align_y(Center);
+        if let Some(d) = current {
+            head = head.push(sep());
+            let multiple = self.docs.len() > 1;
+            let group = sample_group(d);
+            let caption = if multiple && !group.is_empty() {
+                group.rsplit('/').next().unwrap().to_owned()
+            } else {
+                sample(d)
+            };
+            let mut name =
+                row![txt(shorten(&caption, if narrow { 16 } else { 27 }), 15., INK).font(MED)]
+                    .align_y(Center)
+                    .spacing(5);
+            if multiple {
+                name = name.push(icon(Icon::Down, INK, 12.));
+            }
+            head = head.push(hint(
+                button(name)
+                    .on_press(if multiple {
+                        Msg::OpenMenu(Some(Menu::Switcher))
+                    } else {
+                        Msg::Tab(Tab::Experiments)
+                    })
+                    .style(flat(false))
+                    .padding([5, 4]),
+                format!("{}  ·  Switch experiment", d.name),
+            ));
+            if self.demo && !narrow {
+                head = head.push(sub("Example"))
+            }
+            if multiple {
+                let compact = size.width < 1130. || self.docs.len() > 4;
+                for (i, doc) in self
+                    .docs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !compact || *i == self.active)
+                {
+                    let active = self.active == i;
+                    let caption = shorten(&sample(doc), if compact { 18 } else { 11 });
+                    head = head.push(hint(
+                        button(txt(caption, 13., if active { BLUE } else { MUTED }).font(MED))
+                            .padding([6, 9])
+                            .style(flat(active))
+                            .on_press(if compact {
+                                Msg::OpenMenu(Some(Menu::Switcher))
+                            } else {
+                                Msg::Switch(i)
+                            }),
+                        doc.name.clone(),
+                    ));
+                }
+            }
+            if !narrow && self.busy.is_none() {
+                head = head.push(sub(format!(
+                    "{}   {:.2} MHz    {}",
+                    if multiple { String::new() } else { d.label() },
+                    d.spectrum.axes[0].frequency_mhz,
+                    solvent(&d.spectrum.solvent)
+                )));
+            }
+            head = head.push(gap());
+            if let Some(busy) = self.busy {
+                head = head.push(sub(busy)).push(ghost("Cancel", Msg::Cancel));
+            }
+            if self.can_restore() {
+                head = head.push(hint(
+                    tool(Icon::Undo, "Undo", Msg::Restore, false),
+                    "Undo analysis change   ⌘Z / Ctrl+Z",
+                ))
+            }
+            head = head
+                .push(hint(
+                    tool(
+                        Icon::Spectra,
+                        if size.width > 1150. {
+                            "Experiments"
+                        } else {
+                            ""
+                        },
+                        Msg::Tab(Tab::Experiments),
+                        self.tab == Tab::Experiments && !self.closed,
+                    ),
+                    "Experiments, overlays and acquisition",
+                ))
+                .push(hint(
+                    tool(
+                        Icon::Help,
+                        "",
+                        Msg::Tab(Tab::Help),
+                        self.tab == Tab::Help && !self.closed,
+                    ),
+                    "Keyboard shortcuts   ?",
+                ))
+                .push(sep())
+                .push(tool(
+                    Icon::Upload,
+                    "Export",
+                    Msg::OpenMenu(Some(Menu::Export)),
+                    self.menu == Some(Menu::Export),
+                ))
+                .push(hint(
+                    tool(Icon::Side, "", Msg::Panel, self.closed),
+                    "Toggle inspector   ⌘B / Ctrl+B",
+                ));
+        } else {
+            head = head.push(gap());
+            if self.embedded {
+                head = head.push(tool(Icon::Edit, "Edit drawing", Msg::EditDrawing, false));
+            }
+        }
+        let bar = container(head)
+            .height(51)
+            .center_y(51)
+            .width(Fill)
+            .padding([0, left])
+            .style(surface(PANEL));
+        let mut base = column![bar, hair()];
+        if let Some(d) = current {
+            let side = if self.closed {
+                0.
+            } else {
+                (size.width * 0.26).clamp(295., 386.)
+            };
+            let w = size.width - side;
+            let mut work = column![self.toolbar(d, w), hair()];
+            let preview = self
+                .phase_preview
+                .as_deref()
+                .filter(|_| self.tab == Tab::Process && !self.closed);
+            let mixture = d
+                .mixture
+                .as_deref()
+                .filter(|_| self.sheet == Sheet::Simulation);
+            let part = mixture
+                .zip(self.component)
+                .filter(|_| preview.is_none() && !self.hide_simulation);
+            let traces = mixture
+                .map(|m| (&m.fit.simulated, &m.fit.residual))
+                .or_else(|| {
+                    d.analysis
+                        .as_ref()
+                        .map(|a| (&a.fit.simulated, &a.fit.residual))
+                });
+            if d.difference.is_some()
+                || self.overlay.is_some()
+                || traces.is_some()
+                || preview.is_some()
+            {
+                let mut layers = row![
+                    container(Space::new())
+                        .width(17)
+                        .height(2)
+                        .style(surface(INK)),
+                    txt(
+                        if preview.is_some() {
+                            "Applied"
+                        } else if d.difference.is_some() {
+                            "Difference"
+                        } else {
+                            "Measured"
+                        },
+                        12.,
+                        INK
+                    )
+                    .font(MED)
+                ]
+                .align_y(Center)
+                .spacing(9);
+                if traces.is_some() && preview.is_none() {
+                    layers = layers
+                        .push(check(
+                            if mixture.is_some() {
+                                "Mixture fit"
+                            } else {
+                                "Fitted trace"
+                            },
+                            !self.hide_simulation,
+                            Msg::Simulation,
+                            BLUE,
+                        ))
+                        .push(check(
+                            "Residual",
+                            !self.hide_residual,
+                            Msg::ShowResidual,
+                            RED,
+                        ));
+                }
+                if let Some((m, i)) = part {
+                    layers = layers.push(check(
+                        &shorten(&m.names[i], 17),
+                        true,
+                        Msg::SeeComponent(i),
+                        plot::COMPONENT,
+                    ));
+                }
+                if preview.is_some() {
+                    layers = layers
+                        .push(
+                            container(Space::new())
+                                .width(17)
+                                .height(2)
+                                .style(surface(plot::PREVIEW)),
+                        )
+                        .push(
+                            txt(
+                                if self.preview_before_baseline {
+                                    "Before baseline correction"
+                                } else {
+                                    "Correction preview · current grid"
+                                },
+                                12.,
+                                plot::PREVIEW,
+                            )
+                            .font(MED),
+                        );
+                }
+                if let Some(i) = self.overlay {
+                    layers = layers.push(check(
+                        &format!(
+                            "{} · {}",
+                            shorten(&sample(&self.docs[i]), 22),
+                            if d.difference.is_some() {
+                                "same scale"
+                            } else {
+                                "normalized"
+                            }
+                        ),
+                        true,
+                        Msg::Overlay(i),
+                        VIOLET,
+                    ));
+                }
+                if traces.is_some() && !self.hide_simulation && preview.is_none() {
+                    let offset = self.fit_offset;
+                    let mode = |name: &str, value, on| {
+                        button(txt(name, 12., if on { BLUE } else { INK }).font(MED))
+                            .padding([4, 7])
+                            .style(flat(on))
+                            .on_press(Msg::FitOffset(value))
+                    };
+                    let mut compare = row![
+                        mode("Overlay", 0, offset == 0),
+                        mode("Offset", 70, offset != 0),
+                    ]
+                    .align_y(Center)
+                    .spacing(4);
+                    if offset != 0 {
+                        compare = compare
+                            .push(
+                                iced::widget::slider(0..=100, offset, Msg::FitOffset)
+                                    .step(5_u8)
+                                    .width(90),
+                            )
+                            .push(
+                                txt(format!("{offset}%"), 12., BLUE)
+                                    .font(NUM_FONT)
+                                    .width(40),
+                            );
+                    }
+                    if w < 740.
+                        || (part.is_some() && w < 860.)
+                        || self.overlay.is_some()
+                        || preview.is_some()
+                    {
+                        work = work.push(container(layers).padding([2, 20]));
+                        layers = compare;
+                    } else {
+                        layers = layers.push(gap()).push(compare);
+                    }
+                }
+                work = work.push(container(layers).padding([2, 20]));
+            }
+            let s = &d.spectrum;
+            if s.axes.len() == 2 {
+                let mut banner = row![].spacing(8).align_y(Center);
+                if !d.raw.processed && !d.settings.signed_2d {
+                    banner = banner.push(txt("Magnitude · signs unavailable", 12., WARN).font(MED));
+                    if w > 690. {
+                        banner = banner.push(ghost("Check phase…", Msg::Tab(Tab::Process)))
+                    }
+                } else {
+                    banner = banner
+                        .push(txt("Positive", 12., BLUE).font(MED))
+                        .push(txt("Negative", 12., RED).font(MED))
+                        .push(sep())
+                        .push(sub(if d.raw.processed {
+                            "Imported plane · verify phase"
+                        } else if s.experiment.eq_ignore_ascii_case("hsqcetgp") {
+                            "hsqcetgp · signed, no multiplicity inferred"
+                        } else {
+                            "Signed · verify phase"
+                        }))
+                        .push(ghost("Check phase…", Msg::Tab(Tab::Process)));
+                }
+                if w > 680. {
+                    banner = banner.push(gap()).push(sub(format!(
+                        "{} F2   ×   {} F1",
+                        d.label().split(" / ").next().unwrap(),
+                        d.label().split(" / ").nth(1).unwrap_or("")
+                    )));
+                }
+                work = work.push(container(banner).padding([0, 20]).center_y(30).width(Fill));
+            }
+            let plot = plot::Plot {
+                data: s,
+                preview,
+                true_scale: d.difference.is_some(),
+                overlay: self.overlay.map(|i| self.docs[i].spectrum.as_ref()),
+                fit_offset: self.fit_offset,
+                component: part.and_then(|(m, i)| m.fit.components[i].trace.as_deref()),
+                simulation: traces
+                    .filter(|_| !self.hide_simulation && preview.is_none())
+                    .map(|(fit, _)| fit.as_slice()),
+                residual: traces
+                    .filter(|_| !self.hide_residual && preview.is_none())
+                    .map(|(_, r)| r.as_slice()),
+                groups: &d.groups,
+                cross: &d.cross,
+                secondary_start: d.secondary_start,
+                assignments: d
+                    .analysis
+                    .iter()
+                    .filter(|_| mixture.is_none())
+                    .flat_map(|a| {
+                        a.fit
+                            .system
+                            .spins
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| a.fit.support[*i] >= 0.4)
+                            .map(|(i, x)| {
+                                (x.ppm, crate::simulation::site_label(self, &a.prediction, i))
+                            })
+                    })
+                    .collect(),
+                peaks: if self.hide_labels { &[] } else { &d.peaks },
+                regions: &d.regions,
+                integral_scale: d.integral_scale(),
+                selected: self.focus(),
+                pivot: (self.tab == Tab::Process
+                    && !self.closed
+                    && d.can_phase_1d
+                    && !self.background)
+                    .then_some(self.phase_pivot.unwrap_or(s.axes[0].center_ppm)),
+                indirect_selected: self.indirect_selected,
+                cache: &self.cache,
+                view: d.view,
+                integrate: self.integrate,
+                pan: self.pan,
+            };
+            let recording = self.tab == Tab::Process && !self.closed && !d.raw.processed;
+            let sheet_height = if self.sheet_hidden && !recording {
+                39.
+            } else {
+                (size.height * 0.29).clamp(166., 248.)
+            };
+            let shared = if s.axes.len() == 2 && !self.closed {
+                plot.clusters(Size::new(w - 1., size.height - 158. - sheet_height))
+                    .into_iter()
+                    .find(|(_, indices)| {
+                        indices.iter().any(|&i| {
+                            self.selected == Some(d.cross[i].x_ppm)
+                                && self.indirect_selected == Some(d.cross[i].y_ppm)
+                        })
+                    })
+                    .map_or_else(Vec::new, |(_, indices)| indices)
+            } else {
+                vec![]
+            };
+            let chart: Element<'_, plot::Action> = canvas(plot).width(Fill).height(Fill).into();
+            work = work
+                .push(chart.map(|action| match action {
+                    plot::Action::CrossPeak(..) | plot::Action::Select(_) => Msg::Locate(action),
+                    _ => Msg::Plot(action),
+                }))
+                .push(hair())
+                .push(if recording {
+                    self.recording(d, w, sheet_height)
+                } else {
+                    self.sheet_view(d, w, size.height)
+                });
+            let mut body = row![work.width(Fill).height(Fill)];
+            if !self.closed {
+                body = body
+                    .push(divider(Fill))
+                    .push(self.inspector(d, side, size.height, &shared))
+            }
+            let mode = if self.integrate {
+                "Drag across a signal to integrate   ·   Esc to finish"
+            } else if self.pan {
+                "Drag to pan   ·   Esc to zoom"
+            } else {
+                "Drag to zoom    ·    Scroll to zoom    ·    Alt / ⌥ scroll for gain"
+            };
+            let mut foot = row![].align_y(Center).spacing(9);
+            if let Some(err) = self.errors.first() {
+                foot = foot.push(ghost(
+                    format!("{} import issue(s)", self.errors.len()),
+                    Msg::Tab(Tab::Experiments),
+                ));
+                if self.status.is_empty() {
+                    foot = foot.push(sub(shorten(err, 56)));
+                }
+            }
+            if !self.status.is_empty()
+                && !self.status.starts_with("Example")
+                && !self.status.starts_with("Fit complete")
+            {
+                foot = foot.push(status_text(&shorten(
+                    &self.status,
+                    (size.width / 10.) as usize,
+                )));
+            } else if self.errors.is_empty() {
+                foot = foot.push(sub(mode));
+            }
+            foot = foot.push(gap());
+            if let Some(q) = &d.quality {
+                let (mark, label, color) = if q.issues.is_empty() {
+                    (Icon::Check, "Checks clear", MUTED)
+                } else {
+                    (Icon::Warning, "Review signal", WARN)
+                };
+                foot = foot.push(hint(
+                    button(
+                        row![icon(mark, color, 14.), txt(label, 12., color).font(MED)]
+                            .align_y(Center)
+                            .spacing(5),
+                    )
+                    .padding([3, 6])
+                    .style(flat(false))
+                    .on_press(Msg::Tab(Tab::Process)),
+                    q.issues
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "View signal checks for the applied spectrum".into()),
+                ));
+            }
+            if size.width > 1040. || (d.quality.is_none() && size.width > 900.) {
+                foot = foot.push(sub(format!(
+                    "{}   ·   {}    {}    {} pt",
+                    s.vendor,
+                    s.experiment,
+                    d.label(),
+                    s.axes
+                        .iter()
+                        .map(|a| a.points.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" × ")
+                )));
+            }
+            base = base.push(body.height(Fill)).push(hair()).push(
+                container(foot)
+                    .padding([0, 17])
+                    .center_y(28)
+                    .width(Fill)
+                    .style(surface(PANEL)),
+            );
+        } else {
+            let mut intro = column![
+                icon(Icon::Wave, BLUE, 42.),
+                txt(
+                    if self.molecule.is_some() {
+                        "Drawing connected"
+                    } else {
+                        "Open a spectrum"
+                    },
+                    25.,
+                    INK
+                )
+                .font(MED),
+                txt("Drop an experiment folder, file or ZIP here.", 15., MUTED),
+                row![
+                    primary("Open folder", Msg::Pick(true)).width(135),
+                    ghost("Open files…", Msg::Pick(false))
+                ]
+                .spacing(12)
+                .align_y(Center)
+            ]
+            .align_x(Center)
+            .spacing(16);
+            if self.molecule.is_none() {
+                intro = intro.push(ghost("Explore the example", Msg::Demo))
+            }
+            if let Some(b) = self.busy {
+                intro = intro.push(sub(b)).push(ghost("Cancel", Msg::Cancel));
+            }
+            if !self.status.is_empty() {
+                intro = intro.push(status_text(&self.status));
+            }
+            base = base.push(container(intro).center(Fill));
+        }
+        let screen = container(base)
+            .width(Fill)
+            .height(Fill)
+            .style(surface(WHITE));
+        let Some(menu) = self.menu else {
+            return screen.into();
+        };
+        let (x, options) = match menu {
+            Menu::Switcher => {
+                let mut items = column![].spacing(2);
+                for (i, doc) in self.docs.iter().enumerate() {
+                    let name = sample(doc);
+                    let info = if doc.spectrum.experiment.is_empty() {
+                        doc.label()
+                    } else {
+                        format!("{} · {}", doc.label(), doc.spectrum.experiment)
+                    };
+                    items = items.push(
+                        button(
+                            column![
+                                txt(shorten(&name, 26), 13., INK).font(MED),
+                                sub(shorten(&info, 27))
+                            ]
+                            .spacing(2),
+                        )
+                        .padding(7)
+                        .width(Fill)
+                        .style(flat(self.active == i))
+                        .on_press(Msg::Switch(i)),
+                    )
+                }
+                (
+                    233.,
+                    column![
+                        scrollable(items)
+                            .height((self.docs.len() as f32 * 50.).min(size.height * 0.55)),
+                        hair(),
+                        ghost("Manage evidence…", Msg::Tab(Tab::Experiments))
+                    ],
+                )
+            }
+            Menu::Open => (
+                99.,
+                column![
+                    tool(
+                        Icon::Folder,
+                        "Open experiment folder…",
+                        Msg::Pick(true),
+                        false
+                    )
+                    .width(Fill),
+                    tool(Icon::Spectra, "Open files or ZIP…", Msg::Pick(false), false).width(Fill)
+                ],
+            ),
+            Menu::Export => (
+                (size.width - 270.).max(0.),
+                column![
+                    tool(Icon::Upload, "Spectrum CSV…", Msg::Export(false), false).width(Fill),
+                    tool(Icon::Upload, "Analysis report…", Msg::Export(true), false).width(Fill)
+                ],
+            ),
+        };
+        let popup = container(options.spacing(2))
+            .padding(6)
+            .width(223)
+            .style(|_| {
+                container::Style::default()
+                    .background(WHITE)
+                    .border(Border::default().color(LINE).width(1).rounded(8))
+                    .shadow(iced::Shadow {
+                        color: INK.scale_alpha(0.14),
+                        offset: iced::Vector::new(0., 5.),
+                        blur_radius: 16.,
+                    })
+            });
+        stack![
+            screen,
+            opaque(mouse_area(Space::new().width(Fill).height(Fill)).on_press(Msg::OpenMenu(None))),
+            pin(opaque(popup)).x(x).y(45)
+        ]
+        .into()
+    }
+    fn toolbar(&self, d: &Document, w: f32) -> El<'_> {
+        let short = w < 851.;
+        let one = d.spectrum.axes.len() == 1;
+        let mut r = row![
+            hint(
+                tool(
+                    Icon::Zoom,
+                    if short { "" } else { "Zoom" },
+                    Msg::Zoom,
+                    !self.pan && !self.integrate
+                ),
+                "Drag to zoom   Z"
+            ),
+            hint(
+                tool(
+                    Icon::Hand,
+                    if short { "" } else { "Pan" },
+                    Msg::Pan,
+                    self.pan
+                ),
+                "Drag to pan   H"
+            )
+        ]
+        .spacing(3)
+        .align_y(Center);
+        if one && (d.spectrum.axes[0].nucleus != "13C" || self.integrate) {
+            r = r.push(hint(
+                tool(
+                    Icon::Integral,
+                    if short { "" } else { "Integrate" },
+                    Msg::Integration,
+                    self.integrate,
+                ),
+                if d.spectrum.axes[0].nucleus == "13C" {
+                    "Integrate · routine ¹³C areas may be nonquantitative   I"
+                } else {
+                    "Drag to integrate   I"
+                },
+            ))
+        }
+        r = r.push(sep());
+        if self.can_back() {
+            r = r.push(hint(
+                tool(
+                    Icon::Back,
+                    if short { "" } else { "Prev view" },
+                    Msg::BackView,
+                    false,
+                ),
+                "Previous view   ,",
+            ))
+        }
+        r = r.push(hint(
+            tool(
+                Icon::Expand,
+                if short { "" } else { "Full" },
+                Msg::Plot(plot::Action::View(Default::default())),
+                false,
+            ),
+            "Full range   F",
+        ));
+        if w > 625. {
+            r = r
+                .push(sep())
+                .push(sub(if one && w > 900. {
+                    "Auto Y · Gain"
+                } else if one {
+                    "Gain"
+                } else {
+                    "Contour gain"
+                }))
+                .push(tool(Icon::Minus, "", Msg::Gain(1. / 1.4), false))
+                .push(hint(
+                    num(format!("{:.2}×", d.view.gain)),
+                    "Vertical gain   [ / ]",
+                ))
+                .push(tool(Icon::Plus, "", Msg::Gain(1.4), false));
+        }
+        r = r.push(gap());
+        if one {
+            r = r.push(hint(
+                tool(
+                    Icon::Label,
+                    if short { "" } else { "Labels" },
+                    Msg::ShowPeaks,
+                    !self.hide_labels,
+                ),
+                "Toggle spectral labels",
+            ));
+        }
+        r = r.push(tool(
+            Icon::Adjust,
+            if short { "" } else { "Process" },
+            Msg::Tab(Tab::Process),
+            self.tab == Tab::Process && !self.closed,
+        ));
+        if w > 460. {
+            let tms = d.spectrum.assumed_tms_ppm.is_some();
+            let auto = tms || d.carbon_solvent().is_some();
+            r = r.push(sep()).push(hint(
+                button(
+                    row![
+                        icon(Icon::Target, if auto { WARN } else { MUTED }, 15.),
+                        txt(
+                            if tms {
+                                "Assumed TMS"
+                            } else if auto {
+                                "Check CDCl₃"
+                            } else {
+                                "Reference"
+                            },
+                            12.,
+                            if auto { WARN } else { INK }
+                        )
+                    ]
+                    .align_y(Center)
+                    .spacing(6),
+                )
+                .on_press(Msg::Tab(Tab::Reference))
+                .padding([6, 7])
+                .style(flat(false)),
+                "Check or change the chemical shift reference   R",
+            ));
+        }
+        container(r)
+            .padding([0, 13])
+            .center_y(45)
+            .width(Fill)
+            .into()
+    }
+    pub(crate) fn site_name(&self, id: u64) -> String {
+        self.molecule
+            .as_ref()
+            .and_then(|m| m.atoms.iter().find(|a| a.id == id))
+            .map_or_else(|| format!("#{id}"), |a| format!("{}{id}", a.element))
+    }
+}

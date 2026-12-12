@@ -1,0 +1,19 @@
+##TITLE= Parameter file, TOPSPIN		Version 3.0
+##JCAMPDX= 5.0
+##DATATYPE= Parameter Values
+##NPOINTS= 257	$$ modification sequence number
+##ORIGIN= Bruker BioSpin GmbH
+##OWNER= mfjofre
+$$ 2012-04-10 18:54:45.141 -0500  mfjofre@kerry.nmrfam.wisc.edu
+$$ /home/mfjofre/data/nmr/cq_02089_CDCl3_4-10-2012/7/acqu2s
+$$ process /opt/topspin3.0/prog/mod/go
+##$ACQT0= 0
+##$BF1= 125.684868
+##$FnMODE= 6
+##$NUC1= <13C>
+##$O1= 7504.20679122499
+##$SFO1= 125.694242178144
+##$SW= 165.639250774185
+##$SW_h= 20819.9001010167
+##$TD= 256
+##END=

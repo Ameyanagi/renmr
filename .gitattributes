@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.png binary
+/notices/rust/texts/*.txt -text
+/fixtures/subtraction/**/fid binary
+*.patch -whitespace

@@ -1,0 +1,756 @@
+use super::*;
+use iced::widget::column;
+
+fn pair<'a>(key: &str, value: impl Into<String>) -> El<'a> {
+    row![sub(key), gap(), num(value)].align_y(Center).into()
+}
+pub(super) fn pattern(code: &str) -> &str {
+    match code {
+        "s" => "Singlet",
+        "d" => "Doublet",
+        "t" => "Triplet",
+        "q" => "Quartet",
+        "m" => "Multiplet",
+        _ => "Unresolved",
+    }
+}
+
+impl Workspace {
+    pub(super) fn inspector<'a>(
+        &'a self,
+        d: &'a Document,
+        width: f32,
+        height: f32,
+        shared: &[usize],
+    ) -> El<'a> {
+        let mut header = row![].align_y(Center).spacing(4);
+        let one = d.spectrum.axes.len() == 1;
+        if self.tab == Tab::Structure {
+            header = header
+                .push(icon(Icon::Molecule, INK, 17.))
+                .push(Space::new().width(1))
+                .push(title("Structure"))
+                .push(gap());
+            if self.embedded {
+                header = header.push(tool(Icon::Edit, "Edit drawing", Msg::EditDrawing, false));
+            } else {
+                header = header
+                    .push(hint(
+                        tool(Icon::Paste, "Paste", Msg::Paste, false),
+                        "Paste a ReShiki drawing, MOL or SMILES",
+                    ))
+                    .push(hint(
+                        tool(Icon::More, "", Msg::Tab(Tab::Edit), false),
+                        "Change or clear the structure",
+                    ));
+            }
+        } else {
+            let name = match self.tab {
+                Tab::Search => "Find structures",
+                Tab::Edit => "Change structure",
+                Tab::Help => "Keyboard shortcuts",
+                Tab::Review => "Fit review",
+                Tab::Mixture => "Mixture review",
+                Tab::Experiments => "Experiments",
+                Tab::Process => "Processing",
+                Tab::Reference => "Chemical shift reference",
+                _ => unreachable!(),
+            };
+            header = header
+                .push(hint(
+                    tool(Icon::Back, "", Msg::Tab(Tab::Structure), false),
+                    "Return to structure   Esc",
+                ))
+                .push(title(name));
+        }
+        let mut items = column![].spacing(if d.analysis.is_some() || !one { 9 } else { 12 });
+        match self.tab {
+            Tab::Structure => {
+                if let Some(m) = &self.molecule {
+                    let predicted = if d.analysis.is_none() {
+                        m.predict(&d.spectrum.axes[0].nucleus).ok()
+                    } else {
+                        None
+                    };
+                    let mut labels: Vec<_> = d
+                        .analysis
+                        .as_ref()
+                        .map(|a| &a.prediction)
+                        .or(predicted.as_ref())
+                        .map(|p| {
+                            p.atom_ids
+                                .iter()
+                                .enumerate()
+                                .map(|(i, ids)| {
+                                    (
+                                        ids[0],
+                                        self.site_name(ids[0]),
+                                        d.analysis.as_ref().map(|a| a.fit.system.spins[i].ppm),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if let Some(a) = &d.analysis {
+                        let mut seen = std::collections::HashSet::new();
+                        labels.retain_mut(|(id, name, shift)| {
+                            if !seen.insert(*id) {
+                                return false;
+                            }
+                            if a.prediction
+                                .atom_ids
+                                .iter()
+                                .filter(|ids| ids[0] == *id)
+                                .count()
+                                > 1
+                            {
+                                *shift = None;
+                                name.push_str(" a/b");
+                                if let Some(i) = self.focus().and_then(|p| d.spin_at(p))
+                                    && a.prediction.atom_ids[i][0] == *id
+                                {
+                                    *name = crate::simulation::site_label(self, &a.prediction, i);
+                                    *shift = Some(a.fit.system.spins[i].ppm);
+                                }
+                            }
+                            true
+                        });
+                    }
+                    let mut via_hsqc = false;
+                    if one && d.spectrum.axes[0].nucleus == "13C" && d.analysis.is_none() {
+                        for &ppm in &d.peaks {
+                            if let Some(id) = self.linked_site(d, ppm, None)
+                                && let Some((_, name, shift)) =
+                                    labels.iter_mut().find(|(site, _, _)| *site == id)
+                            {
+                                via_hsqc = true;
+                                *shift = Some(ppm);
+                                name.push('?');
+                            }
+                        }
+                    }
+                    if m.atoms.len() <= 24 {
+                        for atom in m.atoms.iter().filter(|atom| atom.element == "C") {
+                            if !labels.iter().any(|(id, _, _)| *id == atom.id) {
+                                labels.push((atom.id, self.site_name(atom.id), None));
+                            }
+                        }
+                    }
+                    let drawing: Element<'_, molecule::Action> = canvas(molecule::Drawing {
+                        molecule: m,
+                        selected: self.focused_atom(),
+                        labels,
+                    })
+                    .width(Fill)
+                    .height((height * 0.20).clamp(128., 204.))
+                    .into();
+                    items = items.push(drawing.map(|a| match a {
+                        molecule::Action::Select(id) => Msg::Atom(id),
+                        molecule::Action::Hover(id) => Msg::Hover(None, id),
+                    }));
+                    if via_hsqc {
+                        items = items.push(sub("δ on marked sites · tentative via HSQC"));
+                    }
+                    if one {
+                        let mut actions = row![].spacing(5).align_y(Center);
+                        if predicted.is_some() || d.analysis.is_some() {
+                            if d.analysis.is_some() {
+                                actions = actions.push(
+                                    primary("Review fit", Msg::Tab(Tab::Review))
+                                        .width(105)
+                                        .padding(8),
+                                );
+                                actions = actions.push(ghost("Refine", Msg::Fit));
+                            } else {
+                                actions = actions
+                                    .push(primary("Fit & assign", Msg::Fit).width(131).padding(9));
+                            }
+                        }
+                        items =
+                            items.push(actions.push(gap()).push(ghost("Compare…", Msg::Compare)));
+                        if let Some(a) = &d.analysis {
+                            items = items
+                                .push(
+                                    row![
+                                        txt(
+                                            if a.conflict() {
+                                                "Poor match"
+                                            } else {
+                                                "Provisional fit"
+                                            },
+                                            14.,
+                                            if a.conflict() { RED } else { INK }
+                                        )
+                                        .font(MED),
+                                        gap(),
+                                        sub(format!(
+                                            "{} Hz width",
+                                            format_args!("{:.2}", a.fit.system.linewidth_hz)
+                                        ))
+                                    ]
+                                    .align_y(Center),
+                                )
+                                .push(pair(
+                                    "Residual · full trace",
+                                    format!("{:.1}%", 100. * a.fit.relative_error),
+                                ))
+                                .push(pair(
+                                    "Fitted windows · ±20 Hz",
+                                    a.fit.site_error.map_or_else(
+                                        || "–".into(),
+                                        |e| format!("{:.1}%", 100. * e),
+                                    ),
+                                ));
+                            if let Some(previous) = self.previous_fit_error() {
+                                let worse = a.fit.relative_error > previous;
+                                items = items.push(
+                                    button(
+                                        row![
+                                            txt(
+                                                format!(
+                                                    "{} from {:.1}%",
+                                                    if worse {
+                                                        "Residual rose"
+                                                    } else {
+                                                        "Residual fell"
+                                                    },
+                                                    previous * 100.
+                                                ),
+                                                12.,
+                                                if worse { WARN } else { MUTED }
+                                            ),
+                                            gap(),
+                                            txt("Restore previous fit", 12., BLUE).font(MED)
+                                        ]
+                                        .align_y(Center),
+                                    )
+                                    .width(Fill)
+                                    .on_press(Msg::Restore)
+                                    .style(flat(false))
+                                    .padding([2, 0]),
+                                );
+                            }
+                            if let Some(g) = d.area_group() {
+                                let count = d
+                                    .groups
+                                    .iter()
+                                    .filter(|group| {
+                                        let Some(n) = d.model_h(group) else {
+                                            return false;
+                                        };
+                                        let n = n as f64;
+                                        (group.area * d.area_units as f64 / g.area - n).abs()
+                                            > 0.15 * n
+                                    })
+                                    .count();
+                                if count > 0 {
+                                    let noun = if count == 1 {
+                                        "discrepancy"
+                                    } else {
+                                        "discrepancies"
+                                    };
+                                    items = items.push(
+                                        button(txt(
+                                            format!(
+                                                "{count} H-count {noun} · check {:.3} ppm ref ›",
+                                                g.ppm
+                                            ),
+                                            12.,
+                                            WARN,
+                                        ))
+                                        .on_press(Msg::Sheet(Sheet::Signals))
+                                        .style(flat(false))
+                                        .padding([1, 0]),
+                                    );
+                                }
+                            }
+                            let unresolved: Vec<_> = d
+                                .residual_peaks()
+                                .into_iter()
+                                .map(|(p, _)| p)
+                                .filter(|&p| d.origin(p) == "Unexplained")
+                                .collect();
+                            if !unresolved.is_empty() {
+                                let separate = unresolved
+                                    .iter()
+                                    .filter(|&&p| d.near_fit(p).is_none())
+                                    .count();
+                                let near = unresolved.len() - separate;
+                                items = items.push(
+                                    button(
+                                        row![
+                                            txt(format!("{separate} unassigned lines"), 12., WARN)
+                                                .font(MED),
+                                            gap(),
+                                            sub(format!("{near} near fit")),
+                                            icon(Icon::Right, MUTED, 13.)
+                                        ]
+                                        .align_y(Center)
+                                        .spacing(5),
+                                    )
+                                    .width(Fill)
+                                    .padding([5, 0])
+                                    .style(flat(false))
+                                    .on_press(Msg::Sheet(Sheet::Residual)),
+                                );
+                            }
+                        } else if let Some(p) = &predicted {
+                            items = items.push(
+                                row![
+                                    sub(format!("{} predicted sites", p.system.spins.len())),
+                                    gap(),
+                                    sub(if m.conformers.is_empty() {
+                                        "Empirical shifts"
+                                    } else {
+                                        "3D geometry loaded"
+                                    })
+                                ]
+                                .align_y(Center),
+                            );
+                        } else {
+                            items =
+                                items.push(sub("Structure fitting is available for ¹H and ¹³C."));
+                        }
+                    } else {
+                        items = items.push(tool(
+                            Icon::Molecule,
+                            "Search with correlations…",
+                            Msg::Tab(Tab::Search),
+                            true,
+                        ));
+                    }
+                } else {
+                    items=items.push(sub("Paste a ReShiki drawing or enter a structure to test against the spectrum."))
+                    .push(text_input("SMILES",&self.draft).on_input(Msg::Input).on_submit(Msg::ApplyStructure).padding(9).size(14))
+                    .push(row![primary("Use structure",Msg::ApplyStructure).width(Fill),ghost("Find by formula",Msg::Tab(Tab::Search))].align_y(Center).spacing(6));
+                }
+                if one {
+                    items = items.push(Space::new().height(4)).push(hair());
+                    if let Some(p) = self.focus() {
+                        let group = d.group(p);
+                        let fitted_site = d.analysis.as_ref().and_then(|a| {
+                            a.fit
+                                .system
+                                .spins
+                                .iter()
+                                .position(|s| (s.ppm - p).abs() < 1e-7)
+                                .map(|i| crate::simulation::site_label(self, &a.prediction, i))
+                        });
+                        let freq = d.spectrum.axes[0].frequency_mhz;
+                        let j = group.and_then(|g| g.j_hz);
+                        let span = (j.unwrap_or(if d.origin(p) == "Possible CDCl₃" {
+                            24.
+                        } else {
+                            0.
+                        }) * 6.)
+                            .max(40.)
+                            .max(18. * d.spectrum.axes[0].step_ppm() * freq);
+                        let lens: Element<'_, ()> = canvas(Lens {
+                            data: &d.spectrum,
+                            simulation: d
+                                .analysis
+                                .as_ref()
+                                .filter(|_| !self.hide_simulation)
+                                .map(|a| a.fit.simulated.as_slice()),
+                            center: p,
+                            span_hz: span,
+                            j,
+                            mini: false,
+                            residual: None,
+                        })
+                        .height((height * 0.18).clamp(111., 166.))
+                        .width(Fill)
+                        .into();
+                        let label = if self.focused_atom().is_some()
+                            && d.analysis.is_none()
+                            && self.linked_site(d, p, None).is_none()
+                        {
+                            "Predicted shift"
+                        } else {
+                            "Signal detail"
+                        };
+                        items = items
+                            .push(
+                                row![
+                                    title(label),
+                                    gap(),
+                                    hint(
+                                        tool(Icon::Focus, "Zoom", Msg::Inspect(p), false),
+                                        "Expand this signal on the main axis"
+                                    )
+                                ]
+                                .align_y(Center),
+                            )
+                            .push(
+                                row![
+                                    txt(
+                                        format!("{:.3}", if p.abs() < 0.0005 { 0. } else { p }),
+                                        22.,
+                                        INK
+                                    )
+                                    .font(MED),
+                                    sub("ppm"),
+                                    gap(),
+                                    txt(
+                                        if let Some(site) = fitted_site {
+                                            format!("Fitted · {site}")
+                                        } else if d.origin(p) != "Unexplained" {
+                                            d.origin(p).to_owned()
+                                        } else {
+                                            group.map_or("", |g| pattern(&g.label)).to_owned()
+                                        },
+                                        13.,
+                                        MUTED
+                                    )
+                                ]
+                                .spacing(5)
+                                .align_y(Center),
+                            )
+                            .push(lens.map(move |_| Msg::Inspect(p)));
+                        if d.origin(p) == "Unexplained"
+                            && let Some((i, c)) = self.correlation(d, p)
+                        {
+                            if d.spectrum.axes[0].nucleus == "13C"
+                                && d.analysis.is_none()
+                                && let Some(id) = self.linked_site(d, p, None)
+                            {
+                                items = items.push(txt(
+                                    format!(
+                                        "Tentative · HSQC near the ¹H fit for {}",
+                                        self.site_name(id)
+                                    ),
+                                    12.,
+                                    BLUE,
+                                ));
+                            }
+                            if d.shared_carbon_window(c.y_ppm, &self.docs[i]) {
+                                items=items.push(txt("Several ¹³C lines share this HSQC window. The correlation cannot distinguish them.",12.,WARN));
+                            }
+                            let delta = if d.spectrum.axes[0].nucleus == "1H" {
+                                c.x_ppm - p
+                            } else {
+                                c.y_ppm - p
+                            };
+                            let caption = format!("HSQC  {:.3} / {:.3} ppm", c.x_ppm, c.y_ppm);
+                            items = items
+                                .push(tool(
+                                    Icon::Right,
+                                    &caption,
+                                    Msg::Follow(i, c.x_ppm, Some(c.y_ppm)),
+                                    true,
+                                ))
+                                .push(pair("HSQC − 1D", format!("{delta:+.4} ppm")));
+                            if d.analysis.is_some() && d.near_fit(p).is_none() {
+                                items = items
+                                    .push(sub("Extra correlation · possible second component."));
+                            }
+                        }
+                        if let Some(j) = j {
+                            items = items.push(pair("Measured J", format!("{j:.2} Hz")));
+                        }
+                        if let Some(a) = &d.analysis
+                            && let Some(i) = d.spin_at(p)
+                        {
+                            for c in a
+                                .fit
+                                .system
+                                .couplings
+                                .iter()
+                                .filter(|c| i == c.a || i == c.b)
+                            {
+                                items = items.push(pair(
+                                    &format!(
+                                        "Fitted J  ·  {}–{}",
+                                        crate::simulation::site_label(self, &a.prediction, c.a),
+                                        crate::simulation::site_label(self, &a.prediction, c.b)
+                                    ),
+                                    format!("{:.2} Hz", c.hz),
+                                ));
+                            }
+                        }
+                    } else {
+                        items =
+                            items.push(sub("Select a signal on the spectrum to inspect it here."));
+                    }
+                } else {
+                    items = items.push(hair()).push(title("Cross-peak detail"));
+                    if let (Some(x), Some(y)) = (self.selected, self.indirect_selected) {
+                        if let Some((parent, ratio)) = d.stronger_neighbor(x, y) {
+                            items = items
+                                .push(
+                                    txt(
+                                        format!(
+                                            "Possible sidelobe · {ratio:.0}× stronger peak nearby"
+                                        ),
+                                        13.,
+                                        WARN,
+                                    )
+                                    .font(MED),
+                                )
+                                .push(tool(
+                                    Icon::Right,
+                                    &format!(
+                                        "Inspect {:.3} / {:.3} ppm",
+                                        parent.x_ppm, parent.y_ppm
+                                    ),
+                                    Msg::Follow(self.active, parent.x_ppm, Some(parent.y_ppm)),
+                                    false,
+                                ));
+                        } else if let Some(id) = self.linked_site(d, x, Some(y)) {
+                            items = items.push(txt(
+                                format!("Near the ¹H fit for {} (±0.015 ppm)", self.site_name(id)),
+                                13.,
+                                BLUE,
+                            ));
+                        }
+                        items = items
+                            .push(pair("Direct · F2", format!("{x:.4} ppm")))
+                            .push(pair("Indirect · F1", format!("{y:.4} ppm")));
+                        if let Some(apex) = d.cross.first() {
+                            let (lo, hi) = plot::extrema(&d.spectrum, x, y);
+                            let max = apex.height.abs();
+                            if (d.raw.processed || d.settings.signed_2d)
+                                && let Some(c) =
+                                    d.cross.iter().find(|p| p.x_ppm == x && p.y_ppm == y)
+                            {
+                                let opposite = if c.height < 0. { hi } else { lo };
+                                items = items.push(pair(
+                                    "Apex / opposite",
+                                    format!(
+                                        "{:+.1}% / {:+.1}%",
+                                        c.height * 100. / max,
+                                        opposite * 100. / max
+                                    ),
+                                ));
+                                if opposite.abs() > c.height.abs() * 0.25 {
+                                    items = items.push(txt(
+                                        "Strong opposite sign nearby. Check phase and overlap.",
+                                        12.,
+                                        WARN,
+                                    ));
+                                }
+                            }
+                            if shared.len() > 1 {
+                                items = items.push(sub("Related picks · zoom to inspect"));
+                                for &j in shared {
+                                    let alt = &d.cross[j];
+                                    if alt.x_ppm != x || alt.y_ppm != y {
+                                        items = items.push(tool(
+                                            Icon::Focus,
+                                            &format!(
+                                                "{:.3} / {:.3}   {:+.1}%{}",
+                                                alt.x_ppm,
+                                                alt.y_ppm,
+                                                100. * alt.height / max,
+                                                if d.stronger_neighbor(alt.x_ppm, alt.y_ppm)
+                                                    .is_some()
+                                                {
+                                                    " · sidelobe?"
+                                                } else {
+                                                    ""
+                                                }
+                                            ),
+                                            Msg::FocusPair(alt.x_ppm, alt.y_ppm),
+                                            false,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        let nearby = self.nearby_1d(d, x, y);
+                        if !nearby.is_empty() {
+                            items = items.push(title("Nearby 1D lines"));
+                            if nearby
+                                .iter()
+                                .any(|(i, _)| self.docs[*i].shared_carbon_window(y, d))
+                            {
+                                items = items.push(txt(
+                                    "Shared HSQC window · multiple carbon candidates",
+                                    12.,
+                                    WARN,
+                                ));
+                            }
+                            for (i, p) in nearby {
+                                let other = &self.docs[i];
+                                if other.shared_carbon_window(y, d) {
+                                    items = items.push(tool(
+                                        Icon::Right,
+                                        &format!(
+                                            "¹³C  {p:.3}   ·   {:.1}%   ·   {:+.3} ppm",
+                                            other.carbon_height(p),
+                                            y - p
+                                        ),
+                                        Msg::Follow(i, p, None),
+                                        true,
+                                    ));
+                                    continue;
+                                }
+                                items = items.push(tool(
+                                    Icon::Right,
+                                    &format!(
+                                        "{}   {:.3} ppm{}",
+                                        self.docs[i].label(),
+                                        p,
+                                        self.docs[i]
+                                            .group(p)
+                                            .filter(|g| (g.ppm - p).abs() > 0.0005)
+                                            .map_or(String::new(), |g| format!(
+                                                "  ·  center {:.3}",
+                                                g.ppm
+                                            ))
+                                    ),
+                                    Msg::Follow(i, p, None),
+                                    true,
+                                ));
+                            }
+                            if self.docs.iter().any(|s| {
+                                (self.demo || s.include)
+                                    && s.spectrum.axes.len() == 1
+                                    && s.shared_carbon_window(y, d)
+                            }) {
+                                items=items.push(sub("¹³C height (% of max) · HSQC − 1D. Height alone cannot identify a site."));
+                            }
+                        }
+                    } else {
+                        items = items.push(sub("Select a cross-peak on the map or in the table."));
+                    }
+                    items=items.push(sub(if !d.raw.processed&&!d.settings.signed_2d{"Magnitude mode hides peak signs. Check processing before interpreting edited spectra."}else{"Apex and opposite sign are relative to the strongest pick. Opposite shows the largest opposite-sign value in a 7 × 7 point window."}));
+                }
+                if self.embedded && self.molecule.is_some() {
+                    items = items.push(ghost("Use another structure…", Msg::Tab(Tab::Edit)));
+                }
+            }
+            Tab::Edit => {
+                items=items.push(sub("Type SMILES or paste a drawing from ReShiki. The current fit stays in place while you edit."))
+                  .push(text_input("SMILES",&self.draft).on_input(Msg::Input).on_submit(Msg::ApplyStructure).padding(9).size(14))
+                  .push(primary("Use structure",Msg::ApplyStructure).width(Fill))
+                  .push(tool(Icon::Paste,"Paste from clipboard",Msg::Paste,false))
+                  .push(ghost("Clear structure",Msg::ClearStructure));
+            }
+            Tab::Mixture => {
+                if let Some(m) = &d.mixture {
+                    let fit = &m.fit;
+                    let detected = fit.components.iter().filter(|c| c.scale.is_some()).count();
+                    items = items.push(pair("Detected references",format!("{detected} of {}",m.names.len())))
+                        .push(pair("Relative residual",format!("{:.2}%",100.*fit.relative_error)))
+                        .push(sub("Choose a reference in Simulation to see its contribution in green. The residual always uses the total fit."));
+                    if let Some(i) = self.component {
+                        items = items.push(tool(
+                            Icon::Focus,
+                            &format!("Hide {}", shorten(&m.names[i], 22)),
+                            Msg::SeeComponent(i),
+                            true,
+                        ));
+                    }
+                    items = items.push(hair()).push(title("Where the traces differ"));
+                    if m.differences.is_empty() {
+                        items = items.push(sub("No distinct difference above the display threshold. Check weak peaks at higher gain."));
+                    } else {
+                        items=items.push(sub("Select a region to zoom. Positive values mean the measured line is higher."));
+                        for &(p, frac) in &m.differences {
+                            items = items.push(
+                                button(
+                                    row![
+                                        icon(Icon::Focus, BLUE, 14.),
+                                        num(format!("{p:.4} ppm")),
+                                        gap(),
+                                        txt(format!("{frac:+.2}%"), 13., RED).font(NUM_FONT)
+                                    ]
+                                    .align_y(Center)
+                                    .spacing(9),
+                                )
+                                .width(Fill)
+                                .padding([6, 8])
+                                .style(flat(self.selected == Some(p)))
+                                .on_press(Msg::SeeDifference(p)),
+                            );
+                        }
+                    }
+                    items=items.push(sub("Up to five maxima, 8 Hz apart, above both 5× noise and 0.5% of measured peak height."))
+                       .push(hair()).push(title("Check before refitting"))
+                       .push(sub("For a common shift, check the reference. For opposite lobes around most lines, check phase."))
+                       .push(row![ghost("Reference…", Msg::Tab(Tab::Reference)),ghost("Process…",Msg::Tab(Tab::Process))].spacing(8))
+                       .push(sub("For an extra pattern, add a candidate to your JSON library and choose Change library."));
+                }
+            }
+            Tab::Review => {
+                if let Some(a) = &d.analysis {
+                    items=items.push(title(if a.conflict(){"Poor match"}else{"Provisional assignments"}))
+                       .push(sub("Lower residual means closer agreement. No universal threshold establishes a structure."))
+                       .push(sub("Local residual compares residual and measured L2 norms within ±20 Hz. Overlap, phase and line shape can all increase it. The fit does not establish identity."))
+                       .push(pair("Residual · full trace",format!("{:.1}%",a.fit.relative_error*100.)))
+                       .push(pair("Fitted windows · ±20 Hz",a.fit.site_error.map_or_else(||"–".into(),|e|format!("{:.1}%",100.*e))))
+                       .push(sub("Fitted windows include supported sites only. Overlapping points count once. The full trace includes solvent and unassigned signals."))
+                       .push(pair("Fit evaluations",a.fit.evaluations.to_string()));
+                    for warning in &a.fit.warnings {
+                        items = items.push(sub(warning).color(WARN))
+                    }
+                    if let Ok(c) = &a.checks {
+                        for ev in &c.evidence {
+                            items = items
+                                .push(hair())
+                                .push(title(format!("{:?} evidence", ev.experiment)))
+                                .push(sub(format!(
+                                    "{} supported   ·   {} missing   ·   {} extra",
+                                    ev.matched,
+                                    ev.missing.len(),
+                                    ev.unexplained.len()
+                                )));
+                            for (label, signals) in
+                                [("Missing", &ev.missing), ("Extra", &ev.unexplained)]
+                            {
+                                for (x, y) in signals {
+                                    let detail = y.map_or_else(
+                                        || format!("{x:.3} ppm"),
+                                        |y| format!("{x:.3} / {y:.3} ppm"),
+                                    );
+                                    items = items.push(pair(label, detail))
+                                }
+                            }
+                        }
+                        for w in &c.warnings {
+                            items = items.push(sub(w).color(WARN))
+                        }
+                    } else if let Err(e) = &a.checks {
+                        items = items.push(sub(e).color(WARN))
+                    }
+                    items = items.push(ghost("Compare other structures…", Msg::Compare));
+                } else {
+                    items = items.push(sub("Fit a structure to review its evidence."))
+                }
+            }
+            _ => items = self.advanced(d),
+        }
+        let mut panel = column![
+            container(header).padding([0, 14]).center_y(45).width(Fill),
+            hair(),
+            scrollable(items.padding(Padding::new(18.).right(20))).height(Fill)
+        ];
+        if self.tab == Tab::Process && !self.background {
+            let changed = self.processing_changed(d);
+            let mut buttons = row![].align_y(Center).spacing(8);
+            if changed || self.phase_preview.is_some() {
+                buttons = buttons.push(ghost("Discard", Msg::DiscardProcessing));
+            }
+            buttons = buttons.push(
+                primary("Apply changes", Msg::Apply(false))
+                    .on_press_maybe(changed.then_some(Msg::Apply(false)))
+                    .width(Fill),
+            );
+            let mut actions = column![].spacing(8);
+            if changed && (d.analysis.is_some() || d.mixture.is_some() || !d.regions.is_empty()) {
+                actions = actions.push(sub(
+                    "Reprocessing clears the fit and integrals. Undo restores them.",
+                ));
+            }
+            panel = panel
+                .push(hair())
+                .push(actions.push(buttons).padding([12, 18]));
+        }
+        container(panel)
+            .width(width)
+            .height(Fill)
+            .style(surface(WHITE))
+            .into()
+    }
+}

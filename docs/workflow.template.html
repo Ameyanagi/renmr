@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ReNMR · Workflow review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:var(--foreground,#1d293a);font:14px/1.48 var(--font-sans,system-ui);font-variant-numeric:tabular-nums}
+:root{--quiet:var(--muted-foreground,#536479);--edge:var(--border,#d9e0eb);--hot:var(--chart-1,#2259df);--chartB:var(--chart-2,#008774);--chartC:var(--chart-3,#c05c05)}
+main{max-width:1100px;margin:auto}h2{font-size:17px;letter-spacing:-.3px;margin:18px 0 6px}p{margin:6px 0 10px}small,.dim{font-size:12px;color:var(--quiet)}.controls,nav{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+button,select{font:inherit;font-size:13px;cursor:pointer;background:none;color:inherit;border:1px solid var(--edge);border-radius:6px;padding:6px 10px}
+select{min-width:150px;flex:1}option{color:#1d293a;background:white}button:hover,button:focus-visible,select:hover{border-color:var(--hot)}button[aria-pressed=true]{color:var(--hot);border-color:currentColor}button:disabled{opacity:.4;cursor:default}
+#frame{overflow:auto;margin-top:10px;border:1px solid var(--edge);border-radius:6px}img{display:block;width:100%;height:auto;cursor:zoom-in}img.big{width:1460px;cursor:zoom-out}
+#title{font-weight:650}#desc{min-height:42px}.controls{margin:10px 0}nav button{border-color:transparent;padding:5px 8px}
+.details{border-top:1px solid var(--edge);margin-top:15px}a{color:var(--hot)}summary{cursor:pointer;font-weight:600;padding:10px 0}
+table{border-collapse:collapse;width:100%;font-size:12px}th,td{padding:6px 4px;text-align:right;border-bottom:1px solid var(--edge)}th:first-child,td:first-child{text-align:left}th{color:var(--quiet);font-weight:500}
+.good{color:var(--chartB);font-weight:600}.key{font-family:var(--font-mono,monospace)}.caption{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px}
+@media(min-width:930px){body{padding:16px}}@media(max-width:520px){select{width:100%;flex-basis:100%}.controls button{flex:1}button,select{font-size:12px}th,td{padding:5px 1px}.caption{align-items:start}}
+</style>
+<main>
+<style>
+#comp{margin:4px 0 16px;border-bottom:1px solid var(--edge);padding-bottom:9px}
+#comp svg{width:100%;display:block;touch-action:pan-y}
+#comp output{font:12px var(--font-mono,monospace);color:var(--quiet);display:block;min-height:20px}
+#comp input{width:96px;accent-color:var(--hot);vertical-align:middle}
+#comp b{font-size:13px}#comp select{max-width:240px}
+</style>
+<section id="comp">
+<div class="caption"><b>Ethyl acetoacetate · ¹H at 499.84 MHz</b><small>Bruker · CDCl₃ · provisional fit</small></div>
+<div class="controls"><select id="region" aria-label="Inspect a signal"></select><button id="overlay">Overlay</button><button id="offset">Offset</button><label><input aria-label="Vertical offset" type="range" id="distance" min="0" max="100" step="5" value="70"> <span id="separation"></span></label></div>
+<div style="display:flex;gap:18px;flex-wrap:wrap"><b>━ Experiment</b><b style="color:var(--hot)">━ Fit</b><b style="color:#cb475c">━ Residual</b><small>All traces share one scale</small></div>
+<svg viewBox="0 0 680 250" id="compare" role="img" aria-label="Measured proton spectrum with fitted lines and signed residual"></svg>
+<output id="readout" aria-live="off"></output><p id="clue"></p>
+<p class="dim">Use Overlay to check alignment or Offset to separate the traces vertically. Point at a line to read its intensity relative to the largest measured point in this window. This view uses the native CSV export. Changing the display leaves the fit unchanged.</p>
+</section>
+<script>
+(()=>{
+const regions=/*TRACE*/[],by=id=>document.getElementById(id),axis=by('compare'),choice=by('region'),offset=by('distance');
+regions.forEach(([name],i)=>choice.add(new Option(name,i)));
+function draw(){
+const [name,note,rows]=regions[Number(choice.value)], first=rows[0][0],last=rows[rows.length-1][0], x=i=>26+628*i/(rows.length-1), sep=Number(offset.value)/100;
+const norm=Math.max(...rows.map(r=>Math.abs(r[1]))), extrema=rows.flatMap(r=>r.slice(1,3)), hi=Math.max(0,...extrema)/norm,lo=Math.min(0,...extrema)/norm;
+const rh=Math.max(0,...rows.map(r=>r[3]))/norm,rl=Math.min(0,...rows.map(r=>r[3]))/norm;
+const scale=178/((hi-lo)*(1+sep)+Math.max(.32,rh-rl)),zero=10+hi*scale,base=zero+scale*(hi-lo)*sep,res=base+scale*(rh-lo)+14;
+const path=(j,b)=>rows.map((r,i)=>(i?'L':'M')+x(i).toFixed(2)+' '+(b-r[j]*scale/norm).toFixed(2)).join(' ');
+axis.innerHTML=[zero,base,res].map(y=>'<path stroke="var(--edge)" d="M26 '+y+'h628"/>').join('')+
+Array.from({length:7},(_,i)=>'<text fill="var(--quiet)" font-size="11" x="'+(26+628*i/6)+'" y="226" text-anchor="middle">'+(first+(last-first)*i/6).toFixed(3)+'</text>').join('')+'<text fill="var(--quiet)" x="340" y="244" font-size="11" text-anchor="middle">¹H (ppm)</text>'+
+'<path fill="none" stroke="currentColor" stroke-width="1.7" d="'+path(1,zero)+'"/><path fill="none" stroke="var(--hot)" stroke-width="1.5" '+(!sep?'stroke-dasharray="4 3"':'')+' d="'+path(2,base)+'"/><path fill="none" stroke="#cb475c" stroke-width="1.3" d="'+path(3,res)+'"/><path id="locator" stroke="var(--quiet)" opacity=".5" stroke-dasharray="2 3"/>';
+by('overlay').setAttribute('aria-pressed',sep===0);by('offset').setAttribute('aria-pressed',sep!==0);
+by('clue').textContent=note;by('separation').textContent=offset.value+'%';
+const read=i=>{const r=rows[i];by('locator').setAttribute('d','M'+x(i)+' 8V210');by('readout').textContent=r[0].toFixed(5)+' ppm  ·  '+['Observed','Fit','Residual'].map((k,j)=>k+' '+(r[j+1]*100/norm).toFixed(2)+'%').join('  ·  ')};
+read(rows.reduce((m,r,i)=>Math.abs(r[3])>Math.abs(rows[m][3])?i:m,0));
+axis.onpointermove=e=>{const box=axis.getBoundingClientRect();read(Math.max(0,Math.min(rows.length-1,Math.round(((e.clientX-box.left)/box.width*680-26)/628*(rows.length-1)))))}
+}
+by('overlay').onclick=()=>{offset.value=0;draw()};by('offset').onclick=()=>{offset.value=70;draw()};offset.oninput=choice.onchange=draw;draw();
+})();
+</script>
+<h2>Follow the native workflow</h2>
+
+<nav aria-label="Workflow sections" id="groups"></nav>
+<div class="controls"><select id="step" aria-label="Choose a step"></select><button id="prev">← Prev</button><button id="next">Next →</button><button id="zoom">Enlarge</button></div>
+<div id="frame"><img id="shot" alt="" width="2680" height="1640"></div>
+<div class="caption"><span id="title"></span><small id="number"></small></div><p id="desc" aria-live="polite"></p>
+<p class="dim">Native ReNMR captures. Use the arrows to step through, or enlarge and scroll to inspect the spectrum. The screenshots show recorded actions. For live controls open the application.</p>
+<details class="details" open><summary>What changed the fit? Compare four trials</summary>
+<p>Each trial starts from the same four-site result on the same recording. Select a row to inspect the native result above. Shorter bars indicate less mismatch over the full trace.</p>
+<div id="runs" style="display:grid;gap:5px"></div>
+<p class="dim">The fitted C2–C4 coupling in the single-edit trial is 0.383 Hz. The shared linewidth also changes from 1.104 to 0.889 Hz. A better fit can compensate for line shape or overlap. Keep the physical interpretation open. The combined trial gives a worse local solution. These runs do not prove a unique optimum.</p>
+<p class="dim">The study export below describes the restored four-site result. This comparison preserves the trials separately. Export each candidate before restoring it to retain its full parameters.</p>
+</details>
+<details class="details" id="second"><summary>Second-order effects · compare three fitted AB spectra</summary>
+<p>Two protons at 3.010 and 2.990 ppm have a coupling of 8.00 Hz and a linewidth of 0.70 Hz. Change the field to see the inner lines gain intensity as the frequency difference decreases. The data are analytic control spectra, independent of the numerical Hamiltonian solver.</p>
+<div class="controls" id="fields"><b>¹H frequency</b></div>
+<div id="abplot"></div>
+<div><b style="color:var(--quiet)">● Analytic control</b>　<b style="color:var(--hot)">━ Quantum fit</b>　<b style="color:var(--chartC)">━ Residual ×10</b></div>
+<p id="abtext" aria-live="polite"></p>
+<p class="dim">The optimizer starts from 3.0102 and 2.9898 ppm, J = 7.8 Hz and a width of 0.8 Hz. Each field uses a separate fit to 1,601 points. The graph shows every second point. The residual is measured relative to the L2 norm of the entire input. These ideal controls test the calculation. They do not establish accuracy on mixtures.</p>
+<script>
+const checks=/*AB*/[];
+function showAB(i){
+const s=checks[i],norm=Math.max(...s.data), x=k=>30+570*k/(s.data.length-1);
+const path=(v,base,scale)=>v.map((h,k)=>(k?'L':'M')+x(k).toFixed(2)+' '+(base-scale*h/norm).toFixed(2)).join(' ');
+document.getElementById('abplot').innerHTML='<svg viewBox="0 0 630 240" width="100%" role="img" aria-label="Analytic AB spectrum, fitted spectrum and magnified residual at '+s.mhz+' MHz"><path d="M30 140H600 M30 185H600" stroke="var(--edge)"/>'+
+[16,12,8,4,0,-4,-8,-12,-16].map((n,j)=>'<text fill="var(--quiet)" x="'+x(j*100)+'" y="216" text-anchor="middle" font-size="12">'+n+'</text>').join('')+
+'<text x="315" y="236" fill="var(--quiet)" font-size="12" text-anchor="middle">Offset from 3.000 ppm (Hz)</text>'+
+'<path fill="none" stroke="var(--hot)" stroke-width="1.8" d="'+path(s.fit,140,127)+'"/>'+
+s.data.map((v,k)=>k%5===0?'<circle cx="'+x(k)+'" cy="'+(140-127*v/norm)+'" r="1.35" fill="var(--quiet)"/>':'').join('')+
+'<path fill="none" stroke="var(--chartC)" d="'+path(s.data.map((v,k)=>v-s.fit[k]),185,1270)+'"/></svg>';
+document.getElementById('abtext').textContent='Δν = '+s.mhz*.02+' Hz · fitted J = '+s.j.toFixed(3)+' Hz · shifts '+s.shifts.map(v=>v.toFixed(5)).join(' and ')+' ppm · width '+s.width.toFixed(3)+' Hz · relative residual '+(s.residual*100).toFixed(3)+'% · '+s.evaluations+' evaluations';
+document.querySelectorAll('#fields button').forEach((b,k)=>b.setAttribute('aria-pressed',k===i))
+}
+checks.forEach((s,i)=>{const b=document.createElement('button');b.textContent=s.mhz+' MHz';b.onclick=()=>showAB(i);document.getElementById('fields').append(b)});showAB(1)
+</script>
+</details>
+<details class="details"><summary>Spin model, limits and references</summary>
+<p>The 1D solver uses H/h = Σ νᵢ Iᵢz + Σᵢ&lt;ⱼ Jᵢⱼ Iᵢ·Iⱼ in Hz. Off-diagonal coupling mixes states. The spectrum uses differences in eigenvalues and squared transition amplitudes of the total raising operator. Magnetically equivalent nuclei share spin sectors weighted by their multiplicity. A mixed line’s strongest site is a display hint.</p>
+<p>First-order templates only propose starting positions. Every fitted trial uses the quantum Hamiltonian. Deterministic multistart optimization adjusts unlocked shifts, couplings, scale and a common Lorentzian linewidth using robust loss and prior penalties. For resolved models with up to 12 free coordinates, damped Gauss–Newton refinement can improve coupled parameters together. The renderer cuts Lorentzian tails at about 32 linewidths. An optimizer can settle on an incorrect structure. Inspect competing fits, residuals and independent correlations.</p>
+<p>Limits apply to each connected component. A magnetization block can have up to 128 states and the combined sector bases up to 4,096. Larger cases return an error. The initial model pools H atoms on the same parent and can miss diastereotopic shifts or long-range couplings. Edit model lets you split a pair and add a missing J. Labels a and b carry no stereochemistry. The solver only models the spins and couplings supplied. Exchange dynamics, pulse sequence simulation, 2D quantum fitting and higher-spin nuclei are outside this model.</p>
+<ul>
+<li><a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC7750297/">Quantum Mechanical NMR Full Spin Analysis</a> covers iterative assignment and full lineshape matching.</li>
+<li><a href="https://pubmed.ncbi.nlm.nih.gov/27597147/">Total lineshape analysis by simulated annealing</a> describes a different optimization strategy for fitting high-resolution spectra.</li>
+<li><a href="https://doi.org/10.1021/ja00901a059">Karplus, Vicinal Proton Coupling in Nuclear Magnetic Resonance</a> explains the dihedral dependence behind the starting estimates.</li>
+<li><a href="https://spindynamics.org/publications/025_kuprov_2011.pdf#page=5">Spinach</a> discusses factoring equivalent-spin systems by symmetry. <a href="https://nmrsim.readthedocs.io/en/latest/nmrsim.html">nmrsim</a> documents second-order calculations and analytic AB patterns. These are independent reference implementations. ReNMR uses its own Rust solver.</li>
+<li><a href="https://toukach.ru/files/nmr_becker.pdf#page=172">Becker, <i>High Resolution NMR</i></a>, chapter 6, table 6.1 gives the analytic AB transitions. With D = √(Δν² + J²), the inner pair lies at ±(D − J)/2 and the outer pair at ±(D + J)/2 for positive J. The line weights are proportional to 1 + J/D and 1 − J/D respectively.</li>
+</ul></details>
+<details class="details"><summary>What happens automatically, and what you can change</summary>
+<p><b>Recording.</b> Open a saved file, folder or ZIP. The application imports data from an instrument. It cannot configure a pulse sequence, run scans or control spectrometer hardware.</p>
+<p><b>Processing.</b> Inspect the input FID with <b>B</b>. ReNMR compensates for supported digital filter delays, applies a window, zero fills and Fourier transforms. Current raw 1D processing estimates phase and uses robust Whittaker baseline correction by default. The review captures below document earlier builds. Check the reference before using the shifts. Edit the settings and apply again from the original data. Undo restores the earlier analysis.</p>
+<p><b>Background.</b> A measured blank requires a separate matched 1D recording. Select it explicitly and set its scale. The difference inherits sample phase and referencing in a separate experiment. Check receiver phase, gain and scan counts independently. Baseline correction cannot replace a matched blank.</p>
+<p><b>Assignment.</b> Compare the proposed structure with the data, including residuals and competing candidates. Inspect carbon ambiguity and possible artifacts before accepting a site. Signal height alone does not identify an atom. Signed 2D data require verified phase before interpreting polarity.</p>
+<p><b>Simulation.</b> Edit initial shifts, couplings and linewidth. Choose Fit spectrum to optimize against the data, including second-order effects. The optimizer uses deterministic multistart fitting. Its residuals are not probabilities of identity.</p>
+</details>
+<details class="details"><summary>Readers, limits and keyboard shortcuts</summary>
+<p>Selected Bruker, Varian / Agilent, JEOL Delta, Spinsolve, JCAMP-DX, NMRPipe and UCSF layouts. ReNMR works with 1D and 2D experiments. Coverage depends on data layout and quadrature. NUS reconstruction, 3D processing and direct instrument control are outside current support.</p>
+<p><span class="key">Z</span> zoom · <span class="key">H</span> pan · <span class="key">F</span> full view · <span class="key">,</span> previous zoom · <span class="key">[ ]</span> gain · <span class="key">I</span> integrate · <span class="key">J</span> signals · <span class="key">P / K</span> peaks · <span class="key">A</span> structure · <span class="key">B</span> processing · <span class="key">R</span> reference · <span class="key">?</span> keyboard guide.</p>
+<p>Use Command on macOS or Ctrl elsewhere with O to open, V to paste a structure, Enter to fit, Z to undo or S to save the report. Export before closing. Sessions are in memory.</p></details>
+<details class="details"><summary>What remains unexplained in this sample?</summary>
+<p>The proposed structure accounts for four major groups. The 1.959 and 4.982 ppm signals have separate HSQC partners near 21.2 and 89.6 ppm. Inspect those correlations together with the 12.115 ppm line. A second form of the proposed molecule is one hypothesis. Another compound could also contribute. The fit uses one component and cannot establish the identity or fraction of a second one.</p>
+<p>In the model trial, splitting a pooled proton pair introduces additional shifts and couplings. Keep equivalent protons pooled unless there is independent evidence to separate them. The observed quartet integrates to 2.35 relative H against 2 H in the initial model. This area alone cannot justify the split.</p></details>
+<h2>Independent interface reviews</h2>
+<p class="dim">Overall scores by round, out of 10. The horizontal guide marks 9. A complete pass requires every reviewer to give at least 9 in each category. A dash means no separate numeric score was reported.</p>
+<style>.trend{font:13px var(--font-sans,system-ui);color:var(--foreground,#263850);font-variant-numeric:tabular-nums}.trend svg{width:100%;height:194px;display:block}.trend svg text{font:12px var(--font-sans,system-ui);fill:var(--quiet)}.trend table{border-collapse:collapse;width:100%;font-size:12px}.trend th,.trend td{text-align:right;padding:5px 0;border-bottom:1px solid var(--edge)}.trend th:first-child,.trend td:first-child{text-align:left}.trend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px}</style><div class="trend"><div id="lines"></div><table id="scores"></table></div><script>
+const series=[["Astra",8.2,8.9,9.2,9.3,9.4,9.5,9.5,9.1,8.6,9.0,9.2,9.3],["Neon",6.8,8.5,8.5,8.7,8.8,8.8,8.8,8.2,9.0,9.2,9.1,8.9],["Opus",6.5,8.2,8,8,8.5,8,8,7.5,7.5,7.5,7.8,8.5]];
+const rounds=['1','2','3','4b','5b','6','7b','8b','9','10','11','12'];
+function trend(){
+const el=document.querySelector('#lines'),width=el.clientWidth, x=i=>28+(width-44)*i/(rounds.length-1),y=v=>175-39*(v-6);
+const color=i=>['var(--hot)','var(--chartB)','var(--chartC)'][i];
+el.innerHTML='<svg aria-label="Overall ratings by round" role="img">'+[6,7,8,9,10].map(v=>'<text x="0" y="'+(y(v)+4)+'">'+v+'</text><path d="M25 '+y(v)+'H'+width+'" stroke="'+(v===9?'var(--foreground,#263850)':'var(--edge)')+'" '+(v===9?'stroke-dasharray="4 4" opacity=".6"':'')+'/>').join('')+series.map(([name,...s],i)=>'<polyline points="'+s.map((v,j)=>x(j)+','+y(v)).join(' ')+'" stroke="'+color(i)+'" fill="none" stroke-width="2.5"/>'+s.map((v,j)=>'<circle cx="'+x(j)+'" cy="'+y(v)+'" r="4" fill="'+color(i)+'"><title>'+name+' · Round '+rounds[j]+' · '+v+'</title></circle>').join('')).join('')+'</svg>';
+document.querySelector('#scores').innerHTML='<tr><th>Round</th>'+rounds.map(r=>'<th>'+r+'</th>').join('')+'</tr>'+series.map(([name,...s],i)=>'<tr><td><i style="background:'+color(i)+'"></i>'+name+'</td>'+s.map(v=>'<td>'+v.toFixed(1)+'</td>').join('')+'</tr>').join('');
+}trend();window.addEventListener('resize',trend);</script>
+
+<div class="caption"><b>Scores by category</b><select id="round" aria-label="Review round"></select></div>
+<table><thead><tr><th>Model</th><th>Design</th><th>Ease</th><th>Workflow</th><th>Trust</th><th>Overall</th></tr></thead><tbody id="matrix"></tbody></table>
+<p id="status"></p>
+<p><b>Round 12 findings.</b> All reviewers accepted the corrected split-site H counts. Some split shifts still disappear at full zoom. Inspect the Simulation table for both values. Reviewers also found the reset controls difficult to distinguish. Restore previous fit returns to the previous result. Reset clears edited starts. The native study export does not retain rejected trials.</p>
+<p class="dim">GPT 6.3 Astra, Gemini 4 Neon (provider variant Neon High) and Claude Opus 5.5 reviewed screenshots. Round 8b expanded the review from interpretation to raw processing, blank subtraction and the exported text report. Round 9 added the fitted overlay and offset views. Round 10 added changes to the spin model and a deliberate poor refit. Round 11 tested baseline changes, an isolated integration reference and restoration of the previous fit. Round 12 checked split-site H counts and the restored export. The separate single-edit trials were recorded afterward. Earlier prompts varied in scope. Neon combined workflow and trust at 6.5 in round 1. Its round 6 workflow score covers cross-experiment communication. Opus separately rated clean defaults 8 in round 4b. These ratings describe the interface and are neither a blinded usability study nor independent chemical validation.</p>
+<details class="details"><summary>Data and test conditions</summary>
+<p>The linked experimental example is ethyl acetoacetate, BMRB bmse000944 (CC0). The deposited structure represents the keto form. Other peaks may be real additional components. The blank demonstration uses an independently generated, ideal phase-coherent synthetic pair. The result cannot be generalized to unmatched recordings.</p>
+<p>Rust analysis library · Iced 0.14 desktop and WebAssembly interface · ReShiki molecular depiction. ReNMR original code is MIT OR Apache-2.0. Bundled dependencies retain their notices.</p></details>
+</main>
+<script>
+const frames=/*FRAMES*/[];
+const marks={
+ "12":[[9.2,9.3,9.4,9.3],[8.5,8.5,9,9.5],[8.5,8.5,8.5,8]],
+ "11":[[9.2,9.2,9.4,9],[9.2,9,9,9.3],[8.5,8,8,7]],
+ "1":[[null,null,null,null],[7.5,6.5,null,null],[7.5,7,6.5,6]],
+ "2":[[null,null,null,null],[8.8,8.2,8.4,8.5],[8.5,8,8,8]],
+ "3":[[null,null,null,null],[8.5,8.5,8.5,8],[8.5,7.5,8.5,7.5]],
+ "4b":[[null,null,null,null],[9,8.5,8.7,8.8],[null,null,8.5,7.5]],
+ "5b":[[null,null,null,null],[9.2,8.9,8.8,8.5],[null,null,null,null]],
+ "6":[[null,null,null,null],[9,8.6,8.8,9.3],[null,null,null,null]],
+ "9":[[8.8,8.4,8.9,8.3],[8.8,8.9,9,9.5],[7.5,7.5,8,7]],
+ "10":[[9,8.9,9.2,8.9],[9.3,9,8.9,9.4],[8,7.5,7.5,8]],
+ "8b":[[9.4,9.1,9.2,8.8],[8.5,8,8.5,8],[8,7.5,7,6.5]],
+ "7b":[[9.2,9.2,9.5,9.6],[null,null,null,null],[null,null,null,null]]
+};
+const $=id=>document.getElementById(id);let current=0;
+for(const [label,value,title] of [['Original model',16.4,'Read the parameter changes'],['Split C3',16.4,'Fit the split alone'],['Add C2–C4',13.6,'Fit the added coupling alone'],['Both edits',18.6,'Inspect fitted parameters']]){
+ const b=document.createElement('button');b.style.cssText='display:grid;grid-template-columns:112px 1fr 60px;align-items:center;text-align:left;gap:6px';
+ b.innerHTML='<span>'+label+'</span><span style="display:block;height:9px;background:var(--edge)"><span style="display:block;background:var(--hot);height:100%;width:'+value*5+'%"></span></span><b style="text-align:right">'+value.toFixed(1)+'% ↗</b>';
+ b.onclick=()=>{show(frames.findIndex(f=>f[1]===title));$('step').scrollIntoView({block:'start'})};$('runs').append(b)
+}
+const groups=[...new Set(frames.map(x=>x[0]))];
+groups.forEach(group=>{let b=document.createElement('button');b.textContent=group;b.onclick=()=>show(frames.findIndex(f=>f[0]===group));$('groups').append(b)});
+frames.forEach(([group,title],i)=>$('step').add(new Option((i+1)+' · '+title,i)));
+function zoom(flag){$('shot').classList.toggle('big',flag);$('zoom').textContent=flag?'Fit':'Enlarge'}
+function show(i){
+ current=Math.max(0,Math.min(frames.length-1,i));const [group,title,desc,src]=frames[current];
+ $('shot').src=src;$('shot').alt=title;$('title').textContent=title;$('desc').textContent=desc;$('number').textContent=(current+1)+' / '+frames.length;
+ $('step').value=current;$('prev').disabled=current===0;$('next').disabled=current===frames.length-1;
+ [...$('groups').children].forEach((b,i)=>b.setAttribute('aria-pressed',groups[i]===group));zoom(false);
+}
+$('step').onchange=e=>show(Number(e.target.value));$('prev').onclick=()=>show(current-1);$('next').onclick=()=>show(current+1);
+$('shot').onclick=$('zoom').onclick=()=>zoom(!$('shot').classList.contains('big'));
+document.addEventListener('keydown',e=>{if(!['SELECT','INPUT'].includes(e.target.tagName)&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();show(current+(e.key==='ArrowRight'?1:-1))}});
+rounds.forEach((r,i)=>$('round').add(new Option('Round '+r,i)));$('round').value=rounds.length-1;
+function matrix(){
+ const i=Number($('round').value),m=marks[rounds[i]];let count=0,total=0;
+ $('matrix').innerHTML=series.map(([name,...scores],j)=>'<tr><td>'+name+'</td>'+[...m[j],scores[i]].map((v,k)=>{if(k<4&&v!==null){total++;if(v>=9)count++}return '<td class="'+(v>=9?'good':'')+'">'+(v===null?'—':v.toFixed(1))+'</td>'}).join('')+'</tr>').join('');
+ $('status').textContent=count+' of 12 category scores reached 9/10.'+(total<12?' '+(12-total)+' scores were not reported.':'');
+}
+$('round').onchange=matrix;matrix();show(0)
+</script></html>

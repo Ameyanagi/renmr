@@ -1,0 +1,343 @@
+//! Broad empirical starting values, in ppm and Hz. These hand-set priors
+//! are not calibrated confidence intervals. No fixture or reference data
+//! enters prediction.
+use super::*;
+use crate::spin::{Coupling, Spin};
+
+impl Molecule {
+    /// Generate one site per parent atom. Attached protons are pooled,
+    /// including potentially diastereotopic pairs. The carbon model assumes
+    /// proton decoupling and ignores isotope satellites and relaxation.
+    pub fn predict(&self, nucleus: &str) -> Result<Prediction> {
+        let proton = match nucleus.trim() {
+            "1H" | "H" | "¹H" => true,
+            "13C" | "C" | "¹³C" => false,
+            _ => return Err("Structure estimates support 1H or 13C".into()),
+        };
+        if self
+            .conformers
+            .iter()
+            .any(|c| !c.weight.is_finite() || c.weight < 0.)
+            || (!self.conformers.is_empty() && !self.conformers.iter().any(|c| c.weight > 0.))
+        {
+            return Err("Supply finite, nonnegative conformer weights with positive total".into());
+        }
+        let graph = self.neighbors();
+        let mut warnings = self.warnings.clone();
+        let mut spins = vec![];
+        let mut atom_ids = vec![];
+        let mut parents = vec![];
+        let mut exchange = false;
+        for (i, atom) in self.atoms.iter().enumerate() {
+            let mut ids = vec![atom.id];
+            let count = if proton {
+                if atom.element == "H" {
+                    continue;
+                }
+                ids.extend(graph[i].iter().filter_map(|&(j, _)| {
+                    let h = &self.atoms[j];
+                    (h.element == "H" && h.isotope <= 1).then_some(h.id)
+                }));
+                let count = atom.hydrogens + ids.len() - 1;
+                if count == 0 {
+                    continue;
+                }
+                exchange |= matches!(atom.element.as_str(), "N" | "O" | "S");
+                count
+            } else {
+                if atom.element != "C" || !matches!(atom.isotope, 0 | 13) {
+                    continue;
+                }
+                1
+            };
+            let (h, c) = self.shifts(i, &graph);
+            let (ppm, sigma_ppm) = if proton { h } else { c };
+            spins.push(Spin {
+                ppm,
+                sigma_ppm,
+                count,
+                pinned: false,
+            });
+            parents.push(i);
+            atom_ids.push(ids);
+        }
+        if spins.is_empty() {
+            return Err(format!("No {nucleus} sites found"));
+        }
+        let mut couplings = vec![];
+        if proton {
+            warnings.push("Approximate ¹H priors. Protons sharing a parent are pooled. Diastereotopic shifts and most long-range couplings are omitted.".into());
+            if exchange {
+                warnings.push("Exchangeable OH/NH/SH positions and integrals can vary. Their couplings are omitted.".into());
+            }
+            let mut geometric = 0;
+            for (b, &j) in parents.iter().enumerate() {
+                for (a, &i) in parents[..b].iter().enumerate() {
+                    if self.atoms[i].element != "C" || self.atoms[j].element != "C" {
+                        continue;
+                    }
+                    let aromatic = self.atoms[i].aromatic && self.atoms[j].aromatic;
+                    let order = graph[i].iter().find(|&&(k, _)| k == j).map(|&(_, o)| o);
+                    let (hz, sigma_hz) = match order {
+                        Some(_) if aromatic => {
+                            let alpha = [i, j].iter().any(|&k| {
+                                graph[k].iter().any(|&(l, _)| self.atoms[l].element == "N")
+                            });
+                            (if alpha { 5. } else { 7.8 }, 1.)
+                        }
+                        Some(2) => (12., 4.),
+                        Some(1) => {
+                            let saturated = [i, j]
+                                .iter()
+                                .all(|&k| graph[k].iter().all(|&(_, o)| o == 1));
+                            if saturated
+                                && let Some(hz) = self.vicinal(
+                                    &atom_ids[a],
+                                    &atom_ids[b],
+                                    spins[a].count,
+                                    spins[b].count,
+                                )
+                            {
+                                geometric += 1;
+                                (hz, 1.8)
+                            } else {
+                                (7., 2.)
+                            }
+                        }
+                        None if aromatic
+                            && graph[i].iter().any(|&(k, _)| {
+                                self.atoms[k].aromatic && graph[j].iter().any(|&(l, _)| l == k)
+                            }) =>
+                        {
+                            (1.7, 0.8)
+                        }
+                        _ => continue,
+                    };
+                    couplings.push(Coupling { a, b, hz, sigma_hz });
+                }
+            }
+            if geometric > 0 {
+                warnings.push(format!("Karplus estimates for {geometric} vicinal coupling(s), averaged over equivalent H pairs and supplied conformer weights. Fast exchange assumed."));
+            } else if !couplings.is_empty() {
+                warnings.push("Empirical couplings. No complete sp³ H–C–C–H geometry used.".into());
+            }
+        } else {
+            warnings.push(
+                "Broad ¹³C priors assume ¹H decoupling. Equal intensities are schematic.".into(),
+            );
+        }
+        Ok(Prediction {
+            system: System {
+                spins,
+                couplings,
+                linewidth_hz: 1.,
+            },
+            atom_ids,
+            warnings,
+            revision: self.revision.clone(),
+        })
+    }
+
+    fn shifts(&self, i: usize, g: &Neighbors) -> ((f64, f64), (f64, f64)) {
+        let atom = &self.atoms[i];
+        if atom.element != "C" {
+            let h = match atom.element.as_str() {
+                "O" => 4.,
+                "N" => 3.,
+                _ => 2.,
+            };
+            return ((h, 3.), (0., 0.));
+        }
+        if atom.aromatic {
+            return self.aromatic_shifts(i, g);
+        }
+        let attached = |i: usize, element: &str, order: u8| {
+            g[i].iter()
+                .any(|&(j, o)| self.atoms[j].element == element && o == order)
+        };
+        let carbonyl = |i: usize| attached(i, "O", 2);
+        let heavy = g[i]
+            .iter()
+            .filter(|&&(j, _)| self.atoms[j].element != "H")
+            .count();
+        let (h, c) = if carbonyl(i) {
+            let ester = attached(i, "O", 1) || attached(i, "N", 1);
+            (
+                9.7,
+                if ester {
+                    170.
+                } else if heavy == 2 {
+                    195.
+                } else {
+                    205.
+                },
+            )
+        } else if g[i].iter().any(|&(_, o)| o == 3) {
+            (2.5, if attached(i, "N", 3) { 118. } else { 80. })
+        } else if g[i].iter().any(|&(_, o)| o == 2) {
+            (
+                if heavy == 1 { 5. } else { 5.8 },
+                if heavy == 1 { 115. } else { 135. },
+            )
+        } else if attached(i, "O", 1) {
+            let ester = g[i].iter().any(|&(j, _)| {
+                self.atoms[j].element == "O" && g[j].iter().any(|&(k, _)| k != i && carbonyl(k))
+            });
+            let h = if ester {
+                if heavy == 1 { 3.75 } else { 4.1 }
+            } else if heavy == 1 {
+                3.4
+            } else {
+                3.65
+            };
+            (
+                h,
+                match heavy {
+                    1 => 54.,
+                    2 => 62.,
+                    _ => 72.,
+                },
+            )
+        } else if attached(i, "N", 1) {
+            (2.8, 46.)
+        } else if attached(i, "F", 1) {
+            (4.5, 82.)
+        } else if attached(i, "Cl", 1) || attached(i, "Br", 1) || attached(i, "I", 1) {
+            (3.5, 38.)
+        } else if attached(i, "S", 1) {
+            (2.6, 32.)
+        } else {
+            let acyl = g[i].iter().filter(|&&(j, _)| carbonyl(j)).count();
+            if acyl >= 2 {
+                (3.4, 50.)
+            } else if acyl == 1 {
+                (
+                    if heavy == 1 { 2.2 } else { 2.45 },
+                    if heavy == 1 { 27. } else { 40. },
+                )
+            } else if g[i].iter().any(|&(j, _)| self.atoms[j].aromatic) {
+                if heavy == 1 { (2.35, 21.) } else { (2.7, 35.) }
+            } else if heavy == 1 {
+                let beta = g[i]
+                    .iter()
+                    .any(|&(j, _)| attached(j, "O", 1) || attached(j, "N", 1));
+                (if beta { 1.25 } else { 0.95 }, 14.)
+            } else if heavy == 2 {
+                (1.4, 28.)
+            } else {
+                (1.7, 35.)
+            }
+        };
+        ((h, if atom.charge == 0 { 0.45 } else { 1. }), (c, 10.))
+    }
+
+    // Traverse within a ring, accounting for the position of aza sites,
+    // alkyl substituents, alkoxy groups and adjacent aromatic rings.
+    fn aromatic_shifts(&self, i: usize, g: &Neighbors) -> ((f64, f64), (f64, f64)) {
+        let mut h = 7.35;
+        let mut c = 128.;
+        let mut ring = vec![(i, 0)];
+        let mut cursor = 0;
+        while cursor < ring.len() {
+            let (j, d) = ring[cursor];
+            cursor += 1;
+            if self.atoms[j].element == "N" {
+                let (dh, dc) = match d {
+                    1 => (1.25, 22.),
+                    2 => (-0.15, -5.),
+                    _ => (0.32, 9.),
+                };
+                h += dh;
+                c += dc;
+            }
+            for &(k, order) in &g[j] {
+                let other = &self.atoms[k];
+                if other.element == "H" || ring.iter().any(|&(id, _)| id == k) {
+                    continue;
+                }
+                if other.aromatic
+                    && (order == 4
+                        || !g[j].iter().any(|&(_, o)| o == 4)
+                            && !g[k].iter().any(|&(_, o)| o == 4)
+                            && (order == 2 || alternating_cycle(g, k, &mut vec![j, k], 2)))
+                {
+                    if d < 3 {
+                        ring.push((k, d + 1));
+                    }
+                    continue;
+                }
+                let (dh, dc) = match other.element.as_str() {
+                    "C" if other.aromatic => {
+                        let aza = g[k].iter().any(|&(l, _)| self.atoms[l].element == "N");
+                        match d {
+                            0 => (0., 10.),
+                            1 => (if aza { 0.55 } else { 0.4 }, -1.),
+                            2 => (0.02, 0.),
+                            _ => (0., 0.),
+                        }
+                    }
+                    "C" => match d {
+                        0 => (0., 10.),
+                        1 => (-0.15, 1.),
+                        2 => (-0.05, 0.),
+                        _ => (-0.17, -3.),
+                    },
+                    "O" | "N" => match d {
+                        0 => (0., 26.),
+                        1 => (-0.5, -13.),
+                        2 => (0., 2.),
+                        _ => (-0.4, -7.),
+                    },
+                    _ => (0., 0.),
+                };
+                h += dh;
+                c += dc;
+            }
+        }
+        ((h, 0.32), (c, 7.))
+    }
+
+    /// Average J, never the angle. Every populated conformer must supply
+    /// every proton of both sites or the empirical fallback applies.
+    fn vicinal(&self, a: &[u64], b: &[u64], na: usize, nb: usize) -> Option<f64> {
+        let mut sum = 0.;
+        let mut total = 0.;
+        for c in self.conformers.iter().filter(|c| c.weight > 0.) {
+            let protons = |ids: &[u64]| -> Option<Vec<Point3>> {
+                let mut points = c.hydrogens.get(&ids[0]).cloned().unwrap_or_default();
+                for id in &ids[1..] {
+                    points.push(*c.xyz.get(id)?);
+                }
+                Some(points)
+            };
+            let ha = protons(a)?;
+            let hb = protons(b)?;
+            if ha.len() != na || hb.len() != nb {
+                return None;
+            }
+            for &x in &ha {
+                for &y in &hb {
+                    sum += c.weight * karplus(x, *c.xyz.get(&a[0])?, *c.xyz.get(&b[0])?, y)?;
+                    total += c.weight;
+                }
+            }
+        }
+        (total > 0.)
+            .then_some(sum / total)
+            .filter(|x| x.is_finite())
+    }
+}
+
+/// Approximate saturated vicinal proton coupling. Project both C–H vectors
+/// perpendicular to the C–C axis. The generic Karplus coefficients (12, −1,
+/// 1) give about 7 Hz under free rotation. No substituent corrections.
+fn karplus(h: Point3, a: Point3, b: Point3, k: Point3) -> Option<f64> {
+    let sub = |p: Point3, q: Point3| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+    let dot = |p: Point3, q: Point3| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let axis = sub(b, a);
+    let project = |v: Point3| sub(v, axis.map(|x| x * dot(v, axis) / dot(axis, axis)));
+    let x = project(sub(h, a));
+    let y = project(sub(k, b));
+    let cos = dot(x, y) / (dot(x, x) * dot(y, y)).sqrt();
+    cos.is_finite().then_some(12. * cos * cos - cos + 1.)
+}

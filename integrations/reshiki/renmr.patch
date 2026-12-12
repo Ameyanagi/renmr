@@ -1,0 +1,333 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -11,6 +11,7 @@ license = "MIT OR Apache-2.0"
+ 
+ [features]
+ default = []
++renmr = ["dep:renmr-desktop"]
+ # Optional Python/RDKit development oracles, never part of release builds.
+ rdkit-reference = [
+   "reshiki-chemistry/rdkit-reference",
+@@ -178,6 +179,7 @@ miniz_oxide = "0.8"
+ 
+ # The CLI, MCP server, assistant, updater and helper processes are desktop-only.
+ [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
++renmr-desktop = { path = "../renmr/crates/desktop", optional = true }
+ gif = "0.14.2"
+ reshiki-process = { path = "native/process" }
+ reshiki-agent = { path = "crates/agent" }
+@@ -400,6 +402,9 @@ rmcp = { version = "=3.5.1", default-features = false, features = ["client", "tr
+ anyhow = "1"
+ miniz_oxide = "0.8"
+ 
++[patch."https://github.com/Ameyanagi/ReShiki"]
++reshiki-model = { path = "crates/model" }
++
+ [patch.crates-io]
+ # The axtb fork's own patches (its third_party/README.md): gemm reads only cpu0's
+ # cache files and bound x86 packing storage by matrix panels. Cargo ignores a
+diff --git a/src/app.rs b/src/app.rs
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -54,6 +54,8 @@ mod document_styles;
+ mod document_tab;
+ #[cfg(test)]
+ mod drawing_panel_capture;
++#[cfg(all(feature = "renmr", not(target_arch = "wasm32")))]
++mod renmr;
+ mod tables;
+ use document_tab::DocumentTab;
+ mod cube;
+@@ -219,6 +221,10 @@ pub enum InspectorTab {
+ 
+ #[derive(Debug, Clone)]
+ pub enum Message {
++    #[cfg(all(feature = "renmr", not(target_arch = "wasm32")))]
++    OpenReNmr,
++    #[cfg(all(feature = "renmr", not(target_arch = "wasm32")))]
++    ReNmr(Box<renmr_desktop::Msg>),
+     ModifiersChanged(iced::keyboard::Modifiers),
+     WindowSize(iced::Size),
+     #[cfg(target_os = "linux")]
+@@ -542,6 +548,8 @@ enum Pending {
+ }
+ 
+ pub struct App {
++    #[cfg(all(feature = "renmr", not(target_arch = "wasm32")))]
++    renmr: renmr::State,
+     accessibility: accessibility::State,
+     #[cfg(not(target_arch = "wasm32"))]
+     agent: agent::State,
+@@ -727,6 +735,8 @@ impl App {
+             eprintln!("reshiki: agent attach is unavailable: {error}");
+         }
+         let mut app = Self {
++            #[cfg(all(feature = "renmr", not(target_arch = "wasm32")))]
++            renmr: renmr::State::default(),
+             accessibility: accessibility::State::default(),
+             #[cfg(not(target_arch = "wasm32"))]
+             agent: agent::State::default(),
+@@ -871,7 +881,7 @@ impl App {
+         crate::appearance::theme(self.appearance.mode.is_dark(self.tab.doc.canvas_theme))
+     }
+     pub fn subscription(&self) -> Subscription<Message> {
+-        Subscription::batch([
++        let common = Subscription::batch([
+             accessibility::subscription(),
+             #[cfg(not(target_arch = "wasm32"))]
+             agent::subscription(),
+@@ -907,6 +917,21 @@ impl App {
+                 Subscription::none()
+             },
+             iced::window::close_requests().map(Message::Close),
++        ]);
++        #[cfg(all(feature = "renmr", not(target_arch = "wasm32")))]
++        if self.show_renmr() {
++            // File drops and shortcuts belong to the visible workspace only.
++            return Subscription::batch([
++                common,
++                self.renmr.workspace.subscription().map(renmr::message),
++                iced::event::listen_with(|event, _, _| match event {
++                    iced::Event::Window(event) => window_size_event(&event),
++                    _ => None,
++                }),
++            ]);
++        }
++        Subscription::batch([
++            common,
+             iced::event::listen_with(|event, status, _window| {
+                 if let iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) =
+                     event
+@@ -1260,6 +1285,10 @@ impl App {
+         self.update(message)
+     }
+     pub fn update(&mut self, message: Message) -> Task<Message> {
++        #[cfg(all(feature = "renmr", not(target_arch = "wasm32")))]
++        if let Message::ReNmr(action) = message {
++            return self.renmr_action(*action);
++        }
+         if let Message::ResizeInspector(width) = message {
+             self.resize_inspector(width);
+             return Task::none();
+@@ -1815,6 +1844,10 @@ impl App {
+     }
+ 
+     pub fn view(&self) -> Element<'_, Message> {
++        #[cfg(all(feature = "renmr", not(target_arch = "wasm32")))]
++        if self.show_renmr() {
++            return self.renmr.workspace.view().map(renmr::message);
++        }
+         let preview = (self.tab.optimization.is_some() || self.tab.equipment_authoring.is_some())
+             && self.inspector_open
+             && self.inspector_tab == InspectorTab::Properties;
+diff --git a/src/app/command_palette/catalog.rs b/src/app/command_palette/catalog.rs
+--- a/src/app/command_palette/catalog.rs
++++ b/src/app/command_palette/catalog.rs
+@@ -1514,6 +1514,14 @@ fn analysis(app: &App) -> Vec<Command> {
+             "stereo wedges hashes redraw iupac",
+             vec![Message::Stereo(super::super::stereo::Action::Redraw)],
+         ),
++        #[cfg(all(feature = "renmr", not(target_arch = "wasm32")))]
++        send(
++            "Open ReNMR",
++            Analyze,
++            "Analyze measured spectra with the selected molecule",
++            "renmr nmr spectra processing assignment",
++            Message::OpenReNmr,
++        ),
+         molecule(
+             "Predict NMR",
+             "Predict ¹H or ¹³C NMR shifts for the selected molecule",
+diff --git a/src/app/dispatch.rs b/src/app/dispatch.rs
+--- a/src/app/dispatch.rs
++++ b/src/app/dispatch.rs
+@@ -27,6 +27,10 @@ impl App {
+         match message {
+             // Routed by the gates or update_front before dispatch.
+             // Autosaved: handled before editor/modal guards.
++            #[cfg(all(feature = "renmr", not(target_arch = "wasm32")))]
++            Message::ReNmr(_) => {}
++            #[cfg(all(feature = "renmr", not(target_arch = "wasm32")))]
++            Message::OpenReNmr => self.open_renmr(),
+             Message::Accessibility(_)
+             | Message::ModifiersChanged(_)
+             | Message::ReactionBondHover(..)
+diff --git a/src/app/renmr.rs b/src/app/renmr.rs
+new file mode 100644
+--- /dev/null
++++ b/src/app/renmr.rs
+@@ -0,0 +1,145 @@
++use super::{App, Message};
++use iced::{Task, keyboard::Modifiers};
++use renmr_desktop::{Msg, Workspace};
++
++#[derive(Default)]
++pub(super) struct State {
++    pub(super) workspace: Workspace,
++    open: bool,
++    // A local candidate or an undo can make the analysis differ from the drawing.
++    last_drawing: String,
++}
++
++pub(super) fn message(msg: Msg) -> Message {
++    Message::ReNmr(Box::new(msg))
++}
++
++impl App {
++    pub(super) fn show_renmr(&self) -> bool {
++        self.renmr.open && !self.modal_dialog_open()
++    }
++
++    pub(super) fn open_renmr(&mut self) {
++        let state = &mut self.renmr;
++        let workspace = &mut state.workspace;
++        if !self.tab.doc.atoms.is_empty() {
++            let snapshot = reshiki::nmr::prepare(&self.tab.doc, &self.tab.selected)
++                .and_then(|r| serde_json::to_string(&r.source).map_err(|e| e.to_string()));
++            let source = match snapshot {
++                Ok(source) => source,
++                Err(error) => {
++                    self.status = error;
++                    self.error = true;
++                    return;
++                }
++            };
++            if source != state.last_drawing && source != workspace.source {
++                if workspace.docs.is_empty() && workspace.source.is_empty() {
++                    workspace.set_structure(source.clone());
++                } else {
++                    workspace.replace_structure(source.clone());
++                    if workspace.molecule.is_some() {
++                        let undo = super::shortcuts::keys(Modifiers::COMMAND, "Z");
++                        workspace.status =
++                            format!("Drawing updated · {undo} restores the prior analysis");
++                    }
++                }
++            }
++            state.last_drawing = source;
++        }
++        workspace.embedded = true;
++        state.open = true;
++    }
++
++    pub(super) fn renmr_action(&mut self, msg: Msg) -> Task<Message> {
++        if matches!(msg, Msg::EditDrawing) {
++            self.renmr.open = false;
++            self.error = false;
++            self.status = "Edit the drawing, then choose ReNMR to return to the analysis".into();
++            return super::focus_drawing();
++        }
++        self.renmr.workspace.update(msg).map(message)
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn sends_only_the_selected_molecule_and_returns_without_editing() {
++    use super::command_palette::Action as Command;
++    use reshiki::document::Point;
++    let (mut app, _) = App::new();
++    app.tab.busy = false;
++    let oxygen = app.tab.doc.add_atom("O", Point::default());
++    let carbon = app.tab.doc.add_atom("C", Point::new(60., 0.));
++    let neighbor = app.tab.doc.add_atom("C", Point::new(102., 0.));
++    app.tab.doc.add_bond(carbon, neighbor, 1, "plain");
++    let drawing = app.tab.doc.clone();
++    let _ = app.update(Message::OpenReNmr);
++    assert!(!app.show_renmr());
++    app.tab.selected = vec![carbon];
++    for command in [
++        Command::Open,
++        Command::Query("Open ReNMR".into()),
++        Command::Submit,
++    ] {
++        let _ = app.update(Message::Commands(command));
++    }
++    assert!(app.show_renmr());
++    assert!(app.renmr.workspace.embedded);
++    let sent =
++        reshiki::document::Document::from_json(app.renmr.workspace.source.as_bytes()).unwrap();
++    assert!(sent.atom(oxygen).is_none());
++    assert!(sent.atom(carbon).is_some());
++    assert!(sent.atom(neighbor).is_some());
++    assert!(app.renmr.workspace.molecule.is_some());
++    let _ = app.update(message(Msg::Formula("C2H6".into())));
++    let _ = app.view();
++    let _ = app.subscription();
++    let _ = app.update(message(Msg::EditDrawing));
++    assert!(!app.show_renmr());
++    assert_eq!(app.tab.doc, drawing);
++    assert_eq!(app.renmr.workspace.formula, "C2H6");
++}
++
++#[cfg(test)]
++#[test]
++fn editing_a_blank_drawing_keeps_the_sample_and_updates_the_analysis() {
++    use reshiki::document::Point;
++    let (mut app, _) = App::new();
++    app.tab.busy = false;
++    let _ = app.update(Message::OpenReNmr);
++    assert!(app.show_renmr());
++    assert!(app.renmr.workspace.source.is_empty());
++    let _ = app.update(message(Msg::Demo));
++    let sample = app.renmr.workspace.source.clone();
++    let _ = app.update(message(Msg::EditDrawing));
++    assert!(app.tab.doc.atoms.is_empty());
++    let _ = app.update(Message::OpenReNmr);
++    assert_eq!(app.renmr.workspace.source, sample);
++    assert!(app.renmr.workspace.embedded);
++    let _ = app.update(message(Msg::EditDrawing));
++    let id = app.tab.doc.add_atom("C", Point::default());
++    let _ = app.update(Message::OpenReNmr);
++    assert_eq!(app.renmr.workspace.docs.len(), 3);
++    assert!(app.renmr.workspace.status.contains("Drawing updated"));
++    assert_eq!(
++        app.renmr.workspace.molecule.as_ref().unwrap().atoms[0].id,
++        id
++    );
++    let carbon = app.renmr.workspace.source.clone();
++    let _ = app.update(message(Msg::EditDrawing));
++    app.tab.doc.atom_mut(id).unwrap().element = "O".into();
++    let _ = app.update(Message::OpenReNmr);
++    assert_eq!(
++        app.renmr.workspace.molecule.as_ref().unwrap().atoms[0].element,
++        "O"
++    );
++    assert_eq!(app.renmr.workspace.docs.len(), 3);
++    let _ = app.update(message(Msg::Restore));
++    assert_eq!(app.renmr.workspace.source, carbon);
++    let _ = app.update(message(Msg::EditDrawing));
++    assert_eq!(app.tab.doc.atom(id).unwrap().element, "O");
++    let _ = app.update(Message::OpenReNmr);
++    assert_eq!(app.renmr.workspace.source, carbon);
++    assert!(app.renmr.workspace.embedded);
++}
+diff --git a/src/app/results.rs b/src/app/results.rs
+--- a/src/app/results.rs
++++ b/src/app/results.rs
+@@ -376,6 +376,8 @@ fn completion(message: &Message) -> Option<Completion> {
+                 | Action::RenumberStereoGroups => None,
+             }
+         }
++        #[cfg(all(feature = "renmr", not(target_arch = "wasm32")))]
++        Message::OpenReNmr | Message::ReNmr(_) => None,
+         Message::Nmr(action) => {
+             use super::nmr::Action;
+             match action {
+diff --git a/src/app/workspace.rs b/src/app/workspace.rs
+--- a/src/app/workspace.rs
++++ b/src/app/workspace.rs
+@@ -861,6 +861,12 @@ impl App {
+         // including the longer Ctrl+K hint on Windows and Linux.
+         .spacing(if width < 1200. { 2 } else { 4 })
+         .align_y(Alignment::Center);
++        #[cfg(all(feature = "renmr", not(target_arch = "wasm32")))]
++        let bar = bar.push(hover_hint(
++            accessible_command("header-renmr", "Open ReNMR", "ReNMR").on_press(Message::OpenReNmr),
++            "Open ReNMR with the selected molecule",
++            tooltip::Position::Bottom,
++        ));
+         container(bar).padding([9, 14]).style(panel).into()
+     }
+ 

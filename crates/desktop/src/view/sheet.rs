@@ -1,0 +1,738 @@
+use super::*;
+use iced::widget::column;
+
+fn shift(p: f64) -> String {
+    format!("{:.3}", if p.abs() < 0.0005 { 0. } else { p })
+}
+fn cell<'a>(v: impl Into<String>) -> El<'a> {
+    num(v).width(Fill).align_x(Right).into()
+}
+fn label<'a>(v: &str) -> El<'a> {
+    txt(v, 13., INK).width(Fill).into()
+}
+fn mini(d: &Document, p: f64, residual: bool) -> El<'_> {
+    let lens: Element<'_, ()> = canvas(Lens {
+        data: &d.spectrum,
+        center: p,
+        span_hz: if d.origin(p) == "Possible CDCl₃" {
+            120.
+        } else if d.spectrum.axes[0].nucleus == "13C" {
+            let mhz = d.spectrum.axes[0].frequency_mhz;
+            d.peaks
+                .iter()
+                .filter(|&&other| other != p)
+                .map(|&other| (p - other).abs() * mhz)
+                .fold(36., f64::min)
+        } else {
+            44.
+        },
+        simulation: None,
+        residual: d
+            .analysis
+            .as_ref()
+            .filter(|_| residual)
+            .map(|a| a.fit.residual.as_slice()),
+        j: None,
+        mini: true,
+    })
+    .width(72)
+    .height(25)
+    .into();
+    lens.map(move |_| Msg::Inspect(p))
+}
+impl Workspace {
+    pub(super) fn sheet_view<'a>(&'a self, d: &'a Document, w: f32, height: f32) -> El<'a> {
+        use Sheet::*;
+        let one = d.spectrum.axes.len() == 1;
+        let fitted = d.analysis.as_ref();
+        let predictions = if one && fitted.is_none() {
+            self.molecule
+                .as_ref()
+                .and_then(|m| m.predict(&d.spectrum.axes[0].nucleus).ok())
+        } else {
+            None
+        };
+        let model = fitted.map(|a| &a.prediction).or(predictions.as_ref());
+        let mut tabs = row![].spacing(4).align_y(Center);
+        let mut tab = |s, name: &str| {
+            let on = self.sheet == s;
+            let t = button(txt(name, 13., if on { BLUE } else { MUTED }).font(MED))
+                .padding([10, 8])
+                .on_press(Msg::Sheet(s))
+                .style(flat(false));
+            tabs = std::mem::replace(&mut tabs, row![].spacing(4).align_y(Center)).push(
+                column![
+                    t,
+                    container(Space::new())
+                        .height(2)
+                        .width(Fill)
+                        .style(surface(if on { BLUE } else { WHITE }))
+                ]
+                .width(Length::Shrink),
+            );
+        };
+        tab(
+            Signals,
+            if !one {
+                "Cross-peaks"
+            } else if d.groups.is_empty() {
+                "Peaks"
+            } else {
+                "Signals"
+            },
+        );
+        if one {
+            if !d.groups.is_empty() {
+                tab(Peaks, "Peaks")
+            }
+            if d.spectrum.axes[0].nucleus != "13C"
+                || self.sheet == Integrals
+                || !d.regions.is_empty()
+            {
+                tab(Integrals, "Integrals");
+            }
+            if model.is_some() {
+                tab(
+                    Assignments,
+                    if fitted.is_some() {
+                        "Assignments"
+                    } else {
+                        "Predictions"
+                    },
+                )
+            }
+            if fitted.is_some() {
+                tab(Residual, "Residuals")
+            }
+            tab(Simulation, "Simulation")
+        }
+        tabs = tabs.push(gap());
+        if !one {
+            tabs = tabs
+                .push(sub(format!(
+                    "{}{} picked at ≥ {}%",
+                    d.cross.len(),
+                    if d.cross.len() == 500 { " (limit)" } else { "" },
+                    d.pick_percent
+                )))
+                .push(hint(
+                    tool(
+                        Icon::Minus,
+                        "",
+                        Msg::PickLevel(d.pick_percent.saturating_sub(1).max(1)),
+                        false,
+                    ),
+                    "Lower pick threshold (% of absolute maximum)",
+                ))
+                .push(hint(
+                    tool(
+                        Icon::Plus,
+                        "",
+                        Msg::PickLevel((d.pick_percent + 1).min(100)),
+                        false,
+                    ),
+                    "Raise pick threshold (% of absolute maximum)",
+                ));
+        } else if !self.sheet_hidden
+            && self.sheet == Simulation
+            && d.spectrum.axes[0].nucleus == "1H"
+        {
+            tabs = tabs.push(hint(
+                ghost(
+                    if d.mixture.is_some() {
+                        "Change library…"
+                    } else {
+                        "Fit mixture…"
+                    },
+                    Msg::PickReferenceFile,
+                ),
+                "Choose a JSON spin library to fit multiple references simultaneously.",
+            ));
+            if d.mixture.is_some() {
+                tabs = tabs.push(ghost("Close mixture", Msg::ClearMixture));
+            } else if self.spin_library.is_some() {
+                tabs = tabs.push(primary("Fit last library", Msg::RefitMixture));
+            } else if self.simulation.model.is_some() && w > 980. {
+                tabs = tabs.push(sub("Pending model · last fit still shown"));
+            }
+        } else if !self.sheet_hidden && w > if fitted.is_some() { 880. } else { 780. } {
+            if self.sheet == Signals
+                && let Some(g) = d.area_group()
+            {
+                tabs = tabs
+                    .push(hint(
+                        sub(format!(
+                            "{} · {} ppm =",
+                            if d.area_reference.is_none() {
+                                "Auto ref"
+                            } else {
+                                "Ref"
+                            },
+                            shift(g.ppm)
+                        )),
+                        "Set the H count here. Use a target in the table to choose another signal.",
+                    ))
+                    .push(tool(
+                        Icon::Minus,
+                        "",
+                        Msg::AreaUnits(d.area_units.saturating_sub(1).max(1)),
+                        false,
+                    ))
+                    .push(num(format!("{} H", d.area_units)))
+                    .push(tool(
+                        Icon::Plus,
+                        "",
+                        Msg::AreaUnits(d.area_units + 1),
+                        false,
+                    ));
+            } else {
+                tabs = tabs.push(sub(match self.sheet {
+                    Signals | Peaks => format!("{} picked lines", d.peaks.len()),
+                    Assignments if fitted.is_some() => "Local residual · ±20 Hz".into(),
+                    Assignments => "Select a site to locate its prediction".into(),
+                    Residual => "Height relative to measured maximum".into(),
+                    Simulation if self.simulation.model.is_some() => {
+                        "Pending model · last fit still shown".into()
+                    }
+                    Simulation if fitted.is_some() => "Quantum fit · last result".into(),
+                    Simulation if model.is_some() => "Quantum fit · starting estimates".into(),
+                    Simulation => String::new(),
+                    Integrals => "Relative to region 1".into(),
+                }));
+            }
+        }
+        tabs = tabs.push(hint(
+            tool(
+                if self.sheet_hidden {
+                    Icon::Up
+                } else {
+                    Icon::Down
+                },
+                "",
+                Msg::Collapse,
+                false,
+            ),
+            "Toggle results table",
+        ));
+        let mut sheet = column![container(tabs).padding([0, 11]).width(Fill)];
+        if self.sheet_hidden {
+            return sheet.into();
+        }
+        let sheet_height = (height * 0.29).clamp(166., 248.);
+        let mut rows: Vec<El> = Vec::new();
+        let mut head: Vec<&str>;
+        let mut waveform = one;
+        let mut pinned = false;
+        let mut right_from = 0;
+        let mut record =
+            |p: f64, id: Option<u64>, content: Row<'a, Msg>, lock: Option<(usize, bool)>| {
+                let msg = if self.sheet == Residual {
+                    Msg::Inspect(p)
+                } else if lock.is_some() {
+                    Msg::Plot(plot::Action::Select(p))
+                } else {
+                    id.map_or(Msg::Plot(plot::Action::Select(p)), Msg::Atom)
+                };
+                let active = if let Some((index, _)) = lock {
+                    self.focus().and_then(|p| d.spin_at(p)) == Some(index)
+                } else if let Some(id) = id {
+                    self.focused_atom() == Some(id)
+                } else {
+                    self.focus().is_some_and(|x| (p - x).abs() < 0.0005)
+                };
+                let body = button(content.align_y(Center).spacing(14).height(28))
+                    .style(flat(active))
+                    .padding([1, 10])
+                    .width(Fill)
+                    .on_press(msg);
+                let mut controls = row![body].align_y(Center);
+                if let Some((i, locked)) = lock {
+                    controls = controls.push(hint(
+                        tool(
+                            if locked { Icon::Lock } else { Icon::Unlock },
+                            "",
+                            Msg::Pin(i),
+                            locked,
+                        ),
+                        if locked {
+                            "Unlock chemical shift"
+                        } else {
+                            "Lock chemical shift during refinement"
+                        },
+                    ))
+                }
+                if self.sheet == Signals && !d.groups.is_empty() {
+                    let active = Some(p) == d.area_group().map(|g| g.ppm);
+                    if d.group(p).is_some_and(|g| g.area > 0.) {
+                        controls = controls.push(hint(
+                            tool(Icon::Target, "", Msg::Normalize(p), active),
+                            if d.area_reference == Some(p) {
+                                "Reset to automatic reference"
+                            } else {
+                                "Use as integration reference"
+                            },
+                        ))
+                    } else {
+                        controls = controls.push(Space::new().width(32))
+                    }
+                }
+                controls = controls.push(hint(
+                    tool(Icon::Focus, "", Msg::Inspect(p), false),
+                    "Zoom to signal",
+                ));
+                rows.push(
+                    mouse_area(controls)
+                        .on_enter(Msg::Hover(Some(p), id))
+                        .on_exit(Msg::Hover(None, None))
+                        .into(),
+                );
+            };
+        if !one {
+            let signed = d.raw.processed || d.settings.signed_2d;
+            head = vec!["Observation", "F2 (ppm)", "F1 (ppm)", "Height (%)"];
+            if signed {
+                head.push("Opposite (%)");
+                head[3] = "Apex (%)";
+            }
+            right_from = 1;
+            let max = d.cross.first().map_or(1., |c| c.height.abs());
+            for (index, c) in d.cross.iter().enumerate() {
+                if index == d.secondary_start {
+                    rows.push(
+                        container(sub(format!(
+                            "{} other picks · possible sidelobes or split reference",
+                            d.cross.len() - index
+                        )))
+                        .padding([6, 10])
+                        .width(Fill)
+                        .style(surface(PANEL))
+                        .into(),
+                    );
+                }
+                let (x, y) = (c.x_ppm, c.y_ppm);
+                let active = self.selected == Some(x) && self.indirect_selected == Some(y);
+                let note = if let Some((parent, _)) = d.stronger_neighbor(x, y) {
+                    if (parent.x_ppm - x).abs() <= d.spectrum.axes[0].step_ppm() {
+                        "F1 sidelobe?".into()
+                    } else {
+                        "F2 sidelobe?".into()
+                    }
+                } else if let Some(id) = self.linked_site(d, x, Some(y)) {
+                    format!("{} · near ¹H fit", self.site_name(id))
+                } else if d.origin(x) == "Possible CHCl₃"
+                    && d.spectrum.axes[1].nucleus == "13C"
+                    && (y - 77.16).abs() < 0.9
+                {
+                    "Possible CHCl₃".to_owned()
+                } else if d.hsqc()
+                    && d.spectrum.solvent.eq_ignore_ascii_case("CDCl3")
+                    && x.abs() < 0.05
+                    && y.abs() < 0.5
+                {
+                    if d.cross
+                        .iter()
+                        .find(|p| p.x_ppm.abs() < 0.05 && p.y_ppm.abs() < 0.5)
+                        .is_some_and(|p| p.x_ppm == x && p.y_ppm == y)
+                    {
+                        "Possible TMS".into()
+                    } else {
+                        "Near origin".into()
+                    }
+                } else if let Some(r) = self.nearby_residual(d, x) {
+                    format!("Residual · {r:.3} ¹H")
+                } else if c.height.abs() < 0.1 * max {
+                    "Weak".to_owned()
+                } else {
+                    "Cross-peak".to_owned()
+                };
+                let mut content = row![label(&note), cell(shift(x)), cell(shift(y))].spacing(14);
+                if signed {
+                    let (low, high) = plot::extrema(&d.spectrum, x, y);
+                    let opposite = if c.height < 0. { high } else { low };
+                    content = content
+                        .push(
+                            num(format!("{:+.1}", 100. * c.height / max))
+                                .width(Fill)
+                                .align_x(Right)
+                                .color(if c.height < 0. { RED } else { BLUE }),
+                        )
+                        .push(cell(if opposite.abs() / max < 0.0005 {
+                            "–".into()
+                        } else {
+                            format!("{:+.1}", opposite * 100. / max)
+                        }));
+                } else {
+                    content = content.push(cell(format!("{:.1}", 100. * c.height.abs() / max)))
+                }
+                let body = button(content)
+                    .height(30)
+                    .padding([7, 10])
+                    .width(Fill)
+                    .style(flat(active))
+                    .on_press(Msg::Plot(plot::Action::CrossPeak(x, y)));
+                rows.push(
+                    row![
+                        body,
+                        hint(
+                            tool(Icon::Focus, "", Msg::FocusPair(x, y), false),
+                            "Zoom to correlation"
+                        )
+                    ]
+                    .align_y(Center)
+                    .into(),
+                )
+            }
+        } else {
+            match self.sheet {
+                Simulation => {
+                    return sheet
+                        .push(self.simulation_view(d, model, w))
+                        .height(sheet_height)
+                        .width(Fill)
+                        .into();
+                }
+                Signals if !d.groups.is_empty() => {
+                    right_from = 1;
+                    if let Some(g) = d.area_group().filter(|g| g.additional_lines > 0) {
+                        let flag = if fitted.is_some() {
+                            "   * Over 15% from model H."
+                        } else {
+                            ""
+                        };
+                        sheet=sheet.push(container(txt(format!("Reference at {:.3} ppm includes {} extra line(s). Check overlap or choose another target.{flag}",g.ppm,g.additional_lines),12.,WARN)).padding([4,20]));
+                    } else if fitted.is_some() {
+                        sheet=sheet.push(container(sub("* Over 15% from model H in this window. Split sites add together. A dash means no reliable comparison.")).padding([4,20]));
+                    }
+                    head = vec![
+                        "Pattern",
+                        "Center (ppm)",
+                        "J (Hz)",
+                        if fitted.is_some() {
+                            "Relative H / model"
+                        } else {
+                            "Relative H"
+                        },
+                    ];
+                    let reference = d.area_group().map(|g| g.area);
+                    for g in &d.groups {
+                        let p = g.ppm;
+                        let note = match d.origin(p) {
+                            "Unexplained" => inspector::pattern(&g.label),
+                            s => s,
+                        };
+                        record(
+                            p,
+                            None,
+                            row![
+                                mini(d, p, false),
+                                label(note),
+                                cell(shift(p)),
+                                cell(g.j_hz.map_or_else(|| "–".into(), |j| format!("{j:.2}"))),
+                                cell(reference.map_or_else(
+                                    || "–".into(),
+                                    |area| {
+                                        let value = g.area * d.area_units as f64 / area;
+                                        if let Some(n) = d.model_h(g) {
+                                            format!(
+                                                "{value:.2} / {n}{}",
+                                                if (value - n as f64).abs() > 0.15 * n as f64 {
+                                                    " *"
+                                                } else {
+                                                    ""
+                                                }
+                                            )
+                                        } else {
+                                            if fitted.is_some() {
+                                                format!("{value:.2} / —")
+                                            } else {
+                                                format!("{value:.2}")
+                                            }
+                                        }
+                                    }
+                                ))
+                            ],
+                            None,
+                        )
+                    }
+                }
+                Signals | Peaks if d.spectrum.axes[0].nucleus == "13C" => {
+                    head = vec!["Observation", "Shift (ppm)", "Height (%)"];
+                    right_from = 1;
+                    let solvent = d.carbon_solvent();
+                    for &p in &d.peaks {
+                        let note = if d.origin(p) == "Possible CDCl₃" {
+                            if solvent.is_some_and(|c| c != p) {
+                                continue;
+                            }
+                            "CDCl₃ triplet?".to_string()
+                        } else if let Some(id) = self.linked_site(d, p, None) {
+                            format!(
+                                "{} · {}",
+                                self.site_name(id),
+                                if d.analysis.is_some() {
+                                    "fit"
+                                } else {
+                                    "via HSQC"
+                                }
+                            )
+                        } else if let Some((i, c)) = self.correlation(d, p) {
+                            if d.shared_carbon_window(c.y_ppm, &self.docs[i]) {
+                                if let Some(site) =
+                                    self.linked_site(&self.docs[i], c.x_ppm, Some(c.y_ppm))
+                                {
+                                    format!("Shared HSQC · {}?", self.site_name(site))
+                                } else {
+                                    format!("Shared HSQC · {:.3}", c.x_ppm)
+                                }
+                            } else {
+                                format!("HSQC · {:.3} ¹H", c.x_ppm)
+                            }
+                        } else {
+                            "Unassigned".to_string()
+                        };
+                        record(
+                            p,
+                            None,
+                            row![
+                                mini(d, p, false),
+                                label(&note),
+                                cell(shift(p)),
+                                cell(format!("{:.1}", d.carbon_height(p)))
+                            ],
+                            None,
+                        );
+                    }
+                }
+                Residual => {
+                    if let Some(note) = self.component_hint(d) {
+                        sheet = sheet.push(container(txt(note, 12., WARN)).padding([4, 20]));
+                    }
+                    head = vec!["Source", "Position (ppm)", "HSQC · ¹³C (ppm)", "Height (%)"];
+                    right_from = 1;
+                    let max = d
+                        .spectrum
+                        .data
+                        .iter()
+                        .map(|v| v.re.abs())
+                        .fold(f64::MIN_POSITIVE, f64::max);
+                    let mut other = false;
+                    let mut near_start = None;
+                    for (n, (p, value)) in d.residual_peaks().into_iter().enumerate() {
+                        let source = d.origin(p);
+                        if source == "Unexplained"
+                            && d.near_fit(p).is_some()
+                            && near_start.is_none()
+                        {
+                            near_start = Some(n)
+                        }
+                        let boundary = source != "Unexplained" && !other;
+                        other |= boundary;
+                        let link = if source == "Unexplained" {
+                            self.correlation(d, p)
+                                .map_or_else(|| "–".into(), |(_, c)| shift(c.y_ppm))
+                        } else {
+                            "–".into()
+                        };
+                        record(
+                            p,
+                            None,
+                            row![
+                                mini(d, p, true),
+                                label(&if source != "Unexplained" {
+                                    source.into()
+                                } else if let Some(id) = d.near_fit(p) {
+                                    format!("Near {} fit", self.site_name(id))
+                                } else {
+                                    "Unassigned line".to_string()
+                                }),
+                                cell(shift(p)),
+                                cell(link),
+                                cell(format!("{:.2}", 100. * value / max))
+                            ],
+                            None,
+                        );
+                    }
+                    if other {
+                        let i = d
+                            .residual_peaks()
+                            .iter()
+                            .take_while(|(p, _)| d.origin(*p) == "Unexplained")
+                            .count();
+                        rows.insert(
+                            i,
+                            container(sub(
+                                "Possible solvent and reference · retained in the residual",
+                            ))
+                            .padding([6, 10])
+                            .width(Fill)
+                            .style(surface(PANEL))
+                            .into(),
+                        );
+                    }
+                    if let Some(i) = near_start {
+                        rows.insert(
+                            i,
+                            container(sub(
+                                "Near fitted sites (±22 Hz) · check overlap, phase and line shape",
+                            ))
+                            .padding([6, 10])
+                            .width(Fill)
+                            .style(surface(PANEL))
+                            .into(),
+                        );
+                    }
+                }
+                Signals | Peaks => {
+                    head = vec!["Source", "Position (ppm)", "Offset (Hz)", "Height (a.u.)"];
+                    right_from = 1;
+                    let axis = &d.spectrum.axes[0];
+                    for &p in &d.peaks {
+                        let i = (((axis.ppm(0) - p) / axis.step_ppm()).round() as usize)
+                            .min(axis.points - 1);
+                        let source = match d.origin(p) {
+                            "Unexplained" => "Measured",
+                            s => s,
+                        };
+                        record(
+                            p,
+                            None,
+                            row![
+                                mini(d, p, false),
+                                label(source),
+                                cell(shift(p)),
+                                cell(format!("{:.2}", p * axis.frequency_mhz)),
+                                cell(format!("{:.2e}", d.spectrum.data[i].re))
+                            ],
+                            None,
+                        );
+                    }
+                }
+                Assignments => {
+                    let proton = d.spectrum.axes[0].nucleus == "1H";
+                    head = vec!["Site", if proton { "nH" } else { "Nuclei" }, "Pred. (ppm)"];
+                    right_from = 1;
+                    pinned = fitted.is_some();
+                    if pinned {
+                        head.extend(["Fit (ppm)", "Local residual"])
+                    }
+                    if let Some(a) = model {
+                        for (i, s) in a.system.spins.iter().enumerate() {
+                            let id = a.atom_ids[i][0];
+                            let spin = fitted.map(|f| &f.fit.system.spins[i]);
+                            let p = spin.unwrap_or(s).ppm;
+                            let mut content = row![
+                                mini(d, p, false),
+                                label(&if proton {
+                                    format!("H on {}", crate::simulation::site_label(self, a, i))
+                                } else {
+                                    self.site_name(id)
+                                }),
+                                cell(s.count.to_string()),
+                                cell(shift(s.ppm))
+                            ];
+                            if fitted.is_some() {
+                                content = content.push(cell(shift(p))).push(cell(
+                                    d.local_error(p).map_or_else(
+                                        || "–".to_string(),
+                                        |e| format!("{:.1}%", 100. * e),
+                                    ),
+                                ))
+                            }
+                            record(p, Some(id), content, spin.map(|s| (i, s.pinned)));
+                        }
+                    }
+                }
+                Integrals => {
+                    waveform = false;
+                    head = vec!["Region", "From (ppm)", "To (ppm)", "Relative area"];
+                    for (i, &(a, b, v)) in d.regions.iter().enumerate() {
+                        record(
+                            (a + b) * 0.5,
+                            None,
+                            row![
+                                cell((i + 1).to_string()),
+                                cell(shift(a.max(b))),
+                                cell(shift(a.min(b))),
+                                cell(format!("{:.2}", v * d.integral_scale()))
+                            ],
+                            None,
+                        )
+                    }
+                    if !d.regions.is_empty() {
+                        sheet = sheet.push(
+                            row![
+                                sub("Region 1"),
+                                tool(
+                                    Icon::Minus,
+                                    "",
+                                    Msg::Units(d.integral_units.saturating_sub(1).max(1)),
+                                    false
+                                ),
+                                num(d.integral_units.to_string()),
+                                tool(Icon::Plus, "", Msg::Units(d.integral_units + 1), false),
+                                gap(),
+                                ghost("Remove last", Msg::UndoRegion),
+                                ghost("Clear", Msg::Clear)
+                            ]
+                            .align_y(Center)
+                            .padding([0, 12]),
+                        );
+                    }
+                }
+            }
+        }
+        let mut headers = row![].spacing(14);
+        if waveform {
+            headers = headers.push(
+                sub(if self.sheet == Residual {
+                    "Residual"
+                } else {
+                    "Trace"
+                })
+                .width(72),
+            )
+        }
+        for (i, key) in head.into_iter().enumerate() {
+            headers = headers.push(sub(key).width(Fill).align_x(if i < right_from {
+                iced::Left
+            } else {
+                Right
+            }));
+        }
+        let pad = if pinned || self.sheet == Signals && !d.groups.is_empty() {
+            64.
+        } else {
+            32.
+        };
+        sheet = sheet.push(
+            container(headers)
+                .padding(Padding::new(5.).left(20.).right(23. + pad))
+                .width(Fill)
+                .style(surface(PANEL)),
+        );
+        if rows.is_empty() {
+            rows.push(
+                container(sub(if self.sheet == Integrals {
+                    "Choose Integrate (I), then drag across a signal."
+                } else {
+                    "No signals in this list."
+                }))
+                .padding(14)
+                .into(),
+            );
+        }
+        sheet
+            .push(
+                scrollable(
+                    column(rows)
+                        .spacing(1)
+                        .padding(Padding::new(3.).left(10.).right(13.)),
+                )
+                .id("results-list")
+                .height(Fill),
+            )
+            .height(sheet_height)
+            .width(Fill)
+            .into()
+    }
+}

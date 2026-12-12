@@ -1,0 +1,358 @@
+use super::*;
+use crate::SimulationField::{self, Coupling, Linewidth, Shift};
+use iced::widget::column;
+use renmr::structure::Prediction;
+
+impl Workspace {
+    pub(super) fn simulation_view<'a>(
+        &'a self,
+        d: &Document,
+        model: Option<&Prediction>,
+        width: f32,
+    ) -> El<'a> {
+        if let Some(m) = &d.mixture {
+            let fit = &m.fit;
+            let mut notes = column![
+                txt(format!("Provisional mixture · {:.2}% residual", 100. * fit.relative_error), 13., INK).font(MED),
+                sub(format!("±{} ppm per reference · fixed internal shifts and J. Scales are in signal units.",m.max_shift_ppm))
+            ].spacing(5);
+            if let Some(p) = fit.unexplained_ppm {
+                notes = notes.push(ghost(
+                    format!("Inspect residual at {p:.4} ppm"),
+                    Msg::SeeDifference(p),
+                ));
+            }
+            if self.tab != Tab::Mixture || self.closed {
+                notes = notes.push(ghost("Review differences…", Msg::Tab(Tab::Mixture)));
+            }
+            for warning in &fit.warnings {
+                notes = notes.push(txt(warning, 12., WARN));
+            }
+            let mut results = column![row![
+                sub("Reference").width(Fill),
+                sub("Scale").width(84),
+                sub("Δ (ppm)").width(98),
+                sub("FWHM (Hz)").width(90)
+            ]]
+            .spacing(5);
+            for (i, (name, c)) in m.names.iter().zip(&fit.components).enumerate() {
+                let active = self.component == Some(i);
+                let label: El = if c.scale.is_some() {
+                    hint(
+                        button(
+                            row![
+                                icon(Icon::Focus, plot::COMPONENT, 13.),
+                                txt(name, 13., if active { plot::COMPONENT } else { INK })
+                            ]
+                            .spacing(7)
+                            .align_y(Center),
+                        )
+                        .style(flat(active))
+                        .padding([2, 4])
+                        .width(Fill)
+                        .on_press(Msg::SeeComponent(i)),
+                        "Zoom to this contribution. Select again to hide it.",
+                    )
+                } else {
+                    txt(name, 13., MUTED).width(Fill).into()
+                };
+                let mut line = row![container(label).width(Fill)].align_y(Center);
+                if let Some(scale) = c.scale {
+                    line = line
+                        .push(num(format!("{scale:.4}")).width(84))
+                        .push(num(format!("{:+.5}", c.shift_ppm)).width(98))
+                        .push(num(format!("{:.3}", c.linewidth_hz)).width(90));
+                } else {
+                    line = line.push(
+                        sub(if c.evidence == renmr::spin::Evidence::Ambiguous {
+                            "Indistinguishable"
+                        } else {
+                            "Below threshold"
+                        })
+                        .width(272),
+                    );
+                }
+                results = results.push(line);
+            }
+            let body: El = if width > 720. {
+                row![
+                    results.width(iced::Length::FillPortion(3)),
+                    notes.width(iced::Length::FillPortion(2))
+                ]
+                .spacing(20)
+                .into()
+            } else {
+                column![notes, results].spacing(10).into()
+            };
+            return scrollable(container(body).padding([10, 18]).width(Fill))
+                .height(Fill)
+                .into();
+        }
+        let Some(model) = model else {
+            let mut content = row![].spacing(12).align_y(Center);
+            if self.molecule.is_none() {
+                content = content
+                    .push(sub("Add a structure for a single-component fit."))
+                    .push(ghost("Add structure…", Msg::Tab(Tab::Edit)));
+            } else {
+                content = content.push(sub(format!(
+                    "No {} spin model for this structure.",
+                    d.label()
+                )));
+            }
+            return container(content).padding(16).into();
+        };
+        let (model, system, fitted) = if let Some(pending) = &self.simulation.model {
+            (&pending.prediction, &pending.start, None)
+        } else if let Some(a) = d.analysis.as_deref() {
+            (model, &a.fit.system, Some(a))
+        } else {
+            (model, &model.system, None)
+        };
+        let site = |index: usize| crate::simulation::site_label(self, model, index);
+        let input = |field: SimulationField, initial: f64| {
+            let value = self
+                .simulation
+                .edits
+                .get(&field)
+                .cloned()
+                .unwrap_or_else(|| {
+                    if matches!(field, Shift(_)) {
+                        format!("{initial:.5}")
+                    } else {
+                        format!("{initial:.3}")
+                    }
+                });
+            text_input("Value", &value)
+                .on_input(move |text| Msg::EditStart(field, text))
+                .on_submit(Msg::Fit)
+                .font(NUM_FONT)
+                .size(12)
+                .padding([5, 8])
+                .align_x(Right)
+                .width(if width >= 780. { 108 } else { 82 })
+                .style(|theme, status| {
+                    let mut style = text_input::default(theme, status);
+                    style.value = INK;
+                    style.selection = PALE;
+                    let color = match status {
+                        text_input::Status::Focused { .. } => BLUE,
+                        text_input::Status::Hovered => MUTED,
+                        _ => LINE,
+                    };
+                    style.border = Border::default().rounded(4).width(1).color(color);
+                    style
+                })
+        };
+        let heading = |left: &str, right: &str| {
+            container(row![sub(left), gap(), sub(right)].align_y(Center))
+                .width(Fill)
+                .padding([6, 16])
+                .style(surface(PANEL))
+        };
+        if self.simulation.editing {
+            let mut split = column![].spacing(4).padding([7, 16]);
+            let mut partners = column![].spacing(4).padding([7, 16]);
+            let mut available = false;
+            for (i, spin) in system.spins.iter().enumerate() {
+                if crate::simulation::spin_suffix(model, i) == "a" {
+                    split=split.push(hint(ghost(format!("Merge {} a/b",self.site_name(model.atom_ids[i][0])),Msg::JoinSite(i)), "Average both shifts and keep the couplings from a. Couplings specific to b will be removed."));
+                    available = true;
+                }
+                if spin.count == 2 {
+                    split = split.push(if spin.pinned {
+                        sub(format!("{} · Unlock in Assignments", site(i))).into()
+                    } else {
+                        El::from(ghost(
+                            format!("Split {} into a/b", site(i)),
+                            Msg::SplitSite(i),
+                        ))
+                    });
+                    available = true;
+                }
+                if let Some(a) = self.simulation.partner {
+                    if i != a
+                        && !system
+                            .couplings
+                            .iter()
+                            .any(|j| (j.a == i && j.b == a) || (j.a == a && j.b == i))
+                    {
+                        partners = partners.push(ghost(
+                            format!("Add {}–{}", site(a), site(i)),
+                            Msg::AddCoupling(a, i),
+                        ));
+                    }
+                } else {
+                    partners = partners.push(ghost(
+                        format!("From {}…", site(i)),
+                        Msg::ChoosePartner(Some(i)),
+                    ));
+                }
+            }
+            if !available {
+                split = split.push(sub("No pooled proton pairs."));
+            }
+            if self.simulation.partner.is_some() {
+                partners = partners.push(ghost("Choose another site", Msg::ChoosePartner(None)));
+            }
+            if !system.couplings.is_empty() {
+                split = split.push(hair()).push(sub("Remove coupling"));
+                for (i, j) in system.couplings.iter().enumerate() {
+                    split = split.push(ghost(
+                        format!("Remove {}–{}", site(j.a), site(j.b)),
+                        Msg::RemoveCoupling(i),
+                    ));
+                }
+            }
+            let options = column![
+                row![ghost("Done", Msg::EditModel), ghost("Reset model", Msg::ResetModel)].spacing(6),
+                sub("Edit the new starts before fitting. Geminal J starts at −12 Hz. Other new couplings start at 2 Hz."),
+                sub("Keep equivalent protons together. Split only to test distinct environments. The a/b labels do not assign stereochemistry.")
+            ]
+            .padding([7, 16])
+            .spacing(6);
+            return row![
+                column![
+                    heading("Proton pairs and J", ""),
+                    scrollable(split).height(Fill)
+                ]
+                .width(Fill),
+                divider(Fill),
+                column![
+                    heading("Add coupling", ""),
+                    scrollable(partners).height(Fill)
+                ]
+                .width(Fill),
+                divider(Fill),
+                column![heading("Edit model", ""), scrollable(options).height(Fill)].width(Fill)
+            ]
+            .width(Fill)
+            .height(Fill)
+            .into();
+        }
+        let mut shifts = column![].spacing(5).padding([7, 16]);
+        let mut order: Vec<_> = (0..system.spins.len()).collect();
+        order.sort_by_key(|&i| model.spin_for_atom(model.atom_ids[i][0]));
+        for i in order {
+            let spin = &system.spins[i];
+            let mut line = row![
+                button(txt(site(i), 13., BLUE).font(MED))
+                    .padding([3, 2])
+                    .style(flat(false))
+                    .on_press(if fitted.is_some() {
+                        Msg::Plot(plot::Action::Select(spin.ppm))
+                    } else {
+                        Msg::Atom(model.atom_ids[i][0])
+                    })
+            ]
+            .align_y(Center)
+            .spacing(6);
+            if let Some(a) = fitted {
+                line = line.push(
+                    sub(format!("{:.4} → {:.4}", a.initial.spins[i].ppm, spin.ppm)).font(NUM_FONT),
+                );
+            } else if width >= 700. && d.spectrum.axes[0].nucleus == "1H" {
+                line = line.push(sub(format!("· {} H", spin.count)));
+            }
+            if spin.pinned {
+                shifts = shifts.push(
+                    line.push(gap())
+                        .push(sub(format!("Locked · {:.5}", spin.ppm))),
+                );
+            } else {
+                shifts = shifts.push(line.push(gap()).push(input(Shift(i), spin.ppm)));
+            }
+        }
+        let mut pairs = column![].spacing(5).padding([7, 16]);
+        for (i, j) in system.couplings.iter().enumerate() {
+            let mut pair = row![txt(format!("{}–{}", site(j.a), site(j.b)), 13., INK).font(MED)]
+                .align_y(Center)
+                .spacing(8);
+            if let Some(a) = fitted {
+                pair = pair.push(
+                    sub(format!("{:.3} → {:.3}", a.initial.couplings[i].hz, j.hz)).font(NUM_FONT),
+                );
+            }
+            pairs = pairs.push(pair.push(gap()).push(input(Coupling(i), j.hz)));
+        }
+        if system.couplings.is_empty() {
+            pairs = pairs.push(sub("No couplings in this model."));
+        }
+        let note = if let Some(error) = &self.simulation.error {
+            txt(error, 12., RED)
+        } else if self.simulation.model.is_some() {
+            sub("Pending model. Fit to apply it. Reset cancels these edits.")
+        } else if d.analysis.is_some() {
+            sub("Edit the next start. The plot and arrows show the last completed fit.")
+        } else {
+            sub("Starting values only. Fit the full trace, including strong coupling.")
+        };
+        let mut controls = column![
+            row![
+                sub(fitted.map_or_else(
+                    || "FWHM".into(),
+                    |a| format!("{:.3} → {:.3}", a.initial.linewidth_hz, system.linewidth_hz)
+                ))
+                .font(NUM_FONT),
+                gap(),
+                input(Linewidth, system.linewidth_hz)
+            ]
+            .align_y(Center),
+            row![
+                primary("Fit spectrum", Msg::Fit)
+                    .padding([7, 10])
+                    .width(Fill),
+                ghost("Reset", Msg::ResetStart)
+            ]
+            .spacing(8)
+            .align_y(Center),
+        ];
+        if d.spectrum.axes[0].nucleus == "1H" {
+            controls = controls.push(ghost("Edit model…", Msg::EditModel));
+        }
+        let controls = controls.push(note).spacing(8).padding([7, 16]);
+        row![
+            column![
+                heading(
+                    if fitted.is_some() {
+                        "Site · Start → fit"
+                    } else {
+                        "Site"
+                    },
+                    "Shift (ppm)"
+                ),
+                scrollable(shifts).height(Fill)
+            ]
+            .width(Fill),
+            divider(Fill),
+            column![
+                heading(
+                    if fitted.is_some() {
+                        "Pair · Start → fit"
+                    } else {
+                        "Pair"
+                    },
+                    "J (Hz)"
+                ),
+                scrollable(pairs).height(Fill)
+            ]
+            .width(Fill),
+            divider(Fill),
+            column![
+                heading(
+                    if fitted.is_some() {
+                        "FWHM · Start → fit"
+                    } else {
+                        "Linewidth"
+                    },
+                    "Hz"
+                ),
+                scrollable(controls).height(Fill)
+            ]
+            .width(Fill)
+        ]
+        .height(Fill)
+        .width(Fill)
+        .into()
+    }
+}

@@ -1,0 +1,502 @@
+//! Bounded computer-assisted structure elucidation (CASE).
+//!
+//! Screen neutral C/H/N/O constitutions using processed spectra on a common
+//! reference. This ranks hypotheses using shift priors and bond distances.
+//! It does not infer stereochemistry, enforce chemical stability, or fit
+//! line shapes. Use [crate::spin::fit] separately to refine a finalist.
+use crate::{Dataset, Result, process, structure};
+mod generate;
+
+#[derive(Clone, Debug)]
+pub struct Search {
+    /// Highest score first. Formula searches retain the best 100.
+    pub candidates: Vec<Candidate>,
+    pub examined: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    /// Generated SMILES or the supplied source (including MOL or drawing JSON).
+    pub smiles: String,
+    /// Mean support across informative spectra, 0 to 1. Not a probability.
+    pub score: f64,
+    /// At least one experiment conflicts with the hypothesis.
+    pub poor_match: bool,
+    pub evidence: Vec<Evidence>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Experiment {
+    Proton,
+    Carbon,
+    Cosy,
+    Hsqc,
+    Hmbc,
+}
+
+#[derive(Clone, Debug)]
+pub struct Evidence {
+    pub experiment: Experiment,
+    pub score: f64,
+    pub matched: usize,
+    /// Unexplained picked centers in ppm (proton first in heteronuclear 2D).
+    pub unexplained: Vec<(f64, Option<f64>)>,
+    /// Unsupported predictions for 1D and HSQC. Long-range correlations
+    /// can be absent even when the proposed bond path is correct.
+    pub missing: Vec<(f64, Option<f64>)>,
+}
+
+struct Observations {
+    edited_carbon: bool,
+    kind: Experiment,
+    peaks: Vec<[f64; 2]>,
+    line_weights: Vec<f64>,
+    warnings: Vec<String>,
+}
+
+fn observe(s: &Dataset) -> Result<Observations> {
+    if !s.processed {
+        return Err("Process the spectrum before testing structures".into());
+    }
+    if !(1..=2).contains(&s.axes.len())
+        || s.axes.iter().any(|a| {
+            a.points == 0
+                || !(a.step_ppm().is_finite() && a.step_ppm() > 0. && a.center_ppm.is_finite())
+        })
+        || s.axes
+            .iter()
+            .try_fold(1usize, |n, a| n.checked_mul(a.points))
+            != Some(s.data.len())
+    {
+        return Err("Expected a processed 1D or 2D spectrum with calibrated axes".into());
+    }
+    let name = s.experiment.to_ascii_lowercase();
+    let nuclei: Vec<_> = s
+        .axes
+        .iter()
+        .map(|a| a.nucleus.trim_start_matches('^'))
+        .collect();
+    use Experiment::*;
+    let kind = match nuclei.as_slice() {
+        ["1H"] => Proton,
+        ["13C"] => Carbon,
+        ["1H", "1H"] if name.contains("cosy") => Cosy,
+        ["1H", "13C"] | ["13C", "1H"] if name.contains("hsqc") => Hsqc,
+        ["1H", "13C"] | ["13C", "1H"] if name.contains("hmbc") => Hmbc,
+        _ => {
+            return Err(format!(
+                "Unsupported CASE experiment {:?} {nuclei:?}",
+                s.experiment
+            ));
+        }
+    };
+    let mut warnings = vec![];
+    let mut peaks = vec![];
+    let mut line_weights = vec![];
+    let edited_carbon = kind == Carbon && (process::phase_sensitive(s) || name.contains("dept"));
+    if s.axes.len() == 1 {
+        if edited_carbon {
+            warnings.push(
+                "Edited carbon spectrum. Absent resonances do not count as missing sites.".into(),
+            );
+        }
+        let mut lines = if process::phase_sensitive(s) {
+            process::signed_peaks(s, 0.04)
+        } else {
+            process::peaks(s, 0.04)
+        };
+        // A reference applied by processing is not evidence for a structure.
+        // Keep possible solvent coincidences, which can hide analyte lines.
+        if let Some(reference) = s.assumed_tms_ppm {
+            lines.retain(|line| (line.ppm - reference).abs() > s.axes[0].step_ppm());
+        }
+        if lines.len() > 256 {
+            lines.truncate(256);
+            warnings.push(format!("{kind:?}: limited to 256 strongest lines"));
+        }
+        // A resolved triplet or quartet can be wider than the grouping
+        // window. Count it once in the independent signal-count check.
+        // The fitter still uses every measured point, including minor peaks.
+        if kind == Proton {
+            for group in crate::spin::multiplets(s) {
+                let intervals = match group.label.as_str() {
+                    "t" => 2.,
+                    "q" => 3.,
+                    _ => continue,
+                };
+                if let Some(j) = group.j_hz
+                    && intervals * j > 18.
+                {
+                    let half_span =
+                        0.5 * intervals * j / s.axes[0].frequency_mhz + s.axes[0].step_ppm();
+                    for line in &mut lines {
+                        if (line.ppm - group.ppm).abs() <= half_span {
+                            line.ppm = group.ppm;
+                        }
+                    }
+                }
+            }
+        }
+        lines.sort_by(|a, b| a.ppm.total_cmp(&b.ppm));
+        let width = if kind == Proton {
+            18. / s.axes[0].frequency_mhz
+        } else {
+            0.18
+        };
+        while let Some(line) = lines.pop() {
+            let mut mass = line.height.abs();
+            let mut weighted = line.ppm * mass;
+            while lines.last().is_some_and(|p| line.ppm - p.ppm <= width) {
+                let p = lines.pop().unwrap();
+                mass += p.height.abs();
+                weighted += p.ppm * p.height.abs();
+            }
+            if mass > 0. {
+                peaks.push([weighted / mass, 0.]);
+                line_weights.push(mass);
+            }
+        }
+    } else {
+        let picked = process::peaks_2d(s, 0.08);
+        for p in &picked {
+            let (mut x, mut y) = (p.x_ppm, p.y_ppm);
+            if nuclei[0] == "13C" || (kind == Cosy && x > y) {
+                std::mem::swap(&mut x, &mut y);
+            }
+            if kind == Cosy && y - x < 0.08 {
+                continue;
+            }
+            let wy = if kind == Cosy { 0.07 } else { 1.2 };
+            if peaks
+                .iter()
+                .all(|[a, b]| (x - a).abs() > 0.07 || (y - b).abs() > wy)
+            {
+                peaks.push([x, y]);
+                if peaks.len() == 128 {
+                    warnings.push(format!("{kind:?}: limited to 128 distinct cross-peaks"));
+                    break;
+                }
+            }
+        }
+        // A full COSY has peaks mirrored around the diagonal. Prefer
+        // reciprocal observations over one-sided ridges and QF images.
+        if kind == Cosy && !peaks.is_empty() {
+            let mut reciprocal = vec![];
+            for &[x, y] in &peaks {
+                let mut sides = [false; 2];
+                for p in &picked {
+                    let (a, b) = (p.x_ppm.min(p.y_ppm), p.x_ppm.max(p.y_ppm));
+                    if (a - x).abs() <= 0.07 && (b - y).abs() <= 0.07 {
+                        sides[(p.x_ppm > p.y_ppm) as usize] = true;
+                    }
+                }
+                if sides == [true, true] {
+                    reciprocal.push([x, y]);
+                }
+            }
+            if reciprocal.is_empty() {
+                warnings.push(
+                    "No reciprocal COSY peaks. One-sided evidence may include artifacts".into(),
+                );
+            } else if reciprocal.len() < peaks.len() {
+                warnings.push(format!(
+                    "Excluded {} one-sided COSY features from scoring",
+                    peaks.len() - reciprocal.len()
+                ));
+                peaks = reciprocal;
+            }
+        }
+    }
+    if peaks.is_empty() {
+        warnings.push(format!(
+            "{kind:?}: no informative peaks, omitted from scoring"
+        ));
+    }
+    Ok(Observations {
+        edited_carbon,
+        kind,
+        peaks,
+        line_weights,
+        warnings,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Site {
+    index: usize,
+    ppm: f64,
+    sigma: f64,
+}
+
+fn evaluate(text: &str, spectra: &[Observations]) -> Result<Candidate> {
+    use Experiment::*;
+    let m = structure::parse_unlaid(text)?;
+    let mut warnings = m.warnings.clone();
+    let mut sites = |nucleus: &str| -> Result<Vec<Site>> {
+        let pred = m.predict(nucleus)?;
+        warnings.extend(pred.warnings);
+        Ok(pred
+            .system
+            .spins
+            .iter()
+            .zip(pred.atom_ids)
+            .map(|(s, ids)| Site {
+                index: m.atoms.iter().position(|a| a.id == ids[0]).unwrap(),
+                ppm: s.ppm,
+                sigma: s.sigma_ppm.max(if nucleus == "1H" { 0.15 } else { 2. }),
+            })
+            .collect())
+    };
+    let h = if spectra.iter().any(|s| s.kind != Carbon)
+        && m.atoms.iter().any(|a| a.hydrogens > 0 || a.element == "H")
+    {
+        sites("1H")?
+    } else {
+        vec![]
+    };
+    let c = if spectra
+        .iter()
+        .any(|s| matches!(s.kind, Carbon | Hmbc | Hsqc))
+        && m.atoms.iter().any(|a| a.element == "C")
+    {
+        sites("13C")?
+    } else {
+        vec![]
+    };
+    let mut neighbors = vec![vec![]; m.atoms.len()];
+    for b in &m.bonds {
+        neighbors[b.a].push(b.b);
+        neighbors[b.b].push(b.a);
+    }
+    let mut evidence = vec![];
+    let mut poor_match = false;
+    let dummy = Site {
+        index: 0,
+        ppm: 0.,
+        sigma: 1.,
+    };
+    for spectrum in spectra {
+        let kind = spectrum.kind;
+        if spectrum.peaks.is_empty() {
+            continue;
+        }
+        let mut expected = vec![];
+        match kind {
+            Proton | Carbon => {
+                for &a in if kind == Proton { &h } else { &c } {
+                    expected.push([a, dummy]);
+                }
+            }
+            Cosy | Hsqc | Hmbc => {
+                for &a in &h {
+                    for &b in if kind == Cosy { &h } else { &c } {
+                        let adjacent = neighbors[a.index].contains(&b.index);
+                        // The proton-parent bond adds one step to the heavy-atom path.
+                        let compatible = match kind {
+                            Hsqc => a.index == b.index,
+                            Cosy => adjacent && a.ppm < b.ppm,
+                            Hmbc => {
+                                a.index != b.index
+                                    && (adjacent
+                                        || neighbors[a.index]
+                                            .iter()
+                                            .any(|&j| neighbors[j].contains(&b.index)))
+                            }
+                            _ => unreachable!(),
+                        };
+                        if compatible {
+                            expected.push([a, b]);
+                        }
+                    }
+                }
+            }
+        }
+        expected.sort_by(|[a, b], [x, y]| a.ppm.total_cmp(&x.ppm).then(b.ppm.total_cmp(&y.ppm)));
+        expected.dedup_by(|[a, b], [x, y]| {
+            (a.ppm - x.ppm).abs() < 0.005 && (b.ppm - y.ppm).abs() < 0.005
+        });
+        // Greedy one-to-one matching, so one diagnostic peak cannot support
+        // arbitrarily many different predictions. Distances are in prior SDs.
+        let mut edges = vec![];
+        for (i, [x, y]) in spectrum.peaks.iter().enumerate() {
+            for (j, [a, b]) in expected.iter().enumerate() {
+                let d = ((x - a.ppm) / a.sigma).powi(2) + ((y - b.ppm) / b.sigma).powi(2);
+                if d <= 4. {
+                    edges.push((d, i, j));
+                }
+            }
+        }
+        edges.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+        let mut seen = vec![false; spectrum.peaks.len()];
+        let mut used = vec![false; expected.len()];
+        let mut support = 0.;
+        for (d, i, j) in edges {
+            if !seen[i] && !used[j] {
+                seen[i] = true;
+                used[j] = true;
+                support += (-0.5 * d).exp();
+            }
+        }
+        let one_d = matches!(kind, Proton | Carbon);
+        let required = (one_d && !spectrum.edited_carbon) || kind == Hsqc;
+        let matched = seen.iter().filter(|&&v| v).count();
+        let score = if required {
+            2. * support / (seen.len() + used.len()) as f64
+        } else {
+            support / seen.len() as f64
+        };
+        // Flag local count conflicts even when the global score is high.
+        // A surplus center within a single prior SD of a site could also
+        // indicate overlap, splitting, or a second component in the sample.
+        if one_d && !spectrum.edited_carbon {
+            if let Some(([site, _], _)) = expected.iter().zip(&used).find(|(_, ok)| !**ok) {
+                poor_match = true;
+                warnings.push(format!("Poor match to {kind:?} signal count. No independent peak for the prediction at {:.3} ppm. Check for overlap",site.ppm));
+            } else {
+                // For ¹H, an extra weak group may belong to a minor component.
+                // Summed line heights approximate relative strength for similar
+                // widths only. Keep every peak in the score and evidence.
+                let weak_limit = if kind == Proton {
+                    0.5 * spectrum
+                        .line_weights
+                        .iter()
+                        .zip(&seen)
+                        .filter_map(|(&weight, &matched)| matched.then_some(weight))
+                        .reduce(f64::min)
+                        .unwrap_or(0.)
+                } else {
+                    0.
+                };
+                for (([x, _], &matched), &weight) in
+                    spectrum.peaks.iter().zip(&seen).zip(&spectrum.line_weights)
+                {
+                    if !matched
+                        && expected
+                            .iter()
+                            .any(|[site, _]| (x - site.ppm).abs() <= site.sigma)
+                    {
+                        if weight < weak_limit {
+                            warnings.push(format!(
+                                "Weak extra signal at {x:.3} ppm. Check for a minor component"
+                            ));
+                        } else {
+                            poor_match = true;
+                            warnings.push(format!("Poor match to {kind:?} signal count. Extra peak near {x:.3} ppm in a predicted region. Check for splitting or impurities"));
+                        }
+                    }
+                }
+            }
+        }
+        let unexplained = spectrum
+            .peaks
+            .iter()
+            .zip(seen)
+            .filter_map(|(&[x, y], ok)| (!ok).then_some((x, (!one_d).then_some(y))))
+            .collect();
+        let missing = expected
+            .iter()
+            .zip(used)
+            .filter_map(|([x, y], ok)| {
+                (required && !ok).then_some((x.ppm, (!one_d).then_some(y.ppm)))
+            })
+            .collect();
+        evidence.push(Evidence {
+            experiment: kind,
+            score,
+            matched,
+            unexplained,
+            missing,
+        });
+        if score < 0.5 {
+            poor_match = true;
+            warnings.push(format!("Poor match to {kind:?} evidence"));
+        }
+    }
+    let score = evidence.iter().map(|e| e.score).sum::<f64>() / evidence.len().max(1) as f64;
+    warnings.sort();
+    warnings.dedup();
+    Ok(Candidate {
+        smiles: text.into(),
+        score,
+        poor_match,
+        evidence,
+        warnings,
+    })
+}
+
+fn screen<'a>(
+    structures: impl IntoIterator<Item = &'a str>,
+    spectra: &[&Dataset],
+    limit: usize,
+) -> Result<Search> {
+    let obs = spectra
+        .iter()
+        .map(|s| observe(s))
+        .collect::<Result<Vec<_>>>()?;
+    let mut warnings: Vec<_> = obs.iter().flat_map(|o| o.warnings.clone()).collect();
+    if obs.iter().all(|o| o.peaks.is_empty()) {
+        warnings.push("No informative spectra. Candidates are unranked".into());
+    }
+    let mut candidates = vec![];
+    let mut examined = 0;
+    for structure in structures {
+        let candidate = evaluate(structure, &obs)?;
+        examined += 1;
+        let pos = candidates.partition_point(|c: &Candidate| c.score >= candidate.score);
+        if pos < limit {
+            candidates.insert(pos, candidate);
+            candidates.truncate(limit);
+        }
+    }
+    let first = candidates.first().ok_or("Supply at least one structure")?;
+    if !first.evidence.is_empty() {
+        if first.poor_match {
+            warnings.push("Poor match even for the leading candidate".into());
+        }
+        if candidates
+            .get(1)
+            .is_some_and(|second| first.score - second.score < 0.05)
+        {
+            warnings.push("Ambiguous ranking. Leading structures have similar support".into());
+        }
+    }
+    if examined > limit {
+        warnings.push(format!("Showing the best {limit} of {examined} candidates"));
+    }
+    Ok(Search {
+        candidates,
+        examined,
+        warnings,
+    })
+}
+
+/// Check one supplied SMILES, MOL or drawing against processed spectra.
+pub fn check(text: &str, spectra: &[&Dataset]) -> Result<Candidate> {
+    let mut result = rank(&[text], spectra)?;
+    let mut candidate = result.candidates.pop().unwrap();
+    candidate.warnings.extend(result.warnings);
+    Ok(candidate)
+}
+
+/// Compare supplied hypotheses on exactly the same picked observations.
+pub fn rank(structures: &[&str], spectra: &[&Dataset]) -> Result<Search> {
+    screen(structures.iter().copied(), spectra, structures.len())
+}
+
+/// Generate valence-valid candidates. Empty spectra request enumeration only.
+pub fn search(formula: &str, spectra: &[&Dataset]) -> Result<Search> {
+    let (graphs, truncated) = generate::generate(formula)?;
+    let mut result = screen(graphs.iter().map(String::as_str), spectra, 100)?;
+    result.warnings.push("Neutral C/H/N/O only, up to 9 heavy atoms and one ring. No stability or stereochemical screening".into());
+    if truncated {
+        result
+            .warnings
+            .push("Search truncated at 20,000 graphs. Other candidates may exist".into());
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests;

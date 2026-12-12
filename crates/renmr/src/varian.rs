@@ -1,0 +1,381 @@
+//! Raw big-endian VNMR acquisition files. Format and validation sources are
+//! listed in fixtures/varian/README.md.
+use crate::{Axis, C, Dataset, Mode, Result};
+use std::collections::HashMap;
+
+// procpar strings can span lines. Read both counted lists (current values and
+// allowed values) so a string containing a parameter name cannot become a key.
+fn token<'a>(input: &mut &'a str) -> Result<&'a str> {
+    let s = input.trim_start();
+    if let Some(body) = s.strip_prefix('"') {
+        let mut escaped = false;
+        for (i, c) in body.char_indices() {
+            if c == '"' && !escaped {
+                *input = &body[i + 1..];
+                return Ok(&body[..i]);
+            }
+            escaped = c == '\\' && !escaped;
+        }
+        return Err("Unterminated VNMR string".into());
+    }
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    if end == 0 {
+        return Err("Incomplete VNMR procpar".into());
+    }
+    *input = &s[end..];
+    Ok(&s[..end])
+}
+
+struct Params<'a>(HashMap<&'a str, Vec<&'a str>>);
+
+impl<'a> Params<'a> {
+    fn parse(mut input: &'a str) -> Result<Self> {
+        let mut params = HashMap::new();
+        while !input.trim_start().is_empty() {
+            let key = token(&mut input)?;
+            // subtype, basic type, bounds, step, groups, protection, active, intptr
+            for _ in 0..10 {
+                token(&mut input)?
+                    .parse::<f64>()
+                    .map_err(|_| format!("Invalid VNMR header for {key}"))?;
+            }
+            let mut values = Vec::new();
+            for current in [true, false] {
+                let count = token(&mut input)?
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid VNMR count for {key}"))?;
+                for _ in 0..count {
+                    let v = token(&mut input)?;
+                    if current {
+                        values.push(v);
+                    }
+                }
+            }
+            if params.insert(key, values).is_some() {
+                return Err(format!("Duplicate VNMR parameter {key}"));
+            }
+        }
+        Ok(Self(params))
+    }
+
+    fn text(&self, key: &str) -> &str {
+        self.0
+            .get(key)
+            .and_then(|v| v.first())
+            .map_or("", |v| v.trim())
+    }
+
+    fn number(&self, key: &str) -> Result<f64> {
+        self.text(key)
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| format!("Missing or invalid VNMR {key}"))
+    }
+
+    fn count(&self, key: &str) -> Result<usize> {
+        if !self.0.contains_key(key) {
+            return Ok(0);
+        }
+        let n = self.number(key)?;
+        if n < 0.0 || n.fract() != 0.0 || n > i32::MAX as f64 {
+            return Err(format!("Invalid VNMR {key}"));
+        }
+        Ok(n as usize)
+    }
+}
+
+/// Read one .fid directory's binary fid and text procpar in acquisition order.
+pub fn read(fid: &[u8], procpar: &str) -> Result<Dataset> {
+    const DATA: u16 = 1;
+    const SPECTRUM: u16 = 2;
+    const INT32: u16 = 4;
+    const FLOAT: u16 = 8;
+    const HYPERCOMPLEX: u16 = 32;
+    const SECOND_FT: u16 = 0x100;
+    const TRANSPOSED: u16 = 0x200;
+    let header = fid.get(..32).ok_or("Truncated VNMR header")?;
+    let field = |i: usize| {
+        let n = i32::from_be_bytes(header[i..i + 4].try_into().unwrap());
+        if n <= 0 {
+            Err("Invalid VNMR header size")
+        } else {
+            Ok(n as usize)
+        }
+    };
+    let (blocks, traces, np) = (field(0)?, field(4)?, field(8)?);
+    let (element, trace_bytes, block_bytes) = (field(12)?, field(16)?, field(20)?);
+    let status = u16::from_be_bytes([header[26], header[27]]);
+    // Raw Varian data often omit the complex bit (e.g. 0x45 and 0xc9).
+    if status & (DATA | SPECTRUM | HYPERCOMPLEX | SECOND_FT | TRANSPOSED) != DATA || field(28)? != 1
+    {
+        return Err("Expected VNMR raw data with one header per block".into());
+    }
+    let width = if status & (INT32 | FLOAT) != 0 { 4 } else { 2 };
+    if !np.is_multiple_of(2)
+        || element != width
+        || np.checked_mul(element) != Some(trace_bytes)
+        || traces
+            .checked_mul(trace_bytes)
+            .and_then(|n| n.checked_add(28))
+            != Some(block_bytes)
+        || blocks.checked_mul(block_bytes) != Some(fid.len() - 32)
+    {
+        return Err("Inconsistent VNMR fid dimensions or file size".into());
+    }
+
+    let p = Params::parse(procpar)?;
+    if p.count("np")? != np {
+        return Err("VNMR np disagrees with fid header".into());
+    }
+    if p.count("ni2")? > 1 || p.count("ni3")? > 1 || !matches!(p.text("array"), "" | "phase") {
+        return Err("Unsupported VNMR higher-dimensional or arrayed experiment".into());
+    }
+    let ni = p.count("ni")?;
+    let phases = p.0.get("phase").map(Vec::as_slice).unwrap_or_default();
+    let (mode, rows) = if ni <= 1 {
+        (Mode::Direct, 1)
+    } else {
+        match phases {
+            ["1", "2"] => (Mode::States, ni * 2),
+            ["3"] => (Mode::Tppi, ni),
+            ["0"] | ["1"] | [] => (Mode::Qf, ni),
+            _ => return Err("Unsupported VNMR phase cycle".into()),
+        }
+    };
+    if rows != blocks * traces || (p.0.contains_key("arraydim") && p.count("arraydim")? != blocks) {
+        return Err("VNMR trace count disagrees with ni, phase or arraydim".into());
+    }
+    let mut dataset = Dataset {
+        vendor: "Varian".into(),
+        experiment: p.text("seqfil").into(),
+        solvent: p.text("solvent").into(),
+        ..Dataset::default()
+    };
+    for indirect in [false, true] {
+        if indirect && ni <= 1 {
+            break;
+        }
+        let (sw, rfl, rfp, reference) = if indirect {
+            ("sw1", "rfl1", "rfp1", "reffrq1")
+        } else {
+            ("sw", "rfl", "rfp", "reffrq")
+        };
+        let (freq, label) = if indirect {
+            match p.text("refsource1") {
+                "sfrq" => ("sfrq", "tn"),
+                "dfrq2" => ("dfrq2", "dn2"),
+                "dfrq" => ("dfrq", "dn"),
+                "" if p.text("dn").is_empty()
+                    || dataset.experiment.to_ascii_lowercase().contains("cosy") =>
+                {
+                    ("sfrq", "tn")
+                }
+                "" => ("dfrq", "dn"),
+                other => return Err(format!("Unsupported VNMR refsource1 {other}")),
+            }
+        } else {
+            ("sfrq", "tn")
+        };
+        let width_hz = p.number(sw)?;
+        let frequency_mhz = p.number(freq)?;
+        let name = p.text(label);
+        if width_hz <= 0.0 || frequency_mhz <= 0.0 || name.is_empty() {
+            return Err(format!(
+                "Invalid VNMR axis parameters {sw}, {freq}, {label}"
+            ));
+        }
+        let nucleus = match name.find(|c: char| c.is_ascii_digit()) {
+            Some(i) if i > 0 => format!("{}{}", &name[i..], &name[..i]),
+            _ => name.to_owned(),
+        };
+        // rfl is measured from the right edge; rfp is its offset from 0 ppm.
+        let center_ppm = if p.0.contains_key(rfl) {
+            let offset = if p.0.contains_key(rfp) {
+                p.number(rfp)?
+            } else {
+                0.0
+            };
+            (width_hz * 0.5 - p.number(rfl)? + offset) / frequency_mhz
+        } else if p.0.contains_key(reference) && p.number(reference)? > 0.0 {
+            (frequency_mhz / p.number(reference)? - 1.0) * 1e6
+        } else {
+            dataset.warnings.push(format!(
+                "No VNMR {rfl} or {reference}. Assuming a center of 0 ppm."
+            ));
+            0.0
+        };
+        if indirect {
+            dataset.warnings.push(
+                "Verify VNMR indirect referencing and phase cycling against the pulse sequence."
+                    .into(),
+            );
+        }
+        dataset.axes.push(Axis {
+            nucleus,
+            // VNMR phase=3 samples at twice the effective F1 bandwidth.
+            width_hz: if indirect && mode == Mode::Tppi {
+                width_hz / 2.0
+            } else {
+                width_hz
+            },
+            frequency_mhz,
+            center_ppm,
+            mode: if indirect { mode } else { Mode::Direct },
+            points: if indirect { ni } else { np / 2 },
+            ..Axis::default()
+        });
+    }
+
+    dataset.data.reserve(rows * (np / 2));
+    for block in fid[32..].chunks_exact(block_bytes) {
+        let flags = u16::from_be_bytes([block[2], block[3]]);
+        if flags & (DATA | SPECTRUM | HYPERCOMPLEX | INT32 | FLOAT)
+            != status & (DATA | INT32 | FLOAT)
+        {
+            return Err("Invalid or inconsistent VNMR block status".into());
+        }
+        if block[..2] != [0, 0] {
+            return Err("Scaled VNMR blocks are unsupported".into());
+        }
+        let sample = |s: &[u8]| -> f64 {
+            if status & FLOAT != 0 {
+                f32::from_be_bytes(s.try_into().unwrap()) as f64
+            } else if status & INT32 != 0 {
+                i32::from_be_bytes(s.try_into().unwrap()) as f64
+            } else {
+                i16::from_be_bytes(s.try_into().unwrap()) as f64
+            }
+        };
+        for pair in block[28..].chunks_exact(element * 2) {
+            let (re, im) = pair.split_at(element);
+            let z = C::new(sample(re), sample(im));
+            if !z.is_finite() {
+                return Err("Non-finite VNMR sample".into());
+            }
+            dataset.data.push(z);
+        }
+    }
+    Ok(dataset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bmrb_hsqc_preserves_alternating_states_rows() {
+        let dataset = read(
+            include_bytes!("../../../fixtures/varian/bmr27037/fid"),
+            include_str!("../../../fixtures/varian/bmr27037/procpar"),
+        )
+        .unwrap();
+        assert_eq!(dataset.experiment, "gChsqc");
+        assert_eq!(dataset.solvent, "D2O");
+        let (x, y) = (&dataset.axes[0], &dataset.axes[1]);
+        assert_eq!(
+            (x.nucleus.as_str(), x.points, x.mode),
+            ("1H", 512, Mode::Direct)
+        );
+        assert_eq!(
+            (y.nucleus.as_str(), y.points, y.mode),
+            ("13C", 256, Mode::States)
+        );
+        assert_eq!((x.width_hz, y.width_hz), (10813.7334415, 12066.86844));
+        assert!((x.center_ppm - 4.623438).abs() < 1e-6);
+        assert!((y.center_ppm - 40.100826).abs() < 1e-6);
+        assert_eq!(dataset.data.len(), 512 * 512);
+        assert_eq!(dataset.data[0], C::new(3162., -1285.));
+        assert_eq!(dataset.data[512], C::new(-85., -442.));
+        assert_eq!(dataset.data[1024], C::new(1287., -331.));
+        assert_eq!(dataset.data.last(), Some(&C::new(90., 936.)));
+    }
+
+    const PARAMS: &str = r#"np 7 1 1024 0 2 2 1 11 1 64
+1 4
+0
+tn 2 2 4 0 0 2 1 8 1 64
+1 "H1"
+2 "H1" "C13"
+comment 2 2 128 0 0 2 1 0 1 64
+1 "test
+sw \"quoted\""
+0
+sw 1 1 1e6 0 0 2 1 0 1 64
+1 5000
+0
+sfrq 1 1 1e6 0 0 2 1 0 1 64
+1 500
+0
+rfl 1 1 1e6 0 0 4 1 0 1 64
+1 250
+0"#;
+
+    fn single_block(flags: u8, bytes: &[u8]) -> Vec<u8> {
+        let len = bytes.len() as u32;
+        let mut fid: Vec<u8> = [1, 1, 4, len / 4, len, 28 + len, flags.into(), 1]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        fid.resize(60, 0);
+        fid[35] = flags;
+        fid.extend_from_slice(bytes);
+        fid
+    }
+
+    #[test]
+    fn signed_short_and_float_fids() {
+        let shorts = single_block(0x11, &[0, 1, 255, 254, 128, 0, 127, 255]);
+        let d = read(&shorts, PARAMS).unwrap();
+        assert_eq!(d.data, [C::new(1., -2.), C::new(-32768., 32767.)]);
+        assert_eq!(d.axes.len(), 1);
+        assert_eq!(d.axes[0].center_ppm, 4.5);
+        let floats: Vec<u8> = [1.25, -0.125, 0., -5.]
+            .into_iter()
+            .flat_map(f32::to_be_bytes)
+            .collect();
+        let d = read(&single_block(0xc9, &floats), PARAMS).unwrap();
+        assert_eq!(d.data, [C::new(1.25, -0.125), C::new(0., -5.)]);
+    }
+
+    #[test]
+    fn two_traces_in_one_block_are_distinct_increments() {
+        let mut fid = single_block(0x11, &[0; 8]);
+        fid[7] = 2;
+        fid[23] += 8;
+        fid.extend_from_slice(&[0, 10, 0, 11, 0, 12, 0, 13]);
+        let p = format!(
+            "{PARAMS}\nni 7 1 32 0 1 2 1 0 1 64\n1 2\n0\nsw1 1 1 1e6 0 0 2 1 0 1 64\n1 5000\n0\nphase 1 1 4 0 1 2 1 0 1 64\n1 3\n0"
+        );
+        let d = read(&fid, &p).unwrap();
+        assert_eq!((d.axes[1].points, d.axes[1].mode), (2, Mode::Tppi));
+        assert_eq!(d.axes[1].width_hz, 2500.0);
+        assert_eq!(d.axes[0].width_hz, 5000.0);
+        assert_eq!(d.data[2], C::new(10., 11.));
+        assert_eq!(
+            read(&fid, &p.replace("1 3\n", "1 0\n")).unwrap().axes[1].mode,
+            Mode::Qf
+        );
+        assert!(read(&fid, &p.replace("1 3\n", "2 1 2\n")).is_err());
+    }
+
+    #[test]
+    fn rejects_corrupt_and_unsupported_inputs() {
+        let mut fid = single_block(0x11, &[0; 8]);
+        for n in 0..fid.len() {
+            assert!(read(&fid[..n], PARAMS).is_err());
+        }
+        assert!(read(&fid, &PARAMS.replace("1 5000", "1 NaN")).is_err());
+        assert!(read(&fid, &PARAMS.replace("1 4\n", "1 6\n")).is_err());
+        assert!(
+            read(
+                &fid,
+                &format!("{PARAMS}\narray 2 2 4 0 0 2 1 8 1 64\n1 \"nt\"\n0")
+            )
+            .is_err()
+        );
+        assert!(read(&single_block(0x13, &[0; 8]), PARAMS).is_err());
+        fid[35] = 0;
+        assert!(read(&fid, PARAMS).is_err());
+    }
+}

@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ReNMR · Synthetic ¹H validation</title>
+<style>
+:root{--ink:#18263a;--blue:#2359d5;--muted:#58697c;--rule:#dce3ed;--soft:#f4f7fb;--good:#006758;--bad:#a13022}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--ink);background:#fff;font-variant-numeric:tabular-nums}
+main{max-width:1460px;margin:auto;padding:0 clamp(14px,2.5vw,38px) 30px}
+header,.line,nav,.tools,.legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{border-bottom:1px solid var(--rule);padding:13px 0}
+header strong{display:flex;align-items:center;gap:9px;font-size:21px;letter-spacing:-.6px}
+h1{font-size:16px;font-weight:550;border-left:1px solid var(--rule);padding-left:16px}
+h1,h2,h3,p{margin:0}h2{font-size:17px;letter-spacing:-.3px}h3{font-size:14px}
+a{color:var(--blue);text-underline-offset:3px}
+nav{margin-left:auto;font-size:13px}
+.summary{display:flex;align-items:center;gap:24px;padding:19px 0;border-bottom:1px solid var(--rule)}
+.summary strong{font-size:29px;letter-spacing:-1px;font-weight:650;white-space:nowrap}
+small,.muted,.legend,.hint{font-size:12px;color:var(--muted)}
+#fields{display:grid;grid-template-columns:repeat(4,1fr);gap:18px;flex:1}
+#fields div{font-size:13px}#fields small{display:block}
+meter{width:100%;height:9px;display:block;margin-top:3px;background:var(--rule);border:0;border-radius:2px}
+meter::-webkit-meter-bar{background:var(--rule);border:0}
+meter::-webkit-meter-optimum-value{background:#148875}
+meter::-moz-meter-bar{background:#148875}
+.grid{display:grid;grid-template-columns:minmax(350px,32%) minmax(0,1fr);gap:26px}
+aside{border-right:1px solid var(--rule);padding:18px 22px 0 0}
+article{padding:16px 0;min-width:0}
+button,select{font:inherit;font-size:13px;color:inherit;background:white;border:1px solid #cbd6e4;padding:6px 10px;border-radius:5px;cursor:pointer}
+button:hover,select:hover{border-color:var(--blue);color:var(--blue)}
+button.active{background:#eaf1ff;color:#164db9;border-color:#b0c5f5}
+select{font-size:17px;font-weight:600;max-width:100%}
+button:focus-visible,select:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.line{justify-content:space-between}
+.tools{margin:13px 0 8px;gap:5px}
+.tools button{padding:4px 8px}
+.tools span{flex:1}
+.legend{gap:15px;min-height:22px}
+.legend i{display:inline-block;width:17px;border-top:2px solid var(--ink);vertical-align:middle;margin-right:5px}
+#cursor{margin-left:auto;font:12px ui-monospace,monospace}
+canvas{width:100%;height:286px;display:block;touch-action:none;cursor:crosshair}
+.chart{border-bottom:1px solid var(--rule);padding-bottom:10px;margin-bottom:12px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{font-weight:500;color:var(--muted);font-size:12px}td,th{text-align:right;padding:5px 4px;border-bottom:1px solid #e7edf3}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+#matrix{border-collapse:separate;border-spacing:3px;margin:7px -3px;width:calc(100% + 6px)}
+#matrix td,#matrix th{border:0;padding:0;line-height:1.15}
+#matrix th{text-align:center;font-size:12px;padding:4px 0}
+#matrix th:first-child{text-align:left}
+#matrix button{width:100%;min-width:38px;border:1px solid transparent;border-radius:3px;line-height:24px;padding:0;font-size:13px;font-variant-numeric:tabular-nums}
+#matrix button:hover,#matrix button.active{outline:2px solid var(--blue);outline-offset:-1px;font-weight:700}
+#matrix tr.chosen td:first-child{color:var(--blue);font-weight:600}
+.pass{color:var(--good)}.fail{color:var(--bad)}.fail,.pass{font-weight:600}
+#compare td:not(:first-child){font:12px ui-monospace,monospace}
+#compare td:first-child{white-space:nowrap}#compare td:last-child{font:12px -apple-system,sans-serif}
+#compare tr.absent{color:#758394}
+#compare button{border:none;padding:3px;color:#175ac7;font-weight:550}
+#compare button[aria-pressed=true]{color:#007c69;background:#d7f3eb}
+#showPart{color:#007c69;font-weight:600}
+#outcome{margin-top:7px}
+#reasons,#issues{font-size:13px;margin-top:8px;overflow-wrap:anywhere}
+#issues:empty{display:none}
+#reasons{padding:10px 12px;background:var(--soft);border-left:3px solid #8394ae}
+details{margin-top:10px;font-size:13px}summary{cursor:pointer;color:var(--blue);font-weight:550}
+details p,footer p{margin:6px 0}
+footer{border-top:1px solid var(--rule);margin-top:18px;padding-top:14px;color:var(--muted);font-size:13px;columns:2;column-gap:32px}
+footer section{break-inside:avoid}footer h2{color:var(--ink)}
+@media(max-width:1000px){
+.grid{display:flex;flex-direction:column;gap:0}aside{order:2;border-right:0;border-top:1px solid var(--rule);padding:14px 0}
+.summary{gap:10px;flex-wrap:wrap;padding:10px 0}.summary strong{font-size:22px}
+#fields{flex-basis:100%}#fields small{margin:0}
+#matrix button{line-height:28px}nav{gap:9px}
+}
+@media(max-width:620px){
+#fields{gap:8px}#fields small{display:block;margin:0}
+header{gap:5px}header strong{font-size:17px}h1{font-size:14px;padding-left:7px}
+nav{margin-left:0}#cursor{width:100%;margin-left:0}.legend{gap:6px 11px}
+footer{columns:1}.tools span{display:none}#matrix td{font-size:12px}
+#matrix button{min-width:32px}.scroll{overflow-x:auto}#compare{min-width:470px}
+select{font-size:15px}
+}
+</style>
+<main>
+<header>
+<strong><svg width="32" height="29" viewBox="0 0 32 29" fill="none" stroke="#2359d5" stroke-width="2.2" stroke-linejoin="round"><path d="M0 15h6l3-10 4 21 5-24 4 19 3-12 2 6h5"/></svg>ReNMR</strong>
+<h1>Synthetic ¹H validation</h1>
+<nav><a href="#matrixTitle">All scenarios</a><a href="#method">Scoring rules</a></nav>
+</header>
+<div class="summary">
+<div><strong id="score"></strong> <span id="rate"></span></div>
+<div id="fields"></div>
+</div>
+<div class="grid">
+<aside id="matrixTitle">
+<h2>Passes by scenario</h2>
+<p class="muted" id="matrixHelp"></p>
+<table id="matrix" aria-label="Passing spectra per scenario and field"></table>
+<p class="hint" id="hardest"></p>
+</aside>
+<article id="example">
+<div class="line"><select aria-label="Scenario" id="scenario"></select><div id="field"></div></div>
+<div id="outcome" aria-live="polite"></div>
+<div class="chart">
+<div class="tools">
+<button data-range="full">Full</button><button data-range="aromatic">Aromatic</button><button data-range="ethyl">Ethyl</button><button data-range="abx">ABX</button><button data-range="unknown">Unlisted line</button>
+<span></span><button id="overlay">Overlay</button><button id="offset">Offset</button>
+</div>
+<div class="legend"><span><i></i>Observed</span><span><i style="border-color:#245fda;border-style:dashed none none"></i>Fit</span><span><i style="border-color:#bf3846"></i>Observed − fit</span><span id="showPart"></span><span id="cursor"></span></div>
+<canvas aria-label="Observed, fitted and residual proton spectra in descending ppm"></canvas>
+<div class="line hint"><span>Drag to zoom · Double-click for full range</span><label>Residual gain <select id="gain" style="font-size:12px;padding:2px"><option>1</option><option>5</option><option>20</option><option>100</option><option>500</option></select> ×</label></div>
+</div>
+<div class="line"><h2>True → recovered</h2><span class="muted">Component offset and FWHM in Hz</span></div>
+<p class="hint" id="partHint"></p>
+<div class="scroll"><table id="compare"></table></div>
+<div id="jumps" class="tools"></div><div id="issues"></div>
+<div id="reasons"></div>
+<details><summary>All trials for this scenario and field</summary>
+<p class="hint">The chart above shows the first trial. Find any other spectrum in the archive by filename. Each row lists all failed checks and any warnings raised by the fitter.</p>
+<div class="scroll"><table id="trials"></table></div></details>
+<details><summary>Example settings and reference systems</summary><div id="conditions"></div></details>
+</article>
+</div>
+<footer id="method">
+<section><h2>What counts as a pass?</h2>
+<p>Every present reference must be detected, with no extra detections. Each scale must be within 10%, the common chemical shift offset within 0.30 Hz and the linewidth within 15% of truth. Unlisted lines must be localized within less than 1 Hz.</p>
+<p>“Shift beyond search” tests rejection only. The fit must detect no reference and flag an unexplained line. Noise-only spectra can pass with large residuals. The relative L2 residual is descriptive and has no pass cutoff.</p>
+</section>
+<section><h2>Scope and limits</h2>
+<p id="silent"></p><p id="scope"></p><p>The generator and fitter share the reference spin systems and transition calculation. The generator uses continuous Lorentzian tails and the fitter truncates them. These simulations test recovery in a known library. They cannot establish identification accuracy or concentrations in experimental samples.</p>
+<p>Residual jumps show up to five local extrema at least 8 Hz apart, above 5× estimated noise and 0.5% of the measured maximum. Their signed percentages use that maximum.</p><p>Fields have independent random draws. Apparent differences can reflect composition, linewidth and noise. All plotted traces use 8,192 points at float32 precision. Scores use the original results.</p></section>
+</footer>
+</main>
+<script id="data" type="application/json">__REPORT_DATA__</script>
+<script>
+'use strict';
+const D = JSON.parse(document.getElementById('data').textContent);
+const $ = id => document.getElementById(id);
+const esc = x => String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const total = rows => rows.reduce((a,c)=>a+c.passed,0);
+const rate = (a,b) => (100*a/b).toFixed(1)+'%';
+const count=D.n/D.cells.length, passed=total(D.cells);
+$('score').textContent=passed.toLocaleString('en-US')+' / '+D.n.toLocaleString('en-US');
+$('rate').textContent='passed · '+rate(passed,D.n);
+$('fields').innerHTML=D.fields.map((f,i)=>{
+ const n=total(D.cells.filter((c,j)=>j%4===i)), all=D.n/4;
+ return '<div><b>'+f+' MHz</b> <small>'+n+'/'+all+' · '+rate(n,all)+'</small><meter aria-label="'+f+' MHz passed" max="'+all+'" value="'+n+'"></meter></div>';
+}).join('');
+$('silent').textContent=D.silent+' of '+(D.n-passed)+' failed trials had no fit warning. Inspect the residual and verify signals independently.';
+$('scope').textContent='Seed '+D.seed+' · '+D.library.length+' fixed references · ±'+D.max_shift_ppm.toFixed(2)+' ppm shift search. ReNMR fits the reloaded JCAMP-DX spectra without access to truth. Each cell shows its first generated example, regardless of outcome.';
+$('matrixHelp').textContent='Each cell counts passes out of '+count+'. Select one to inspect its first spectrum.';
+$('scenario').innerHTML=D.scenarios.map(s=>'<option>'+esc(s)+'</option>').join('');
+$('field').innerHTML=D.fields.map((f,i)=>'<button data-field="'+i+'">'+f+' MHz</button>').join(' ');
+$('matrix').innerHTML='<thead><tr><th>Field (MHz)</th>'+D.fields.map(f=>'<th>'+f+'</th>').join('')+'</tr></thead><tbody>'+D.scenarios.map((s,i)=>{
+ let cells='<td>'+esc(s)+'</td>';
+ D.fields.forEach((f,j)=>{
+  const k=4*i+j, n=D.cells[k].passed, r=n/count;
+  const bg=r===1?'#d7f0e9':r>=.85?'#f9e9be':r>=.5?'#f7d6b9':r>0?'#f7c3b9':'#edaa9e';
+  const title=esc(s)+' · '+f+' MHz · '+n+'/'+count+' passed';
+  cells+='<td><button data-index="'+k+'" aria-label="'+title+'" title="'+title+'" style="background:'+bg+';color:'+(r===1?'#09594e':'#752f19')+'">'+n+'</button></td>';
+ });
+ return '<tr>'+cells+'</tr>';
+}).join('')+'</tbody>';
+const difficult=D.scenarios.map((s,i)=>[s,4*count-total(D.cells.slice(i*4,i*4+4))]).sort((a,b)=>b[1]-a[1]).slice(0,3);
+$('hardest').textContent='Most failures · '+difficult.map(([s,n])=>s+' ('+n+')').join(' · ');
+const canvas=document.querySelector('canvas'), ctx=canvas.getContext('2d');
+const ranges={full:[8.5,.5],aromatic:[7.65,6.75],ethyl:[4.95,.8],abx:[3.5,2.5],unknown:[6.25,5.45]};
+let part=null, index=0, region='aromatic', bounds=ranges.aromatic, offset=true, traces, drag=null, hover=null;
+function buttons(selector,value){
+ document.querySelectorAll(selector).forEach(b=>{
+  const on=Object.values(b.dataset)[0]===String(value);
+  b.classList.toggle('active',on); b.setAttribute('aria-pressed',on);
+ });
+}
+function select(k){
+ const change=Math.floor(k/4)!==Math.floor(index/4);
+ index=k;
+ const row=D.cells[k], t=row.truth, r=row.result, f=t.field;
+ part=null;
+ $('showPart').textContent='';
+ $('partHint').textContent=row.parts.some(Boolean)?'Select a blue name to inspect its contribution. The residual always uses the complete fit.':'No individual contribution is supported.';
+ const a=new Float32Array(Uint8Array.from(atob(row.traces),c=>c.charCodeAt(0)).buffer);
+ traces=[a.subarray(0,8192),a.subarray(8192,16384),a.subarray(16384)];
+ $('scenario').selectedIndex=Math.floor(k/4);
+ buttons('[data-index]',k); buttons('[data-field]',k%4);
+ document.querySelectorAll('#matrix tbody tr').forEach((tr,i)=>tr.classList.toggle('chosen',i===Math.floor(k/4)));
+ const failed=row.errors.length>0;
+ $('outcome').innerHTML='<strong class="'+(failed?'fail':'pass')+'">'+(failed?'Failed':'Passed')+'</strong> &nbsp; '+esc(row.file)+' &nbsp; · &nbsp; Relative residual '+(r.residual*100).toFixed(2)+'%';
+ if(t.scenario==='Clean AA′BB′'){
+   const ring=D.library[0], delta=Math.abs(ring.sites[1][0]-ring.sites[0][0])*f, j=Math.max(...ring.J.map(edge=>Math.abs(edge[2])));
+   $('outcome').innerHTML+=' &nbsp; · &nbsp; Δν / |J|max = '+delta.toFixed(1)+' / '+j.toFixed(1)+' = '+(delta/j).toFixed(2);
+ }
+ const pair=(x,y,n,err)=>'<td class="'+(err?'fail':'')+'">'+(x==null?'—':x.toFixed(n))+' → '+(y==null?'—':y.toFixed(n))+'</td>';
+ $('compare').innerHTML='<thead><tr><th>Reference</th><th>Scale</th><th>Offset</th><th>FWHM</th><th>Detection</th></tr></thead><tbody>'+D.library.map((ref,i)=>{
+  const c=r.components[i], yes=t.scales[i]>0, rejected=t.scenario==='Shift beyond search' && yes;
+  const label=c.status==='Detected'?(yes?'Detected':'False positive'):c.status==='Ambiguous'?'Ambiguous':rejected?'Rejected':yes?'Missed':'Below threshold';
+  const bad=(yes&&!rejected)!==(c.status==='Detected')||(!yes&&c.status==='Detected');
+  const error=what=>row.errors.includes(ref.name+' '+what);
+  const name=row.parts[i]?'<button data-part="'+i+'" aria-pressed="false">'+esc(ref.name)+' ↗</button>':esc(ref.name);
+  return '<tr class="'+(!yes&&!bad?'absent':'')+'"><td>'+name+'</td>'+pair(t.scales[i],c.scale,4,error('scale'))+
+    pair(yes?t.offsets[i]*f:null,c.shift==null?null:c.shift*f,3,error('shift'))+
+    pair(yes?t.widths[i]:null,c.width,3,error('width'))+'<td class="'+(bad?'fail':'')+'">'+label+'</td></tr>';
+ }).join('')+'</tbody>';
+ document.querySelectorAll('[data-part]').forEach(b=>b.onclick=()=>{
+    const i=Number(b.dataset.part);
+    if(part && part.i===i){
+      part=null; $('showPart').textContent='';
+    }else{
+      const [start,bytes]=row.parts[i];
+      const values=new Float32Array(Uint8Array.from(atob(bytes),c=>c.charCodeAt(0)).buffer);
+      const trace=new Float32Array(8192); trace.set(values,start);
+      part={i,trace};
+      $('showPart').textContent='━ '+D.library[i].name+' only';
+      const peak=trace.indexOf(Math.max(...trace));
+      const center=8.5-peak/1024, radius=Math.min(4,40/f);
+      bounds=[Math.min(8.5,center+radius),Math.max(.5,center-radius)];region='custom';
+    }
+    buttons('[data-part]',part?part.i:-1);
+    draw();
+ });
+ const max=Math.max(...traces[0].map(Math.abs)), threshold=Math.max(5*r.noise,.005*max);
+ const extrema=[];
+ for(let n=0;n<5;n++){
+   let best=-1, height=threshold;
+   for(let j=0;j<8192;j++){
+     const mag=Math.abs(traces[2][j]);
+     if(mag>height && (j===0||mag>=Math.abs(traces[2][j-1])) && (j===8191||mag>Math.abs(traces[2][j+1])) && extrema.every(i=>Math.abs(i-j)*f>=8192)){
+       best=j; height=mag;
+     }
+   }
+   if(best<0)break;
+   extrema.push(best);
+ }
+ $('jumps').innerHTML=extrema.length?'<small>Inspect residual (ppm)</small>'+extrema.map(i=>'<button data-jump="'+i+'" title="Measured minus total fit">'+(8.5-i/1024).toFixed(4)+' · '+(traces[2][i]>0?'+':'')+(100*traces[2][i]/max).toFixed(1)+'%</button>').join(''):'';
+ document.querySelectorAll('[data-jump]').forEach(b=>b.onclick=()=>{
+   part=null; $('showPart').textContent=''; buttons('[data-part]',-1);
+   const center=8.5-b.dataset.jump/1024;
+   bounds=[Math.min(8.5,center+40/f),Math.max(.5,center-40/f)];
+   region='custom'; $('gain').value='1'; draw();
+ });
+ let notes=[];
+ if(failed) notes.push('<b class="fail">Failed checks</b> · '+row.errors.map(esc).join(', '));
+ if(t.unknown||r.unknown!=null)notes.push('Unlisted line (ppm) · '+(t.unknown?t.unknown[0].toFixed(5):'none added')+' → '+(r.unknown==null?'none flagged':r.unknown.toFixed(5)));
+ notes.push(...r.warnings.map(esc));
+ $('issues').innerHTML=notes.join('<br>');
+ $('reasons').innerHTML='<b>'+esc(t.scenario)+' · '+f+' MHz</b> &nbsp; '+row.passed+' of '+count+' passed'+
+   (row.reasons.length?'<br>Failed checks across trials · '+row.reasons.map(([s,n])=>esc(s)+' ('+n+')').join(', ')+'<br><small>One trial can fail several checks.</small>':'');
+ $('trials').innerHTML='<thead><tr><th>File</th><th>Residual</th><th>Checks and warnings</th></tr></thead><tbody>'+
+ row.trials.map(([file,err,errors,warnings])=>'<tr><td>'+esc(file)+'</td><td>'+(err*100).toFixed(2)+'%</td><td style="white-space:normal;text-align:left"><span class="'+(errors.length?'fail':'pass')+'">'+(errors.length?errors.map(esc).join(', '):'Passed')+'</span>'+
+ (warnings.length?'<br>'+warnings.map(esc).join(' '):errors.length?'<br>No fit warning':'')+'</td></tr>').join('')+'</tbody>';
+ $('conditions').innerHTML='<p>Seed '+esc(t.seed)+' · Noise SD '+t.noise_sd.toPrecision(3)+' · Phase '+t.phase_deg.toFixed(2)+'° · Baseline intercept / slope '+t.baseline.map(v=>v.toPrecision(3)).join(' / ')+'</p>'+
+ D.library.map((ref,i)=>{
+  const shifts=ref.sites.map(([p,n])=>p+' ('+n+'H)').join(', ');
+  const js=ref.J.map(([a,b,j])=>(a+1)+'–'+(b+1)+' = '+j).join(', ');
+  const drift=t.scales[i]>0 && t.site_drift_hz[i].some(v=>v!==0);
+  return '<p><b>'+esc(ref.name)+'</b> · δ '+shifts+' ppm · J (Hz) '+js+(drift?'<br>Added site drift (Hz) '+t.site_drift_hz[i].map(v=>v.toFixed(3)).join(', ')+' · J drift (Hz) '+t.j_drift_hz[i].map(v=>v.toFixed(3)).join(', '):'')+'</p>';
+ }).join('');
+ if(change){$('gain').value='1';region=Math.floor(k/4)<3?'aromatic':'full';bounds=ranges[region]}
+ drag=hover=null; draw();
+}
+function draw(){
+ const w=canvas.clientWidth,h=canvas.clientHeight,dpr=window.devicePixelRatio||1;
+ if(canvas.width!==Math.round(w*dpr)||canvas.height!==Math.round(h*dpr)){canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr)}
+ ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
+ const left=12,right=w-14, bottom=h-29, [hi,lo]=bounds, span=hi-lo, gain=+$('gain').value;
+ const ppm=x=>hi-(x-left)/(right-left)*span;
+ const pos=p=>left+(hi-p)/span*(right-left);
+ const a=Math.max(0,Math.floor((8.5-hi)*1024)), b=Math.min(8191,Math.ceil((8.5-lo)*1024));
+ const line=(x1,y1,x2,y2,color)=>{ctx.strokeStyle=color;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke()};
+ ctx.font='11px ui-monospace,monospace';ctx.fillStyle='#5a6b80';ctx.textAlign='center';
+ const approx=span/Math.max(3,w/75), scale=10**Math.floor(Math.log10(approx));
+ const step=[1,2,2.5,5,10].find(x=>x*scale>=approx)*scale;
+ for(let tick=Math.ceil(lo/step)*step;tick<=hi;tick+=step){
+   let x=pos(tick);line(x,6,x,bottom+4,'#e2e8f1');
+   if(x>20&&x<w-48)ctx.fillText(tick.toFixed(Math.max(0,-Math.floor(Math.log10(step)))+(step/scale===2.5?1:0)),x,bottom+17);
+ }
+ ctx.textAlign='right';ctx.fillText('¹H ppm',w-2,bottom+17);
+ let peak=0,min=0;
+ for(let i=a;i<=b;i++){peak=Math.max(peak,traces[0][i],traces[1][i]);min=Math.min(min,traces[0][i],traces[1][i])}
+ const main=bottom*.68, bin=(main-12)/(offset?2:1), mult=(bin-5)/Math.max(peak-min,1e-12), base=9+peak*mult;
+ const resCenter=(main+bottom)/2;
+ line(left,main,right,main,'#d7dfec');line(left,bottom,right,bottom,'#9eaec4');
+ ctx.textAlign='left';ctx.fillStyle='#b23443';ctx.fillText('Residual ×'+gain,left,main+13);
+ let clipped=false;
+ for(let j=0;j<(part?4:3);j++){
+   const y0=j===2?resCenter:base+(offset&&j!==0?bin:0);
+   if(j!==3)line(left,y0,right,y0,'#c5d0dd');
+   ctx.save();ctx.beginPath();ctx.rect(left,j===2?main:0,right-left,j===2?bottom-main:main);ctx.clip();
+   ctx.strokeStyle=['#18263a','#245fda','#bf3846','#007c69'][j];ctx.lineWidth=[1.8,1.45,1.1,1.6][j];
+   if(j===1&&!offset)ctx.setLineDash([4,3]);
+   ctx.beginPath();
+   for(let i=a;i<=b;i++){
+     const y=y0-(j===3?part.trace[i]:traces[j][i])*mult*(j===2?gain:1);
+     if(j===2&&(y<main||y>bottom))clipped=true;
+     ctx.lineTo(pos(8.5-i/1024),y);
+   }
+   ctx.stroke();ctx.restore();
+ }
+ if(clipped)ctx.fillText('Residual clipped',left+106,main+13);
+ if(hover!=null){
+   line(hover,8,hover,bottom,'#8294ae');const i=Math.max(0,Math.min(8191,Math.round((8.5-ppm(hover))*1024)));
+   $('cursor').textContent=(8.5-i/1024).toFixed(4)+' ppm · '+traces.map(t=>t[i].toPrecision(3)).join(' / ');
+ }else $('cursor').textContent=hi.toFixed(3)+' – '+lo.toFixed(3)+' ppm';
+ if(drag!=null&&hover!=null){ctx.fillStyle='#245fda22';ctx.fillRect(drag,0,hover-drag,bottom)}
+ buttons('[data-range]',region);
+ $('overlay').classList.toggle('active',!offset);$('offset').classList.toggle('active',offset);
+}
+function range(r){bounds=ranges[r];region=r;drag=hover=null;draw()}
+const xAt=e=>Math.max(12,Math.min(canvas.clientWidth-14,e.clientX-canvas.getBoundingClientRect().left));
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);drag=hover=xAt(e);draw()};
+canvas.onpointermove=e=>{hover=xAt(e);draw()};
+canvas.onpointerup=e=>{
+ if(drag==null)return;
+ const x=xAt(e),ppm=v=>bounds[0]-(v-12)/(canvas.clientWidth-26)*(bounds[0]-bounds[1]);
+ if(Math.abs(x-drag)>6&&Math.abs(ppm(x)-ppm(drag))>=.01){bounds=[ppm(Math.min(x,drag)),ppm(Math.max(x,drag))];region='custom'}
+ drag=hover=null;draw();
+};
+canvas.onpointercancel=canvas.onpointerleave=()=>{drag=hover=null;draw()};
+canvas.ondblclick=()=>range('full');
+$('scenario').onchange=e=>select(e.target.selectedIndex*4+index%4);
+$('overlay').onclick=()=>{offset=false;draw()};
+$('offset').onclick=()=>{offset=true;draw()};
+$('gain').onchange=draw;
+document.querySelectorAll('[data-range]').forEach(b=>b.onclick=()=>range(b.dataset.range));
+document.querySelectorAll('[data-field]').forEach(b=>b.onclick=()=>select(index-index%4+Number(b.dataset.field)));
+document.querySelectorAll('[data-index]').forEach(b=>b.onclick=()=>{select(Number(b.dataset.index));if(window.innerWidth<=1000)$('example').scrollIntoView()});
+window.addEventListener('resize',draw);
+select(4*D.scenarios.indexOf('Five components'));
+</script>
+</html>

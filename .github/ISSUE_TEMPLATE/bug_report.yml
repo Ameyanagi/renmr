@@ -1,0 +1,33 @@
+name: Bug report
+description: Report an import error, unexpected spectrum, incorrect fit or interface problem.
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Prefer a bundled example or synthetic data. Share only files
+        you may redistribute. Check acquisition metadata, paths and screenshots for
+        confidential structures, sample names and personal details.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened and what did you expect?
+      description: Include the error message or a specific difference, with units and a reference value if available.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can we reproduce it?
+      description: Give the steps or a small Rust example. For spectra, include the file format, experiment, raw or processed input and relevant settings.
+      placeholder: Open the synthetic subtraction example, select 01 Sample and subtract 02 Blank at scale 1.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Version and environment
+      description: Include the ReNMR version or commit, operating system and where you saw the issue (Rust library, desktop, browser or ReShiki). Include the browser version if applicable.
+    validations:
+      required: true

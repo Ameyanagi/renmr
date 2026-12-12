@@ -1,0 +1,1125 @@
+//! Portable UTF-8 reports and calibrated, full-resolution CSV exports.
+use crate::work::{Document, Rankings, Workspace};
+#[cfg(test)]
+use renmr::spin;
+use renmr::{case::Experiment, structure};
+use std::fmt::Write;
+
+pub fn encode(
+    d: &Document,
+    report: bool,
+    source: &str,
+    results: Option<&Rankings>,
+) -> (String, Vec<u8>) {
+    if report {
+        (
+            filename(d, "report.txt"),
+            text_report(d, source, results, None).into_bytes(),
+        )
+    } else {
+        (filename(d, "spectrum.csv"), csv(d, None).into_bytes())
+    }
+}
+
+pub fn workspace_report(w: &Workspace) -> (String, Vec<u8>) {
+    let d = &w.docs[w.active];
+    let mut report = text_report(d, &w.source, w.results.as_ref(), Some(w));
+    if let Some(m) = &d.mixture {
+        let fit = &m.fit;
+        writeln!(report, "\nIndependent reference mixture · provisional\nFixed internal shift differences and J. Shift bound ±{} ppm. Relative residual {:.4}%.\nSignal scales depend on acquisition and are not calibrated concentrations.",
+            m.max_shift_ppm,100.*fit.relative_error).unwrap();
+        report.push_str("Reference\tEvidence\tScale\tShift (ppm)\tFWHM (Hz)\n");
+        for (name, c) in m.names.iter().zip(&fit.components) {
+            write!(report, "{name}\t{:?}", c.evidence).unwrap();
+            if let Some(scale) = c.scale {
+                write!(report, "\t{scale}\t{}\t{}", c.shift_ppm, c.linewidth_hz).unwrap();
+            }
+            report.push('\n');
+        }
+        if let Some(ppm) = fit.unexplained_ppm {
+            writeln!(
+                report,
+                "Largest unexplained positive residual at {ppm:.5} ppm"
+            )
+            .unwrap();
+        }
+        for warning in &fit.warnings {
+            writeln!(report, "{warning}").unwrap();
+        }
+    }
+    (filename(d, "report.txt"), report.into_bytes())
+}
+
+fn filename(d: &Document, suffix: &str) -> String {
+    let stem: String = d
+        .name
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(100)
+        .map(|c| {
+            if c.is_alphanumeric() || " -_.".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = stem.trim_matches([' ', '.']);
+    let stem = if stem.is_empty() { "ReNMR" } else { stem };
+    format!("{stem}-{suffix}")
+}
+
+pub fn mixture_csv(d: &Document, m: &renmr::spin::MixtureFit) -> (String, Vec<u8>) {
+    (filename(d, "mixture.csv"), csv(d, Some(m)).into_bytes())
+}
+
+fn csv(d: &Document, mixture: Option<&renmr::spin::MixtureFit>) -> String {
+    let s = &d.spectrum;
+    let x = &s.axes[0];
+    let mut out = String::new();
+    if let Some(y) = s.axes.get(1) {
+        // A matrix keeps both axes while storing each coordinate just once.
+        out.push_str("indirect_ppm/direct_ppm");
+        for i in 0..x.points {
+            write!(out, ",{}", x.ppm(i)).unwrap();
+        }
+        out.push('\n');
+        for (j, row) in s.data.chunks_exact(x.points).enumerate() {
+            write!(out, "{}", y.ppm(j)).unwrap();
+            for z in row {
+                write!(out, ",{}", z.re).unwrap();
+            }
+            out.push('\n');
+        }
+    } else {
+        out.push_str(if mixture.is_some() {
+            "ppm,measured,mixture_fit,residual,baseline\n"
+        } else if d.analysis.is_some() {
+            "ppm,measured,simulated,residual\n"
+        } else {
+            "ppm,measured\n"
+        });
+        for (i, z) in s.data.iter().enumerate() {
+            write!(out, "{},{}", x.ppm(i), z.re).unwrap();
+            if let Some(m) = mixture {
+                write!(
+                    out,
+                    ",{},{},{}",
+                    m.simulated[i], m.residual[i], m.baseline[i]
+                )
+                .unwrap();
+            } else if let Some(a) = &d.analysis {
+                write!(out, ",{},{}", a.fit.simulated[i], a.fit.residual[i]).unwrap();
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn site_name(molecule: Option<&structure::Molecule>, id: u64) -> String {
+    molecule
+        .and_then(|m| m.atoms.iter().find(|a| a.id == id))
+        .map_or_else(|| format!("#{id}"), |a| format!("{}{id}", a.element))
+}
+
+fn observation(d: &Document, ppm: f64, molecule: Option<&structure::Molecule>) -> String {
+    match d.origin(ppm) {
+        "Unexplained" => d.near_fit(ppm).map_or_else(
+            || "Unassigned line".to_owned(),
+            |id| format!("Near {} fit", site_name(molecule, id)),
+        ),
+        source => source.to_owned(),
+    }
+}
+
+fn describe_structure(out: &mut String, m: &structure::Molecule) {
+    let mut counts = std::collections::BTreeMap::new();
+    let mut charge = 0_i32;
+    for atom in &m.atoms {
+        *counts.entry(atom.element.as_str()).or_insert(0) += 1;
+        *counts.entry("H").or_insert(0) += atom.hydrogens;
+        charge += i32::from(atom.charge);
+    }
+    out.push_str("Formula   ");
+    let mut elements = counts.into_iter().collect::<Vec<_>>();
+    if elements.iter().any(|&(symbol, _)| symbol == "C") {
+        elements.sort_by_key(|&(symbol, _)| match symbol {
+            "C" => 0,
+            "H" => 1,
+            _ => 2,
+        });
+    }
+    for (element, n) in elements {
+        if n > 0 {
+            out.push_str(element);
+            if n > 1 {
+                write!(out, "{n}").unwrap();
+            }
+        }
+    }
+    writeln!(out, "   Net charge {charge}").unwrap();
+    out.push_str("Bonds by drawing ID (– single, = double, ≡ triple, ~ aromatic)\n");
+    for row in m.bonds.chunks(8) {
+        for b in row {
+            let bond = match b.order {
+                1 => "–",
+                2 => "=",
+                3 => "≡",
+                4 => "~",
+                _ => "?",
+            };
+            let a = &m.atoms[b.a];
+            let z = &m.atoms[b.b];
+            write!(out, "  {}{}{bond}{}{}", a.element, a.id, z.element, z.id).unwrap();
+        }
+        out.push('\n');
+    }
+}
+
+fn cross_note(d: &Document, x: f64, y: f64) -> String {
+    if let Some((p, ratio)) = d.stronger_neighbor(x, y) {
+        let axis = if (p.x_ppm - x).abs() <= d.spectrum.axes[0].step_ppm() {
+            "F1"
+        } else {
+            "F2"
+        };
+        format!(
+            "Possible {axis} sidelobe · {:.3} / {:.3} is {ratio:.0}× stronger",
+            p.x_ppm, p.y_ppm
+        )
+    } else if d.origin(x) == "Possible CHCl₃"
+        && d.spectrum.axes[1].nucleus == "13C"
+        && (y - 77.16).abs() < 0.9
+    {
+        "Possible CHCl₃".into()
+    } else if d.hsqc()
+        && d.spectrum.solvent.eq_ignore_ascii_case("CDCl3")
+        && x.abs() < 0.05
+        && y.abs() < 0.5
+    {
+        if d.cross
+            .iter()
+            .find(|p| p.x_ppm.abs() < 0.05 && p.y_ppm.abs() < 0.5)
+            .is_some_and(|p| p.x_ppm == x && p.y_ppm == y)
+        {
+            "Possible TMS".into()
+        } else {
+            "Near origin".into()
+        }
+    } else {
+        String::new()
+    }
+}
+
+fn linked_experiments(out: &mut String, w: &Workspace) {
+    let docs = w
+        .docs
+        .iter()
+        .enumerate()
+        .filter(|(i, d)| w.demo || d.include || *i == w.active)
+        .collect::<Vec<_>>();
+    if docs.len() < 2 || !docs.iter().any(|(_, d)| d.hsqc()) {
+        return;
+    }
+    // The active 1D spectrum participates even when its own Include box is
+    // unavailable. Resolve links from the HSQC side with that same selection.
+    // Document clones share the acquisition, spectrum and fit through Arc.
+    let mut selection;
+    let links = if !w.demo && !w.docs[w.active].include && w.docs[w.active].spectrum.axes.len() == 1
+    {
+        selection = Workspace::default();
+        selection.docs.clone_from(&w.docs);
+        selection.docs[w.active].include = true;
+        &selection
+    } else {
+        w
+    };
+    out.push_str("\nLinked experiments · proximity only\n");
+    if w.demo {
+        out.push_str("The example links the bundled experiments for inspection. Only experiments listed under Structure checks contributed to the screen.\n");
+    }
+    out.push_str("Carbon links via HSQC are tentative. A shared window cannot distinguish candidates. Height alone cannot identify a site.\n");
+    for (i, doc) in &docs {
+        writeln!(out, "  [{}] {}", i + 1, doc.name).unwrap();
+        if let Some(note) = links.component_hint(doc) {
+            writeln!(out, "  {note}").unwrap();
+        }
+    }
+    for (i, d) in docs {
+        if !d.hsqc() || d.cross.is_empty() {
+            continue;
+        }
+        let signed = d.raw.processed || d.settings.signed_2d;
+        let max = d.cross[0].height.abs();
+        writeln!(
+            out,
+            "HSQC [{}]   {}% picking threshold   ¹H ±0.015 ppm   ¹³C ±{:.3} ppm",
+            i + 1,
+            d.pick_percent,
+            d.spectrum.axes[1].step_ppm().clamp(0.15, 0.7)
+        )
+        .unwrap();
+        if signed {
+            out.push_str("Apex and opposite sign (% of strongest pick) use the picked point and opposite extremum in a 7 × 7 window. No multiplicity inferred.\n");
+        }
+        writeln!(
+            out,
+            "¹H / ¹³C (ppm)\t{}\tObservation and nearby 1D lines (ppm)",
+            if signed {
+                "Apex / opposite (%)"
+            } else {
+                "Magnitude (%)"
+            }
+        )
+        .unwrap();
+        for p in &d.cross {
+            let (x, y) = (p.x_ppm, p.y_ppm);
+            write!(out, "{x:.3} / {y:.3}\t").unwrap();
+            if signed {
+                let (low, high) = crate::plot::extrema(&d.spectrum, x, y);
+                let opposite = if p.height < 0. { high } else { low };
+                write!(
+                    out,
+                    "{:+.1} / {:+.1}\t",
+                    p.height * 100. / max,
+                    opposite * 100. / max
+                )
+                .unwrap();
+            } else {
+                write!(out, "{:.1}\t", p.height.abs() * 100. / max).unwrap();
+            }
+            let note = cross_note(d, x, y);
+            if !note.is_empty() {
+                writeln!(out, "{note}").unwrap();
+                continue;
+            }
+            let mut notes = Vec::new();
+            if let Some(id) = links.linked_site(d, x, Some(y)) {
+                notes.push(format!(
+                    "Near ¹H fit for {}",
+                    site_name(w.molecule.as_ref(), id)
+                ));
+            } else if let Some(ppm) = links.nearby_residual(d, x) {
+                notes.push(format!("¹H residual {ppm:.3}"));
+            }
+            let nearby = links.nearby_1d(d, x, y);
+            if nearby
+                .iter()
+                .filter(|(j, _)| w.docs[*j].spectrum.axes[0].nucleus == "13C")
+                .count()
+                > 1
+            {
+                notes.push("Shared window · competing ¹³C candidates".into());
+            }
+            for (j, ppm) in nearby {
+                let doc = &w.docs[j];
+                if doc.spectrum.axes[0].nucleus == "13C" {
+                    notes.push(format!(
+                        "[{}] ¹³C {ppm:.3} ({:.1}% of max, HSQC − 1D {:+.3} ppm)",
+                        j + 1,
+                        doc.carbon_height(ppm),
+                        y - ppm
+                    ));
+                } else {
+                    let kind = if doc.peaks.contains(&ppm) {
+                        ""
+                    } else if doc
+                        .residual_peaks()
+                        .iter()
+                        .any(|&(p, _)| (p - ppm).abs() < 0.001)
+                    {
+                        "residual "
+                    } else {
+                        "weak line "
+                    };
+                    let item = format!("¹H {kind}{ppm:.3}");
+                    notes.retain(|note| note != &item);
+                    notes.push(format!("[{}] {item}", j + 1));
+                }
+            }
+            writeln!(
+                out,
+                "{}",
+                if notes.is_empty() {
+                    "—".into()
+                } else {
+                    notes.join(" · ")
+                }
+            )
+            .unwrap();
+        }
+    }
+}
+
+fn text_report(
+    d: &Document,
+    source: &str,
+    results: Option<&Rankings>,
+    workspace: Option<&Workspace>,
+) -> String {
+    let s = &d.spectrum;
+    let parsed = if workspace.is_none() && d.analysis.is_some() {
+        structure::parse_unlaid(source).ok()
+    } else {
+        None
+    };
+    let molecule = workspace
+        .and_then(|w| w.molecule.as_ref())
+        .or(parsed.as_ref())
+        .filter(|m| {
+            d.analysis
+                .as_ref()
+                .is_none_or(|a| m.revision == a.prediction.revision)
+        });
+    let mut out = format!(
+        "ReNMR {}   |   {}   |   {}\n",
+        env!("CARGO_PKG_VERSION"),
+        d.name,
+        d.label()
+    );
+    let mut warnings: Vec<_> = s.warnings.iter().collect();
+    if let Some(difference) = &d.difference {
+        writeln!(
+            out,
+            "Derived spectrum   {difference}   Subtracted before FFT"
+        )
+        .unwrap();
+    }
+    for (label, value) in [
+        ("Instrument format", &s.vendor),
+        ("Experiment", &s.experiment),
+        ("Solvent", &s.solvent),
+    ] {
+        if !value.is_empty() {
+            writeln!(out, "{label}   {value}").unwrap();
+        }
+    }
+    for (i, (raw, axis)) in d.raw.axes.iter().zip(&s.axes).enumerate() {
+        let dimension = if i == 0 { "Direct" } else { "Indirect" };
+        writeln!(
+            out,
+            "{dimension}   {}   {:.6} MHz   {:.3} Hz width   {} → {} points",
+            axis.nucleus, axis.frequency_mhz, axis.width_hz, raw.points, axis.points
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "  Carrier {:.6} → {:.6} ppm   Step {:.8} ppm",
+            raw.center_ppm,
+            axis.center_ppm,
+            axis.step_ppm()
+        )
+        .unwrap();
+        if !d.raw.processed {
+            writeln!(
+                out,
+                "  {:?}   Filter delay {:.5} samples",
+                raw.mode, raw.delay
+            )
+            .unwrap();
+        }
+        if d.can_phase_1d || d.settings.signed_2d {
+            writeln!(
+                out,
+                "  Phase pivot at carrier {:.6} ppm for saved values on the current axis",
+                axis.center_ppm
+            )
+            .unwrap();
+        }
+    }
+    if let Some(scans) = d.raw.scans {
+        writeln!(out, "Scans   {scans}").unwrap();
+    }
+    if let Some(gain) = d.raw.receiver_gain {
+        writeln!(out, "Receiver gain   {gain}").unwrap();
+    }
+    if s.axes.len() == 1
+        && d.quality.is_none()
+        && d.settings
+            .mixed_sign
+            .unwrap_or_else(|| renmr::process::phase_sensitive(s))
+    {
+        out.push_str("Mixed signs · verify polarity against a known peak.\n");
+    }
+    if let Some(q) = &d.quality {
+        writeln!(
+            out,
+            "\nSignal checks   {}",
+            if q.issues.is_empty() {
+                "Checks clear. Verify weak signals visually."
+            } else {
+                "Review signal"
+            }
+        )
+        .unwrap();
+        writeln!(out, "Peak S/N   {}", crate::work::snr_label(q.snr)).unwrap();
+        writeln!(out, "Negative peak   {:.3}%   Quiet baseline level (80th percentile)   {:.3}% of maximum absolute intensity",
+            q.negative_percent, q.baseline_percent).unwrap();
+        for issue in &q.issues {
+            writeln!(out, "- {issue}").unwrap();
+        }
+        warnings.retain(|w| !q.issues.contains(w));
+    }
+    out.push_str("\nProcessing history, oldest first (active settings and their predecessors only, undone steps excluded)\n");
+    if d.raw.processed {
+        out.push_str("Imported frequency-domain data. Corrections start from the original file.\n");
+    } else if d.settings.signed_2d {
+        out.push_str(
+            "Signed 2D with squared cosine windows. Verify peak signs against a known reference.\n",
+        );
+    } else if s.axes.len() == 2 {
+        out.push_str(
+            "2D magnitude spectrum with squared sine windows. Phase signs are unavailable.\n",
+        );
+    }
+    for (i, p) in d.history.iter().chain([&d.settings]).enumerate() {
+        let current = if i == d.history.len() {
+            " (current)"
+        } else {
+            ""
+        };
+        write!(
+            out,
+            "{}{current}   Direct offset {:+.6} ppm",
+            i + 1,
+            p.shift_ppm
+        )
+        .unwrap();
+        if s.axes.len() == 2 {
+            write!(out, "   Indirect offset {:+.6} ppm", p.indirect_shift_ppm).unwrap();
+            if p.signed_2d {
+                if p.auto_phase_2d {
+                    out.push_str("   Automatic F2 / F1 estimates plus manual offsets");
+                }
+                write!(
+                    out,
+                    "   Signed 2D phase F2 {:.3}° / {:.3}°   F1 {:.3}° / {:.3}°",
+                    p.phase0, p.phase1, p.indirect_phase0, p.indirect_phase1
+                )
+                .unwrap();
+            } else if !d.raw.processed {
+                out.push_str("   Magnitude");
+            }
+        }
+        if s.axes.len() == 1
+            && p.mixed_sign
+                .unwrap_or_else(|| renmr::process::phase_sensitive(s))
+        {
+            out.push_str("   Mixed signs (verify polarity)");
+        }
+        if d.can_phase_1d {
+            write!(out, "   Manual phase {:.3}° / {:.3}°", p.phase0, p.phase1).unwrap();
+            write!(out, "   Auto phase {}", p.auto_phase).unwrap();
+            if !d.raw.processed
+                && s.axes[0].nucleus == "1H"
+                && s.solvent.eq_ignore_ascii_case("CDCl3")
+            {
+                write!(out, "   Auto TMS reference {}", p.auto_reference).unwrap();
+            }
+        }
+        if !d.raw.processed {
+            let lb = p.lb_hz.unwrap_or(if s.axes.len() == 2 {
+                0.
+            } else if s.axes[0].nucleus == "13C" {
+                1.
+            } else {
+                0.15
+            });
+            write!(
+                out,
+                "   LB {lb} Hz{}   Zero fill {}×",
+                if p.lb_hz.is_none() { " (default)" } else { "" },
+                p.zero_fill
+            )
+            .unwrap();
+        }
+        if !d.raw.processed || s.axes.len() == 1 {
+            write!(out, "   Baseline {}", p.baseline).unwrap();
+            if p.baseline {
+                if s.axes.len() == 1 {
+                    write!(out, " ({})", crate::work::baseline_name(p.baseline_method)).unwrap();
+                }
+                write!(out, "   Target anchors {}", p.baseline_anchors).unwrap();
+            }
+        }
+        out.push('\n');
+    }
+    if let Some([p0, p1]) = d.estimated_phase {
+        writeln!(
+            out,
+            "Automatic phase before manual offsets   {p0:.3}° / {p1:.3}°"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "Applied phase (zero / first order)   {:.3}° / {:.3}°",
+            p0 + d.settings.phase0,
+            p1 + d.settings.phase1
+        )
+        .unwrap();
+    }
+    if !d.regions.is_empty() {
+        out.push_str("\nIntegrals\nFrom (ppm)\tTo (ppm)\tArea (intensity × ppm)\tRelative\n");
+        for (a, b, v) in &d.regions {
+            writeln!(
+                out,
+                "{a:.6}\t{b:.6}\t{v:.8e}\t{:.4}",
+                v * d.integral_scale()
+            )
+            .unwrap();
+        }
+    }
+    if !d.peaks.is_empty() {
+        out.push_str("\nPicked lines in ppm, descending shift\n");
+        for row in d.peaks.chunks(8) {
+            for p in row {
+                write!(out, "{p:10.5} ").unwrap();
+            }
+            out.push('\n');
+        }
+    }
+    if !d.cross.is_empty() {
+        writeln!(out,"\nCross-peaks ≥ {}% of maximum magnitude, at most 500\nDirect (ppm)\tIndirect (ppm)\tHeight\tObservation",d.pick_percent).unwrap();
+        for p in &d.cross {
+            writeln!(
+                out,
+                "{:.6}\t{:.6}\t{:.8e}\t{}",
+                p.x_ppm,
+                p.y_ppm,
+                p.height,
+                cross_note(d, p.x_ppm, p.y_ppm)
+            )
+            .unwrap();
+        }
+    }
+    let groups = &d.groups;
+    let reference = d.area_group();
+    if let Some(g) = reference {
+        writeln!(
+            out,
+            "\nRelative integration reference ({})   {:.5} ppm = {} H",
+            if d.area_reference.is_some() {
+                "selected"
+            } else {
+                "automatic · favors large isolated groups"
+            },
+            g.ppm,
+            d.area_units
+        )
+        .unwrap();
+    }
+    if let Some(g) = reference.filter(|g| g.additional_lines > 0) {
+        writeln!(out,"Reference includes {} additional picked line(s) outside the main pattern. Check for overlap before interpreting H counts.",g.additional_lines).unwrap();
+    }
+    if !groups.is_empty() {
+        out.push_str("\nObserved multiplets, first-order estimates\nModel H sums fitted site counts within each integration window, including split pairs. A dash means no reliable comparison.\nCenter (ppm)\tPattern\tJ (Hz)\tArea (intensity × ppm)\tRelative H\tModel H\tNote\n");
+        for m in groups {
+            let j = m.j_hz.map_or_else(|| "—".into(), |v| format!("{v:.3}"));
+            let relative = reference
+                .filter(|g| g.area > 0.)
+                .map(|g| m.area * d.area_units as f64 / g.area);
+            let value = relative.map_or_else(|| "—".into(), |v| format!("{v:.2}"));
+            let model = d.model_h(m);
+            let note = match d.origin(m.ppm) {
+                "Unexplained"
+                    if relative
+                        .zip(model)
+                        .is_some_and(|(v, n)| (v - n as f64).abs() > 0.15 * n as f64) =>
+                {
+                    "Differs by >15% from model H · check normalization, overlap or relaxation"
+                }
+                "Unexplained" => "—",
+                origin => origin,
+            };
+            let count = model.map_or_else(|| "—".into(), |n| n.to_string());
+            writeln!(
+                out,
+                "{:.5}\t{}\t{j}\t{:.8e}\t{value}\t{count}\t{note}",
+                m.ppm, m.label, m.area
+            )
+            .unwrap();
+        }
+    }
+    if let Some(a) = &d.analysis {
+        let fit = &a.fit;
+        let pred = &a.prediction;
+        warnings.extend(&pred.warnings);
+        warnings.extend(&fit.warnings);
+        writeln!(out, "\nStructure hypothesis   Revision {}", pred.revision).unwrap();
+        let source = source.trim();
+        if let Some(m) = molecule {
+            describe_structure(&mut out, m);
+            if !source.starts_with('{')
+                && !source.contains("DRAWING_V1")
+                && source.lines().count() == 1
+            {
+                writeln!(out, "Input   {source}").unwrap();
+            }
+        }
+        out.push_str("Model   Isotropic spin-½ Hamiltonian with full scalar coupling, including second-order effects.\nFit   Multistart whole-trace optimization with a shared Lorentzian linewidth.\n");
+        writeln!(out, "Initial linewidth {:.4} Hz", a.initial.linewidth_hz).unwrap();
+        out.push_str("Loss is dimensionless robust error relative to a blank model plus prior penalties. Lower values favor a fit on the same data.\n");
+        writeln!(out,"Fit loss {:.5}   Full-trace residual {:.2}%   Linewidth {:.3} Hz   Scale {:.6e}   {} evaluations",
+            fit.score,fit.relative_error*100.,fit.system.linewidth_hz,fit.scale,fit.evaluations).unwrap();
+        if let Some(e) = fit.site_error {
+            writeln!(out, "Residual in fitted windows (±20 Hz from supported sites, overlaps counted once) {:.2}%",e*100.).unwrap();
+        }
+        out.push_str(
+            "Assignments are provisional. Other structures may explain the observations.\n",
+        );
+        out.push_str("Observed intensity is the fraction of predicted intensity supported by the measured trace. σ is the prior width. Start is one initial model of a multistart fit.\n");
+        out.push_str("Local residual is the relative L2 error within ±20 Hz of a site. Overlap can contribute.\n");
+        out.push_str("\nSite\tAtom IDs (parent first)\tCount\tPrior (ppm)\tStart (ppm)\tσ (ppm)\tFit (ppm)\tObserved intensity\tLocal residual\tPinned\n");
+        let site = |i: usize| {
+            format!(
+                "{}{}",
+                site_name(molecule, pred.atom_ids[i][0]),
+                crate::simulation::spin_suffix(pred, i)
+            )
+        };
+        for (i, spin) in fit.system.spins.iter().enumerate() {
+            let ids = pred.atom_ids[i]
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let prior = &pred.system.spins[i];
+            writeln!(
+                out,
+                "{}\t{ids}\t{}\t{:.5}\t{:.5}\t{:.4}\t{:.5}\t{:.1}%\t{}\t{}",
+                if s.axes[0].nucleus == "1H" {
+                    format!("H on {}", site(i))
+                } else {
+                    site(i)
+                },
+                spin.count,
+                prior.ppm,
+                a.initial.spins[i].ppm,
+                prior.sigma_ppm,
+                spin.ppm,
+                fit.support[i] * 100.,
+                d.local_error(spin.ppm)
+                    .map_or_else(|| "—".into(), |e| format!("{:.1}%", 100. * e)),
+                spin.pinned
+            )
+            .unwrap();
+        }
+        if !fit.system.couplings.is_empty() {
+            out.push_str("\nCouplings\nSites\tPrior (Hz)\tStart (Hz)\tσ (Hz)\tFit (Hz)\n");
+            for ((j, p), init) in fit
+                .system
+                .couplings
+                .iter()
+                .zip(&pred.system.couplings)
+                .zip(&a.initial.couplings)
+            {
+                writeln!(
+                    out,
+                    "{}–{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}",
+                    site(j.a),
+                    site(j.b),
+                    p.hz,
+                    init.hz,
+                    p.sigma_hz,
+                    j.hz
+                )
+                .unwrap();
+            }
+        }
+        let residuals = d.residual_peaks();
+        if !residuals.is_empty() {
+            let max = s
+                .data
+                .iter()
+                .map(|z| z.re.abs())
+                .fold(f64::MIN_POSITIVE, f64::max);
+            let mut unassigned = 0;
+            let mut near = 0;
+            for &(p, _) in &residuals {
+                if d.origin(p) == "Unexplained" {
+                    if d.near_fit(p).is_some() {
+                        near += 1;
+                    } else {
+                        unassigned += 1;
+                    }
+                }
+            }
+            writeln!(out, "\nResidual maxima   {unassigned} unassigned lines   {near} near fitted sites (±22 Hz)").unwrap();
+            out.push_str("Check overlap, phase and line shape near fitted sites. Heights are relative to the measured maximum.\nPosition (ppm)\tHeight (%)\tObservation\n");
+            for (p, height) in residuals {
+                writeln!(
+                    out,
+                    "{p:.5}\t{:.2}\t{}",
+                    height * 100. / max,
+                    observation(d, p, molecule)
+                )
+                .unwrap();
+            }
+        }
+        match &a.checks {
+            Ok(candidate) => {
+                warnings.extend(&candidate.warnings);
+                writeln!(
+                    out,
+                    "\nStructure checks   Mean structural screening score {:.3} (0–1)",
+                    candidate.score
+                )
+                .unwrap();
+                out.push_str("Heuristic agreement of picked observations with structure predictions. This score is independent of fitted site intensities and is not a probability.\n");
+                for e in &candidate.evidence {
+                    let matches = |doc: &Document| match e.experiment {
+                        Experiment::Proton => doc.label() == "¹H",
+                        Experiment::Carbon => doc.label() == "¹³C",
+                        Experiment::Hsqc => doc.hsqc(),
+                        _ => false,
+                    };
+                    // Evidence has an experiment type, but no acquisition ID.
+                    // Only attribute a line when its source is unambiguous.
+                    let experiment = if let Some(w) = workspace {
+                        let mut sources = w
+                            .docs
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, doc)| (*i == w.active || doc.include) && matches(doc));
+                        let first = sources.next().map(|(_, doc)| doc);
+                        first.filter(|_| sources.next().is_none())
+                    } else {
+                        matches(d).then_some(d)
+                    };
+                    writeln!(
+                        out,
+                        "{:?}   {} matched   Screen score {:.3}",
+                        e.experiment, e.matched, e.score
+                    )
+                    .unwrap();
+                    for &(x, y) in &e.unexplained {
+                        let note = experiment.map_or_else(
+                            || "—".to_owned(),
+                            |doc| {
+                                if let Some(y) = y {
+                                    cross_note(doc, x, y)
+                                } else {
+                                    observation(doc, x, molecule)
+                                }
+                            },
+                        );
+                        let position =
+                            y.map_or_else(|| format!("{x:.4}"), |y| format!("{x:.4} / {y:.4}"));
+                        writeln!(out, "  Unmatched in screen   {position} ppm   {note}").unwrap();
+                    }
+                    if !e.missing.is_empty() {
+                        out.push_str("  Missing predictions (ppm)");
+                        for (x, y) in &e.missing {
+                            if let Some(y) = y {
+                                write!(out, "   ({x:.4}, {y:.4})").unwrap();
+                            } else {
+                                write!(out, "   {x:.4}").unwrap();
+                            }
+                        }
+                        out.push('\n');
+                    }
+                }
+            }
+            Err(e) => warnings.push(e),
+        }
+    }
+    if let Some(w) = workspace {
+        linked_experiments(&mut out, w);
+    }
+    if let Some(rankings) = results {
+        if !rankings.fits.is_empty() {
+            out.push_str("\nWhole-trace comparison, lowest loss first\nStructure\tLoss\tRelative residual\tConflicting evidence\n");
+            for (name, a) in &rankings.fits {
+                writeln!(
+                    out,
+                    "{name}\t{:.6}\t{:.3}%\t{}",
+                    a.fit.score,
+                    a.fit.relative_error * 100.,
+                    a.conflict()
+                )
+                .unwrap();
+            }
+        }
+        let r = &rankings.evidence;
+        warnings.extend(&r.warnings);
+        writeln!(out, "\nCandidate comparison   {} examined", r.examined).unwrap();
+        out.push_str("Screen score\tStructure\tConflicting evidence\n");
+        for candidate in &r.candidates {
+            writeln!(
+                out,
+                "{:.5}\t{}\t{}",
+                candidate.score,
+                candidate.smiles,
+                if candidate.poor_match { "yes" } else { "no" }
+            )
+            .unwrap();
+        }
+    }
+    if !warnings.is_empty() {
+        out.push_str("\nReview notes\n");
+        let mut seen = std::collections::BTreeSet::new();
+        for w in warnings {
+            if seen.insert(w) {
+                writeln!(out, "- {w}").unwrap();
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::work::{Analysis, Msg, Workspace};
+    use renmr::{Axis, C, Dataset, case, structure};
+    use std::sync::Arc;
+
+    #[test]
+    fn mixture_comparison_exports_and_clears_on_switch() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let json = br#"{"max_shift_ppm":0.1,"library":[{"name":"trial","sites":[[2.28,3]],"J":[],"width":1.0}]}"#;
+        let m = spin::fit_library(&json[..], &w.docs[0].spectrum).unwrap();
+        let csv = String::from_utf8(mixture_csv(&w.docs[0], &m.fit).1).unwrap();
+        assert!(csv.starts_with("ppm,measured,mixture_fit,residual,baseline"));
+        assert_eq!(csv.lines().count(), m.fit.simulated.len() + 1);
+        w.docs[0].mixture = Some(Arc::new(m));
+        let report = String::from_utf8(workspace_report(&w).1).unwrap();
+        assert!(report.contains("trial\tDetected"));
+        w.select(1);
+        assert!(w.docs[1].mixture.is_none());
+        assert!(w.docs[0].mixture.is_some());
+        assert!(
+            !String::from_utf8(workspace_report(&w).1)
+                .unwrap()
+                .contains("trial\tDetected")
+        );
+    }
+
+    #[test]
+    fn integrated_quartet_counts_both_split_sites() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let d = &mut w.docs[0];
+        let s = &d.spectrum;
+        let axis = &s.axes[0];
+        let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
+        let measured: Vec<_> = s.data.iter().map(|z| z.re).collect();
+        let mut model =
+            crate::simulation::Model::predicted(&structure::parse(&w.source).unwrap(), "1H")
+                .unwrap();
+        model.split(2).unwrap();
+        let mut fit = spin::fit(&model.start, &ppm, &measured, axis.frequency_mhz).unwrap();
+        let b = fit.system.spins.len() - 1;
+        fit.system.spins[2].ppm = 4.187;
+        fit.system.spins[b].ppm = 4.230;
+        fit.support[2] = 0.8;
+        fit.support[b] = 0.8;
+        d.analysis = Some(Arc::new(Analysis {
+            initial: model.start,
+            prediction: model.prediction,
+            lines: spin::lines(&fit.system, axis.frequency_mhz).unwrap(),
+            fit,
+            checks: case::check(&w.source, &[s]),
+        }));
+        let quartet = d.groups.iter().find(|g| g.label == "q").unwrap();
+        assert_eq!(d.model_h(quartet), Some(2));
+        let report = String::from_utf8(encode(d, true, &w.source, None).1).unwrap();
+        let relative = quartet.area * d.area_units as f64 / d.area_group().unwrap().area;
+        assert!(report.contains(&format!("{relative:.2}\t2\tDiffers by >15%")));
+        Arc::get_mut(d.analysis.as_mut().unwrap())
+            .unwrap()
+            .fit
+            .support[b] = 0.1;
+        assert_eq!(d.model_h(quartet), None);
+    }
+
+    #[test]
+    fn fitted_example_includes_assignments_and_signed_residual() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let d = &mut w.docs[0];
+        let s = &d.spectrum;
+        let axis = &s.axes[0];
+        let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
+        let measured: Vec<_> = s.data.iter().map(|z| z.re).collect();
+        let prediction = structure::parse(&w.source)
+            .unwrap()
+            .predict(&axis.nucleus)
+            .unwrap();
+        let fit = spin::fit(&prediction.system, &ppm, &measured, axis.frequency_mhz).unwrap();
+        d.analysis = Some(Arc::new(Analysis {
+            initial: prediction.system.clone(),
+            lines: spin::lines(&fit.system, axis.frequency_mhz).unwrap(),
+            prediction,
+            fit,
+            checks: case::check(&w.source, &[s]),
+        }));
+        let results = case::rank(&["CCOC(=O)CC(C)=O", "COC"], &[s]).unwrap();
+        let rankings = Rankings {
+            evidence: results,
+            fits: vec![],
+        };
+        let (name, bytes) = encode(d, true, &w.source, Some(&rankings));
+        let report = String::from_utf8(bytes).unwrap();
+        assert!(name.ends_with(".txt"));
+        let center = d.area_group().unwrap().ppm;
+        assert!((center - 2.280).abs() < 0.001);
+        assert!(report.contains(&format!("{center:.5} ppm = 3 H")));
+        for label in [
+            "Candidate comparison   2 examined",
+            "Processing history",
+            "TMS",
+            "Observed multiplets",
+            "Atom IDs",
+            "Couplings",
+            "Structure checks",
+            "LB 0.15 Hz (default)",
+            "Phase pivot at carrier 4.742",
+            "Formula   C6H10O3",
+            "C1–C3",
+            "H on C1\t1,10,11,12",
+            "Relative H\tModel H",
+            "Peak S/N",
+            "Baseline true (Robust)",
+            "3.00\t3",
+            "Differs by >15% from model H",
+            "Observed intensity\tLocal residual",
+            "4 unassigned lines   3 near fitted sites",
+            "Near C3 fit",
+        ] {
+            assert!(report.contains(label), "{label}");
+        }
+        let solvent = report
+            .lines()
+            .find(|line| line.contains("Unmatched in screen") && line.ends_with("Possible CHCl₃"))
+            .unwrap();
+        let shift = solvent
+            .split_whitespace()
+            .nth(3)
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        assert!((shift - 7.2784).abs() < 0.001, "{solvent}");
+        let csv = String::from_utf8(encode(d, false, "", None).1).unwrap();
+        let mut rows = csv.lines();
+        assert_eq!(rows.next(), Some("ppm,measured,simulated,residual"));
+        for (i, line) in rows.enumerate() {
+            let fields: Vec<f64> = line.split(',').map(|v| v.parse().unwrap()).collect();
+            assert_eq!(fields[0], ppm[i]);
+            assert_eq!(fields[1], measured[i]);
+            assert_eq!(fields[3], fields[1] - fields[2]);
+        }
+        let linked = String::from_utf8(workspace_report(&w).1).unwrap();
+        let carbon = [21.226, 30.192, 14.286, 14.105].map(|ppm| {
+            let peak = w.docs[1]
+                .peaks
+                .iter()
+                .find(|&&x| (x - ppm).abs() < 0.005)
+                .unwrap();
+            format!("¹³C {peak:.3}")
+        });
+        for text in [
+            "¹H residual 1.959",
+            "¹H residual 4.982",
+            &carbon[0],
+            "Near ¹H fit for C2",
+            &carbon[1],
+            "Shared window · competing ¹³C candidates",
+            &carbon[2],
+            &carbon[3],
+            "Possible F1 sidelobe",
+            "Possible F2 sidelobe",
+            "Carbon links via HSQC are tentative",
+        ] {
+            assert!(linked.contains(text), "{text}");
+        }
+        assert!(!linked.contains("Hsqc   "));
+        w.demo = false;
+        assert!(
+            !String::from_utf8(workspace_report(&w).1)
+                .unwrap()
+                .contains("Linked experiments")
+        );
+        w.docs[2].include = true;
+        let linked = String::from_utf8(workspace_report(&w).1).unwrap();
+        assert!(linked.contains("Linked experiments"));
+        assert!(linked.contains("¹H residual 4.982"));
+        assert!(!linked.contains(&carbon[3]));
+    }
+
+    #[test]
+    fn defaults_and_difference_provenance_survive_export() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        assert!(text_report(&w.docs[1], "", None, None).contains("LB 1 Hz (default)"));
+        assert!(text_report(&w.docs[2], "", None, None).contains("LB 0 Hz (default)"));
+        let d = &mut w.docs[0];
+        let provenance = "Sample A − 0.75 × blank B";
+        d.difference = Some(provenance.into());
+        Arc::make_mut(&mut d.spectrum)
+            .warnings
+            .push(provenance.into());
+        let report = text_report(d, "", None, None);
+        assert!(report.contains("Derived spectrum   Sample A − 0.75 × blank B"));
+        assert!(report.contains("- Sample A − 0.75 × blank B"));
+    }
+
+    #[test]
+    fn two_dimensional_matrix_uses_direct_axis_for_columns() {
+        let x = Axis {
+            points: 3,
+            width_hz: 300.,
+            frequency_mhz: 100.,
+            center_ppm: 0.5,
+            ..Default::default()
+        };
+        let y = Axis {
+            points: 2,
+            width_hz: 400.,
+            center_ppm: 10.,
+            ..x.clone()
+        };
+        let s = Arc::new(Dataset {
+            processed: true,
+            axes: vec![x, y],
+            data: (0..6).map(|i| C::new(i as f64, 0.)).collect(),
+            ..Default::default()
+        });
+        let d = Document {
+            mixture: None,
+            can_phase_1d: false,
+            quality: None,
+            parked: Default::default(),
+            name: "folder/HSQC".into(),
+            difference: None,
+            raw: s.clone(),
+            spectrum: s,
+            settings: Default::default(),
+            estimated_phase: None,
+            history: vec![],
+            peaks: vec![],
+            groups: vec![],
+            cross: vec![],
+            secondary_start: 0,
+            pick_percent: 2,
+            area_units: 1,
+            area_reference: None,
+            integral_units: 1,
+            regions: vec![],
+            view: Default::default(),
+            analysis: None,
+            include: false,
+        };
+        let (name, bytes) = encode(&d, false, "", None);
+        assert_eq!(name, "HSQC-spectrum.csv");
+        assert_eq!(
+            bytes,
+            b"indirect_ppm/direct_ppm,2,1,0\n12,0,1,2\n10,3,4,5\n"
+        );
+    }
+}

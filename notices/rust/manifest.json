@@ -1,0 +1,896 @@
+{
+  "block2@0.5.1": {
+    "license": "MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2",
+    "authors": [
+      "Steven Sheldon",
+      "Mads Marquart <mads@marquart.dk>"
+    ],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-e353f37b12ae.txt",
+        "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt"
+      }
+    ]
+  },
+  "block2@0.6.2": {
+    "license": "MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "b4167b582b2f75f9a1be75495c41b765344fd03c",
+    "authors": [
+      "Mads Marquart <mads@marquart.dk>"
+    ],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/b4167b582b2f75f9a1be75495c41b765344fd03c/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "block@0.1.6": {
+    "license": "MIT",
+    "repository": "https://github.com/SSheldon/rust-block",
+    "revision": "47178790cfc9d4a8b092051d8b413b78bd31254a",
+    "authors": [
+      "Steven Sheldon"
+    ],
+    "files": [
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "clipboard-win@5.5.0": {
+    "license": "BSL-1.0",
+    "repository": "https://github.com/DoumanAsh/clipboard-win",
+    "revision": "a71229f8eab05000491982a0e6b4b3e66b3e0c6c",
+    "authors": [
+      "Douman <douman@gmx.se>"
+    ],
+    "files": [
+      {
+        "path": "texts/clipboard-win-LICENSE-c9bff7573892.txt",
+        "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+        "source": "https://raw.githubusercontent.com/DoumanAsh/clipboard-win/a71229f8eab05000491982a0e6b4b3e66b3e0c6c/LICENSE"
+      }
+    ]
+  },
+  "dispatch2@0.3.1": {
+    "license": "Zlib OR Apache-2.0 OR MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "8852b424193ca41602281b3d7540d7c8ed51e49a",
+    "authors": [
+      "Mads Marquart <mads@marquart.dk>",
+      "Mary <mary@mary.zone>"
+    ],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/8852b424193ca41602281b3d7540d7c8ed51e49a/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "dispatch@0.2.0": {
+    "license": "MIT",
+    "repository": "https://github.com/SSheldon/rust-dispatch",
+    "revision": "82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748",
+    "authors": [
+      "Steven Sheldon"
+    ],
+    "files": [
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "gpu-alloc-types@0.3.1": {
+    "license": "MIT OR Apache-2.0",
+    "repository": "https://github.com/zakarumych/gpu-alloc",
+    "revision": "7ddd1fe576fcfc503347eb97e476a47581479f22",
+    "authors": [
+      "Zakarum <roman@barykin.me>"
+    ],
+    "files": [
+      {
+        "path": "texts/gpu-alloc-COPYING-12121dfa5886.txt",
+        "sha256": "12121dfa588677007848ab922a45a1e3248868f6ff063598fceb3141d7897314",
+        "source": "https://raw.githubusercontent.com/zakarumych/gpu-alloc/7ddd1fe576fcfc503347eb97e476a47581479f22/COPYING"
+      },
+      {
+        "path": "texts/gpu-alloc-APACHE-58317934bf81.txt",
+        "sha256": "58317934bf818c379e4215fad7e8dfb6812edff32c9557b8b039343f69711e08",
+        "source": "https://raw.githubusercontent.com/zakarumych/gpu-alloc/7ddd1fe576fcfc503347eb97e476a47581479f22/license/APACHE"
+      },
+      {
+        "path": "texts/gpu-alloc-MIT-f774bf681517.txt",
+        "sha256": "f774bf68151714985324d90adbd59e8f271b7ba518608d871b6ba16464692879",
+        "source": "https://raw.githubusercontent.com/zakarumych/gpu-alloc/7ddd1fe576fcfc503347eb97e476a47581479f22/license/MIT"
+      }
+    ]
+  },
+  "gpu-alloc@0.6.2": {
+    "license": "MIT OR Apache-2.0",
+    "repository": "https://github.com/zakarumych/gpu-alloc",
+    "revision": "61020bdcb4eb04fca6bbf748aeb9570e859236e0",
+    "authors": [
+      "Zakarum <roman@barykin.me>"
+    ],
+    "files": [
+      {
+        "path": "texts/gpu-alloc-COPYING-12121dfa5886.txt",
+        "sha256": "12121dfa588677007848ab922a45a1e3248868f6ff063598fceb3141d7897314",
+        "source": "https://raw.githubusercontent.com/zakarumych/gpu-alloc/61020bdcb4eb04fca6bbf748aeb9570e859236e0/COPYING"
+      },
+      {
+        "path": "texts/gpu-alloc-APACHE-58317934bf81.txt",
+        "sha256": "58317934bf818c379e4215fad7e8dfb6812edff32c9557b8b039343f69711e08",
+        "source": "https://raw.githubusercontent.com/zakarumych/gpu-alloc/61020bdcb4eb04fca6bbf748aeb9570e859236e0/license/APACHE"
+      },
+      {
+        "path": "texts/gpu-alloc-MIT-f774bf681517.txt",
+        "sha256": "f774bf68151714985324d90adbd59e8f271b7ba518608d871b6ba16464692879",
+        "source": "https://raw.githubusercontent.com/zakarumych/gpu-alloc/61020bdcb4eb04fca6bbf748aeb9570e859236e0/license/MIT"
+      }
+    ]
+  },
+  "gpu-descriptor-types@0.2.0": {
+    "license": "MIT OR Apache-2.0",
+    "repository": "https://github.com/zakarumych/gpu-descriptor",
+    "revision": "9f2fb9546591322e7b77ee1e79385e01effd85e4",
+    "authors": [
+      "Zakarum <zakarumych@ya.ru>"
+    ],
+    "files": [
+      {
+        "path": "texts/gpu-descriptor-COPYING-f72143f7e9d9.txt",
+        "sha256": "f72143f7e9d9fb8bd336b139fa22f825a299591c29f2f7338c5566347b137613",
+        "source": "https://raw.githubusercontent.com/zakarumych/gpu-descriptor/9f2fb9546591322e7b77ee1e79385e01effd85e4/COPYING"
+      },
+      {
+        "path": "texts/gpu-descriptor-APACHE-6bec8c944a6d.txt",
+        "sha256": "6bec8c944a6d4251be50ac86bb4ca360bcce5aea472505dee2800e160bf1cdbf",
+        "source": "https://raw.githubusercontent.com/zakarumych/gpu-descriptor/9f2fb9546591322e7b77ee1e79385e01effd85e4/license/APACHE"
+      },
+      {
+        "path": "texts/gpu-descriptor-MIT-5226e27d5fbc.txt",
+        "sha256": "5226e27d5fbc683db56c52853cdb9d15b69abadb525a60f95c862c2dbd77cdc8",
+        "source": "https://raw.githubusercontent.com/zakarumych/gpu-descriptor/9f2fb9546591322e7b77ee1e79385e01effd85e4/license/MIT"
+      }
+    ]
+  },
+  "gpu-descriptor@0.3.2": {
+    "license": "MIT OR Apache-2.0",
+    "repository": "https://github.com/zakarumych/gpu-descriptor",
+    "revision": "bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a",
+    "authors": [
+      "Zakarum <zakarumych@ya.ru>"
+    ],
+    "files": [
+      {
+        "path": "texts/gpu-descriptor-COPYING-f72143f7e9d9.txt",
+        "sha256": "f72143f7e9d9fb8bd336b139fa22f825a299591c29f2f7338c5566347b137613",
+        "source": "https://raw.githubusercontent.com/zakarumych/gpu-descriptor/bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a/COPYING"
+      },
+      {
+        "path": "texts/gpu-descriptor-APACHE-6bec8c944a6d.txt",
+        "sha256": "6bec8c944a6d4251be50ac86bb4ca360bcce5aea472505dee2800e160bf1cdbf",
+        "source": "https://raw.githubusercontent.com/zakarumych/gpu-descriptor/bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a/license/APACHE"
+      },
+      {
+        "path": "texts/gpu-descriptor-MIT-5226e27d5fbc.txt",
+        "sha256": "5226e27d5fbc683db56c52853cdb9d15b69abadb525a60f95c862c2dbd77cdc8",
+        "source": "https://raw.githubusercontent.com/zakarumych/gpu-descriptor/bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a/license/MIT"
+      }
+    ]
+  },
+  "hexf-parse@0.2.1": {
+    "license": "CC0-1.0",
+    "repository": "https://github.com/lifthrasiir/hexf",
+    "revision": "4225763d744183d720f575ae96d04161b4d08ea0",
+    "authors": [
+      "Kang Seonghoon <public+rust@mearie.org>"
+    ],
+    "files": [
+      {
+        "path": "texts/CC0-1.0-a2010f343487.txt",
+        "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+        "source": "https://raw.githubusercontent.com/spdx/license-list-data/main/text/CC0-1.0.txt"
+      }
+    ]
+  },
+  "iced_core@0.14.0": {
+    "license": "MIT",
+    "repository": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "authors": [
+      "Héctor Ramón Jiménez <hector@hecrj.dev>"
+    ],
+    "files": [
+      {
+        "path": "texts/iced-LICENSE-fc9086ba4eba.txt",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "source": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      }
+    ]
+  },
+  "iced_debug@0.14.0": {
+    "license": "MIT",
+    "repository": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "authors": [
+      "Héctor Ramón Jiménez <hector@hecrj.dev>"
+    ],
+    "files": [
+      {
+        "path": "texts/iced-LICENSE-fc9086ba4eba.txt",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "source": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      }
+    ]
+  },
+  "iced_futures@0.14.0": {
+    "license": "MIT",
+    "repository": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "authors": [
+      "Héctor Ramón Jiménez <hector@hecrj.dev>"
+    ],
+    "files": [
+      {
+        "path": "texts/iced-LICENSE-fc9086ba4eba.txt",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "source": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      }
+    ]
+  },
+  "iced_graphics@0.14.0": {
+    "license": "MIT",
+    "repository": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "authors": [
+      "Héctor Ramón Jiménez <hector@hecrj.dev>"
+    ],
+    "files": [
+      {
+        "path": "texts/iced-LICENSE-fc9086ba4eba.txt",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "source": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      }
+    ]
+  },
+  "iced_program@0.14.0": {
+    "license": "MIT",
+    "repository": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "authors": [
+      "Héctor Ramón Jiménez <hector@hecrj.dev>"
+    ],
+    "files": [
+      {
+        "path": "texts/iced-LICENSE-fc9086ba4eba.txt",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "source": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      }
+    ]
+  },
+  "iced_renderer@0.14.0": {
+    "license": "MIT",
+    "repository": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "authors": [
+      "Héctor Ramón Jiménez <hector@hecrj.dev>"
+    ],
+    "files": [
+      {
+        "path": "texts/iced-LICENSE-fc9086ba4eba.txt",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "source": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      }
+    ]
+  },
+  "iced_runtime@0.14.0": {
+    "license": "MIT",
+    "repository": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "authors": [
+      "Héctor Ramón Jiménez <hector@hecrj.dev>"
+    ],
+    "files": [
+      {
+        "path": "texts/iced-LICENSE-fc9086ba4eba.txt",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "source": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      }
+    ]
+  },
+  "iced_tiny_skia@0.14.1": {
+    "license": "MIT",
+    "repository": "https://github.com/iced-rs/iced",
+    "revision": "0ecf60664df7b8ac7d7aef5f7279d5323027f693",
+    "authors": [
+      "Héctor Ramón Jiménez <hector@hecrj.dev>"
+    ],
+    "files": [
+      {
+        "path": "texts/iced-LICENSE-fc9086ba4eba.txt",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "source": "https://raw.githubusercontent.com/iced-rs/iced/0ecf60664df7b8ac7d7aef5f7279d5323027f693/LICENSE"
+      }
+    ]
+  },
+  "iced_wgpu@0.14.0": {
+    "license": "MIT",
+    "repository": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "authors": [
+      "Héctor Ramón Jiménez <hector@hecrj.dev>"
+    ],
+    "files": [
+      {
+        "path": "texts/iced-LICENSE-fc9086ba4eba.txt",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "source": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      }
+    ]
+  },
+  "iced_widget@0.14.2": {
+    "license": "MIT",
+    "repository": "https://github.com/iced-rs/iced",
+    "revision": "54abf81d13fec06d4d9ac754b03ce2c3313e8a1f",
+    "authors": [
+      "Héctor Ramón Jiménez <hector@hecrj.dev>"
+    ],
+    "files": [
+      {
+        "path": "texts/iced-LICENSE-fc9086ba4eba.txt",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "source": "https://raw.githubusercontent.com/iced-rs/iced/54abf81d13fec06d4d9ac754b03ce2c3313e8a1f/LICENSE"
+      }
+    ]
+  },
+  "iced_winit@0.14.1": {
+    "license": "MIT",
+    "repository": "https://github.com/iced-rs/iced",
+    "revision": "38237dd294da3256c2ac4d3f8288fc73956c91e0",
+    "authors": [
+      "Héctor Ramón Jiménez <hector@hecrj.dev>"
+    ],
+    "files": [
+      {
+        "path": "texts/iced-LICENSE-fc9086ba4eba.txt",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "source": "https://raw.githubusercontent.com/iced-rs/iced/38237dd294da3256c2ac4d3f8288fc73956c91e0/LICENSE"
+      }
+    ]
+  },
+  "lyon@1.0.19": {
+    "license": "MIT OR Apache-2.0",
+    "repository": "https://github.com/nical/lyon",
+    "revision": "56219c95c658d4f39de7b190d98e57d5773ba241",
+    "authors": [
+      "Nicolas Silva <nical@fastmail.com>"
+    ],
+    "files": [
+      {
+        "path": "texts/lyon-LICENSE-APACHE-216486f29671.txt",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "source": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/lyon-LICENSE-MIT-80f275e90d79.txt",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "source": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-MIT"
+      }
+    ]
+  },
+  "lyon_algorithms@1.0.22": {
+    "license": "MIT OR Apache-2.0",
+    "repository": "https://github.com/nical/lyon",
+    "revision": "db98d26a1a90076a7a894262dcb51117eef643c8",
+    "authors": [
+      "Nicolas Silva <nical@fastmail.com>"
+    ],
+    "files": [
+      {
+        "path": "texts/lyon-LICENSE-APACHE-216486f29671.txt",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "source": "https://raw.githubusercontent.com/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/lyon-LICENSE-MIT-80f275e90d79.txt",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "source": "https://raw.githubusercontent.com/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-MIT"
+      }
+    ]
+  },
+  "lyon_geom@1.0.20": {
+    "license": "MIT OR Apache-2.0",
+    "repository": "https://github.com/nical/lyon",
+    "revision": "db98d26a1a90076a7a894262dcb51117eef643c8",
+    "authors": [
+      "Nicolas Silva <nical@fastmail.com>"
+    ],
+    "files": [
+      {
+        "path": "texts/lyon-LICENSE-APACHE-216486f29671.txt",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "source": "https://raw.githubusercontent.com/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/lyon-LICENSE-MIT-80f275e90d79.txt",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "source": "https://raw.githubusercontent.com/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-MIT"
+      }
+    ]
+  },
+  "lyon_path@1.0.19": {
+    "license": "MIT OR Apache-2.0",
+    "repository": "https://github.com/nical/lyon",
+    "revision": "56219c95c658d4f39de7b190d98e57d5773ba241",
+    "authors": [
+      "Nicolas Silva <nical@fastmail.com>"
+    ],
+    "files": [
+      {
+        "path": "texts/lyon-LICENSE-APACHE-216486f29671.txt",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "source": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/lyon-LICENSE-MIT-80f275e90d79.txt",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "source": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-MIT"
+      }
+    ]
+  },
+  "lyon_tessellation@1.0.23": {
+    "license": "MIT OR Apache-2.0",
+    "repository": "https://github.com/nical/lyon",
+    "revision": "db98d26a1a90076a7a894262dcb51117eef643c8",
+    "authors": [
+      "Nicolas Silva <nical@fastmail.com>"
+    ],
+    "files": [
+      {
+        "path": "texts/lyon-LICENSE-APACHE-216486f29671.txt",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "source": "https://raw.githubusercontent.com/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/lyon-LICENSE-MIT-80f275e90d79.txt",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "source": "https://raw.githubusercontent.com/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-MIT"
+      }
+    ]
+  },
+  "malloc_buf@0.0.6": {
+    "license": "MIT",
+    "repository": "https://github.com/SSheldon/malloc_buf",
+    "revision": "a7811e5f4c6f9685dd57ad9bfe34e9bf6b0ba4f9",
+    "authors": [
+      "Steven Sheldon"
+    ],
+    "files": [
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "objc-sys@0.3.5": {
+    "license": "MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2",
+    "authors": [
+      "Mads Marquart <mads@marquart.dk>"
+    ],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-e353f37b12ae.txt",
+        "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt"
+      }
+    ]
+  },
+  "objc2-app-kit@0.2.2": {
+    "license": "MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-e353f37b12ae.txt",
+        "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+      }
+    ]
+  },
+  "objc2-app-kit@0.3.2": {
+    "license": "Zlib OR Apache-2.0 OR MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "objc2-cloud-kit@0.3.2": {
+    "license": "Zlib OR Apache-2.0 OR MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "objc2-core-data@0.2.2": {
+    "license": "MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-e353f37b12ae.txt",
+        "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+      }
+    ]
+  },
+  "objc2-core-data@0.3.2": {
+    "license": "Zlib OR Apache-2.0 OR MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "objc2-core-foundation@0.3.2": {
+    "license": "Zlib OR Apache-2.0 OR MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "objc2-core-graphics@0.3.2": {
+    "license": "Zlib OR Apache-2.0 OR MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "objc2-core-image@0.2.2": {
+    "license": "MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-e353f37b12ae.txt",
+        "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+      }
+    ]
+  },
+  "objc2-core-image@0.3.2": {
+    "license": "Zlib OR Apache-2.0 OR MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "objc2-core-text@0.3.2": {
+    "license": "Zlib OR Apache-2.0 OR MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "objc2-core-video@0.3.2": {
+    "license": "Zlib OR Apache-2.0 OR MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "objc2-encode@4.1.0": {
+    "license": "MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
+    "authors": [
+      "Mads Marquart <mads@marquart.dk>"
+    ],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "objc2-foundation@0.2.2": {
+    "license": "MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-e353f37b12ae.txt",
+        "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+      }
+    ]
+  },
+  "objc2-foundation@0.3.2": {
+    "license": "MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "objc2-io-surface@0.3.2": {
+    "license": "Zlib OR Apache-2.0 OR MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "objc2-metal@0.2.2": {
+    "license": "MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-e353f37b12ae.txt",
+        "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+      }
+    ]
+  },
+  "objc2-quartz-core@0.2.2": {
+    "license": "MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-e353f37b12ae.txt",
+        "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+      }
+    ]
+  },
+  "objc2-quartz-core@0.3.2": {
+    "license": "Zlib OR Apache-2.0 OR MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+    "authors": [],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "objc2@0.5.3": {
+    "license": "MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "5237cbf081d04ef75a1f6a207b4018e7c1ae7438",
+    "authors": [
+      "Steven Sheldon",
+      "Mads Marquart <mads@marquart.dk>"
+    ],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-e353f37b12ae.txt",
+        "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/5237cbf081d04ef75a1f6a207b4018e7c1ae7438/LICENSE.txt"
+      }
+    ]
+  },
+  "objc2@0.6.5": {
+    "license": "MIT",
+    "repository": "https://github.com/madsmtm/objc2",
+    "revision": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df",
+    "authors": [
+      "Mads Marquart <mads@marquart.dk>"
+    ],
+    "files": [
+      {
+        "path": "texts/objc2-LICENSE-7f976f7e9cb2.txt",
+        "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+        "source": "https://raw.githubusercontent.com/madsmtm/objc2/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md"
+      },
+      {
+        "path": "texts/MIT-508a77d2e7b5.txt",
+        "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+        "source": "https://opensource.org/license/mit"
+      }
+    ]
+  },
+  "profiling@1.0.18": {
+    "license": "MIT OR Apache-2.0",
+    "repository": "https://github.com/aclysma/profiling",
+    "revision": "8271551172eb6fa4cba47369aedd93790c623df9",
+    "authors": [
+      "Philip Degarmo <aclysma@gmail.com>"
+    ],
+    "files": [
+      {
+        "path": "texts/profiling-LICENSE-APACHE-10d30a673cd5.txt",
+        "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+        "source": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/profiling-LICENSE-MIT-c8167fdeeed4.txt",
+        "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+        "source": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT"
+      }
+    ]
+  },
+  "spirv@0.3.0+sdk-1.3.268.0": {
+    "license": "Apache-2.0",
+    "repository": "https://github.com/gfx-rs/rspirv",
+    "revision": "e91a5debc10c395b36db7721dfff6326d697a1e2",
+    "authors": [
+      "Lei Zhang <antiagainst@gmail.com>"
+    ],
+    "files": [
+      {
+        "path": "texts/rspirv-LICENSE-cfc7749b96f6.txt",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "source": "https://raw.githubusercontent.com/gfx-rs/rspirv/e91a5debc10c395b36db7721dfff6326d697a1e2/LICENSE"
+      }
+    ]
+  },
+  "svg_fmt@0.4.5": {
+    "license": "MIT/Apache-2.0",
+    "repository": "https://github.com/nical/rust_debug",
+    "revision": "93f414cd572b5c2781df93dbdc068ed13443d05a",
+    "authors": [
+      "Nicolas Silva <nical@fastmail.com>"
+    ],
+    "files": [
+      {
+        "path": "texts/rust_debug-LICENSE-7e98bed7f100.txt",
+        "sha256": "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1",
+        "source": "https://raw.githubusercontent.com/nical/rust_debug/93f414cd572b5c2781df93dbdc068ed13443d05a/LICENSE"
+      }
+    ]
+  }
+}

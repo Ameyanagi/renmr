@@ -1,0 +1,14 @@
+##TITLE= Synthetic matched background test
+##$PULPROG= <synthetic>
+##$NUC1= <1H>
+##$BYTORDA= 0
+##$DTYPA= 0
+##$AQ_mod= 3
+##$BF1= 500
+##$SW_h= 5000
+##$O1= 2000
+##$TD= 8192
+##$NS= 8
+##$RG= 32
+##$GRPDLY= 0
+##END=

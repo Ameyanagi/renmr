@@ -1,0 +1,31 @@
+[package]
+name = "renmr-desktop"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "Iced workspace for ReNMR spectrum analysis and assignment"
+version.workspace = true
+
+[dependencies]
+reshiki-model = { git = "https://github.com/Ameyanagi/ReShiki", rev = "590f0618d4bee968e4e95df8c7cc3dadf1500bff" }
+renmr = { path = "../renmr" }
+iced = {version = "0.14", default-features = false, features = ["canvas", "svg", "wgpu", "tiny-skia", "x11", "wayland", "thread-pool", "fira-sans"] }
+rfd = "0.15"
+
+[target.'cfg(target_arch="wasm32")'.dependencies]
+iced = {version = "0.14", default-features = false, features = ["webgl"]}
+wasm-bindgen = "=0.2.128"
+wasm-bindgen-futures = "0.4"
+web-sys = {version = "0.3", features = ["Window","Document","HtmlInputElement","FileList","File","Blob","HtmlElement","Url","HtmlAnchorElement"]}
+js-sys = "0.3"
+
+[[bin]]
+name = "renmr"
+path = "src/main.rs"
+
+[target.'cfg(not(target_arch="wasm32"))'.dependencies]
+clipboard-rs = { version = "0.3.6", default-features = false, features = ["wayland"] }
+
+[dev-dependencies]
+png = "0.18"

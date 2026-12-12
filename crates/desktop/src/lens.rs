@@ -1,0 +1,288 @@
+//! Local, descending-ppm views of a measured signal and its optional fit.
+use crate::{NUM_FONT, UI_FONT};
+use iced::{
+    Color, Point, Rectangle, Renderer, Theme, color, mouse,
+    widget::canvas::{self, Frame, Geometry, LineJoin, Path, Stroke, Text},
+};
+use renmr::{Dataset, process};
+
+const BLUE: Color = color!(0x245eea);
+const INK: Color = color!(0x202939);
+const MUTED: Color = color!(0x536075);
+
+pub struct Lens<'a> {
+    pub data: &'a Dataset,
+    pub center: f64,
+    pub simulation: Option<&'a [f64]>,
+    pub span_hz: f64,
+    pub j: Option<f64>,
+    pub mini: bool,
+    pub residual: Option<&'a [f64]>,
+}
+
+impl Lens<'_> {
+    // Shift the window at a sweep boundary instead of padding it with zeros.
+    fn window(&self) -> Option<(usize, usize)> {
+        let [axis] = self.data.axes.as_slice() else {
+            return None;
+        };
+        let last = axis.points.checked_sub(1)?;
+        if last == 0 || !(axis.ppm(last)..=axis.ppm(0)).contains(&self.center) {
+            return None;
+        }
+        let center = (axis.ppm(0) - self.center) / axis.step_ppm();
+        let bin = axis.width_hz / axis.points as f64;
+        let span = (self.span_hz / bin).round().clamp(1., last as f64);
+        let first = (center - 0.5 * span).round().clamp(0., last as f64 - span) as usize;
+        Some((first, first + span as usize))
+    }
+
+    // The multiplet report stores an average J. Recover its actual line
+    // positions for the bracket, preserving uneven inter-line distances.
+    fn bracket(&self, first: usize, last: usize) -> Option<(Vec<f64>, f64)> {
+        let j = self.j?;
+        let axis = &self.data.axes[0];
+        let mut peaks = process::peaks(self.data, 0.02);
+        peaks.retain(|p| (first..=last).contains(&p.index));
+        let threshold = peaks.first()?.height * 0.18;
+        let mut lines: Vec<_> = peaks
+            .iter()
+            .take_while(|p| p.height >= threshold)
+            .map(|p| p.ppm)
+            .collect();
+        if !(2..=4).contains(&lines.len()) {
+            return None;
+        }
+        lines.sort_unstable_by(|a, b| b.total_cmp(a));
+        let bin = axis.width_hz / axis.points as f64;
+        let tolerance = (0.06 * j).max(bin).max(0.2);
+        if j < 2. * bin
+            || lines
+                .windows(2)
+                .any(|pair| ((pair[0] - pair[1]) * axis.frequency_mhz - j).abs() > tolerance)
+        {
+            return None;
+        }
+        let observed = (lines[0] - lines.last()?) * axis.frequency_mhz / (lines.len() - 1) as f64;
+        Some((lines, observed))
+    }
+}
+
+impl canvas::Program<()> for Lens<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let Some((first, last)) = self.window() else {
+            return vec![];
+        };
+        let mut frame = Frame::new(renderer, bounds.size());
+        let axis = &self.data.axes[0];
+        let hi = axis.ppm(first);
+        let lo = axis.ppm(last);
+        let (side, bottom) = if self.mini { (1., 2.) } else { (5., 27.) };
+        let width = (bounds.width - 2. * side).max(1.);
+        let at = |ppm: f64| side + width * ((hi - ppm) / (hi - lo)) as f32;
+        let caption = |content, x, y, font, color| Text {
+            content,
+            position: Point::new(x, y),
+            font,
+            size: 11.into(),
+            color,
+            align_x: iced::Center.into(),
+            align_y: iced::Center.into(),
+            ..Text::default()
+        };
+        let line = |frame: &mut Frame, x, y, x2, y2, color| {
+            frame.stroke(
+                &Path::line(Point::new(x, y), Point::new(x2, y2)),
+                Stroke::default().with_color(color),
+            );
+        };
+        let mut top = if self.mini { 2. } else { 8. };
+        if !self.mini {
+            frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::WHITE);
+            if let Some((lines, j)) = self.bracket(first, last) {
+                let a = at(lines[0]);
+                let b = at(lines[lines.len() - 1]);
+                if b - a >= 10. && bounds.width > 80. {
+                    line(&mut frame, a, 19., b, 19., BLUE);
+                    for ppm in lines {
+                        let x = at(ppm);
+                        line(&mut frame, x, 16., x, 23., BLUE);
+                    }
+                    let mid = ((a + b) * 0.5).clamp(40., bounds.width - 40.);
+                    frame.fill_text(caption(format!("J = {j:.2} Hz"), mid, 8., UI_FONT, BLUE));
+                    top = 30.;
+                }
+            }
+            let y = bounds.height - 23.;
+            let rule = color!(0xbac3d1);
+            line(&mut frame, side, y, side + width, y, rule);
+            let target = (hi - lo) * 48. / f64::from(width);
+            let power = 10_f64.powf(target.log10().floor());
+            let step = [1., 2., 5., 10.]
+                .into_iter()
+                .map(|s| s * power)
+                .find(|s| *s >= target)
+                .unwrap_or(10. * power);
+            let digits = (-step.log10().floor()).max(0.) as usize;
+            for n in (lo / step).ceil() as i64..=(hi / step).floor() as i64 {
+                let ppm = n as f64 * step;
+                let x = at(ppm);
+                line(&mut frame, x, y, x, y + 4., rule);
+                let value = format!("{ppm:.digits$}");
+                let half = value.len() as f32 * 3.5;
+                if x >= half && x + half < bounds.width - 27. {
+                    frame.fill_text(caption(value, x, y + 14., NUM_FONT, MUTED));
+                }
+            }
+            frame.fill_text(caption(
+                "ppm".into(),
+                bounds.width - 13.,
+                y + 14.,
+                UI_FONT,
+                MUTED,
+            ));
+        }
+        let simulation = self.simulation.filter(|_| !self.mini);
+        let value = |i: usize| self.residual.map_or_else(|| self.data.data[i].re, |r| r[i]);
+        let (min, max) = (first..=last)
+            .flat_map(|i| [value(i), simulation.map_or(0., |s| s[i])])
+            .fold((0_f64, 0_f64), |(lo, hi), value| {
+                (lo.min(value), hi.max(value))
+            });
+        let height = (bounds.height - bottom - top).max(1.);
+        let scale = if max > min {
+            f64::from(height) / (max - min)
+        } else {
+            0.
+        };
+        let zero = top + height + (min * scale) as f32;
+        let sample = |i, v: f64| Point::new(at(axis.ppm(i)), zero - (v * scale) as f32);
+        let measured = |i: usize| sample(i, value(i));
+        let fill = Path::new(|p| {
+            p.move_to(Point::new(side, zero));
+            for i in first..=last {
+                let point = measured(i);
+                p.line_to(Point::new(point.x, point.y.min(zero)));
+            }
+            p.line_to(Point::new(side + width, zero));
+            p.close();
+        });
+        let ink = if self.residual.is_some() {
+            line(&mut frame, side, zero, side + width, zero, color!(0xc5cbd7));
+            line(
+                &mut frame,
+                at(self.center),
+                top,
+                at(self.center),
+                top + height,
+                color!(0xf7bdc6),
+            );
+            color!(0xb43145)
+        } else {
+            frame.fill(&fill, BLUE.scale_alpha(0.12));
+            INK
+        };
+        let mut trace = |point: &dyn Fn(usize) -> Point, color, weight| {
+            let path = Path::new(|p| {
+                p.move_to(point(first));
+                for i in first + 1..=last {
+                    p.line_to(point(i));
+                }
+            });
+            frame.stroke(
+                &path,
+                Stroke::default()
+                    .with_color(color)
+                    .with_width(weight)
+                    .with_line_join(LineJoin::Round),
+            );
+        };
+        if let Some(sim) = simulation {
+            trace(&|i| sample(i, sim[i]), BLUE, 1.15);
+        }
+        trace(&measured, ink, if self.mini { 1.1 } else { 1.55 });
+        vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use renmr::{Axis, C};
+
+    #[test]
+    fn zoom_uses_hertz_and_preserves_span_at_the_sweep_edges() {
+        let data = Dataset {
+            axes: vec![Axis {
+                points: 1000,
+                width_hz: 250.,
+                frequency_mhz: 500.,
+                center_ppm: 4.2,
+                ..Axis::default()
+            }],
+            ..Dataset::default()
+        };
+        let mut lens = Lens {
+            data: &data,
+            center: 4.2,
+            simulation: None,
+            span_hz: 40.,
+            j: None,
+            mini: false,
+            residual: None,
+        };
+        assert_eq!(lens.window(), Some((420, 580)));
+        lens.center = data.axes[0].ppm(0);
+        assert_eq!(lens.window(), Some((0, 160)));
+        lens.center = data.axes[0].ppm(999);
+        assert_eq!(lens.window(), Some((839, 999)));
+        lens.center = 9.;
+        assert_eq!(lens.window(), None);
+    }
+
+    #[test]
+    fn bracket_marks_observed_positions_and_omits_ambiguous_groups() {
+        let mut data = Dataset {
+            axes: vec![Axis {
+                points: 1000,
+                width_hz: 250.,
+                frequency_mhz: 500.,
+                ..Axis::default()
+            }],
+            processed: true,
+            data: vec![C::default(); 1000],
+            ..Dataset::default()
+        };
+        for (i, height) in [(471, 0.5), (500, 1.), (508, 0.1), (527, 0.5)] {
+            data.data[i].re = height;
+        }
+        let bracket = |data: &Dataset, j| {
+            Lens {
+                data,
+                j,
+                center: 0.,
+                simulation: None,
+                span_hz: 40.,
+                mini: false,
+                residual: None,
+            }
+            .bracket(420, 580)
+        };
+        let (ppm, hz) = bracket(&data, Some(7.)).unwrap();
+        assert_eq!(ppm, [471, 500, 527].map(|i| data.axes[0].ppm(i)));
+        assert!((hz - 7.).abs() < 1e-9);
+        assert!(bracket(&data, None).is_none());
+        assert!(bracket(&data, Some(5.)).is_none());
+        data.data[508].re = 0.6;
+        assert!(bracket(&data, Some(7.)).is_none());
+    }
+}

@@ -1,0 +1,71 @@
+site_name: ReNMR
+repo_url: https://github.com/Ameyanagi/renmr
+repo_name: Ameyanagi/renmr
+edit_uri: ""
+site_description: A practical guide to processing, interpreting and fitting small-molecule NMR spectra.
+site_url: https://ameyanagi.github.io/renmr/
+site_dir: target/pages
+use_directory_urls: false
+exclude_docs: |
+  *.template.html
+theme:
+  name: material
+  font: false
+  logo: images/mark.svg
+  favicon: images/mark.svg
+  features:
+    - navigation.sections
+    - navigation.footer
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+plugins:
+  - search
+extra_css:
+  - guide.css
+hooks:
+  - scripts/pages.py
+markdown_extensions:
+  - admonition
+  - tables
+  - attr_list
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - toc:
+      permalink: true
+validation:
+  links:
+    anchors: warn
+    unrecognized_links: warn
+nav:
+  - Start here:
+      - First spectrum: index.md
+      - Releases and downloads: releases.md
+      - Setup and builds: install.md
+      - Supported formats: formats.md
+      - Keyboard shortcuts: shortcuts.md
+  - Process and interpret:
+      - Phase and baseline: processing.md
+      - 2D and DEPT: signed.md
+      - Reference and alignment: references.md
+      - Fit and assign: fitting.md
+      - ReShiki integration: reshiki.md
+  - Reference and methods:
+      - Mixtures and validation: validation.md
+      - Spin Hamiltonian: spin.md
+      - Processing research: processing-research.md
+      - Impurity tables: fulmer.md
+      - nmrshiftdb2: shiftdb.md
+      - Rust library: library.md
+      - Licenses and attribution: licenses.md

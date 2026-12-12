@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ReNMR</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; }
+    body { background: white; color: #18344b; font: 1rem system-ui, sans-serif; }
+    canvas { outline: none; }
+    main { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; }
+    h1 { margin: 0; color: #087c91; font-size: 1.8rem; }
+    p { max-width: 30rem; padding: 0 1rem; }
+  </style>
+</head>
+<body>
+  <main id="iced">
+    <h1>ReNMR</h1>
+    <p role="status">Loading workspace…</p>
+    <noscript>Enable JavaScript to open the workspace.</noscript>
+  </main>
+  <script type="module">
+    try {
+      const { default: init } = await import("./pkg/renmr.js");
+      await init();
+    } catch (error) {
+      console.error(error);
+      document.querySelector("[role=status]").textContent =
+        "ReNMR couldn’t start. Check that the WebAssembly build is served over HTTP and reload the page.";
+    }
+  </script>
+</body>
+</html>

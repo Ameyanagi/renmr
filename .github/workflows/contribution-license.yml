@@ -1,0 +1,31 @@
+name: Contribution license
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  agreement:
+    name: Check contribution license
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the PR description
+        shell: python
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          import os
+
+          required = {
+              "I have the right to submit my original work under MIT OR Apache-2.0, at the recipient's choice.",
+              "I have listed the source and license of any third-party material below and preserved required notices.",
+          }
+          checked = {
+              line[6:].strip() for line in os.environ["PR_BODY"].splitlines()
+              if line.startswith(("- [x] ", "- [X] "))
+          }
+          if required - checked:
+              print("::error::Read CONTRIBUTING.md and check both license boxes in the PR description.")
+              raise SystemExit(1)
