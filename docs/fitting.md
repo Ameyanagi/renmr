@@ -14,6 +14,91 @@ Start from a phased, referenced 1D spectrum. Select the recordings for the same 
 
 Compare models on the **same processed trace**. The fitted width includes effects of processing, instrument and sample. It cannot by itself measure relaxation or identify the compound.
 
+See the [linewidth study](linewidth-study.md) for a worked comparison of Lorentzian, Voigt and overlapping ethyl signals in the example.
+
+## Assign multiplets from a drawing
+
+1. Open a raw 1D ¹H acquisition and check the automatic phase and baseline. Under **Structure**, paste a ReShiki drawing or enter SMILES. Check the carbon hydrogen counts, especially at cut bonds.
+2. Choose **Fit & assign** or press **⌘/Ctrl + Enter**. A fresh fit needs no starting shifts, J values, parameter file, assigned peaks or selected windows. Subsequent fits respect manual edits and locks. **Simulation → Search fragment again** starts a separate search when there are no pending changes or locks.
+3. Select a site in **Assignments** to inspect its multiplet. In **Simulation**, compare **Overlay** and **Offset**. For a fragment, **Start** comes from searching the measured spectrum. The next column reports the result of local refinement. The combined ±22 Hz error counts overlapping windows once. The full-trace error also includes unrelated peaks.
+4. For a weak, ambiguous or poor match, inspect the residual and independent correlations. The order of a/b labels does not establish stereochemistry. Test alternative coupling signs explicitly. A local fit cannot verify the whole compound.
+
+### How the automatic fit chooses a model
+
+The usual whole-trace fit pools protons on each parent. For a single connected network of 2–5 carbon-bound CH and CH₂ protons, the automatic path keeps that simpler result when all sites are well supported (at least 70% support, no poor-match flag, at most 25% full residual). Otherwise it tests separate CH₂ sites. Larger or unrelated networks, methyl and exchangeable groups use the whole-trace model.
+
+An explicitly bonded Ru atom can supply ligand connectivity in ReShiki, V2000 or bracketed SMILES. Ru contributes no predicted shifts or couplings. Inspect hydrogen counts when coordination is drawn differently from ordinary single bonds. When a single supported ligand network is present, ReNMR searches it directly and excludes uncoupled parent sites. The search does not model Ru–H signals or simulate the full metal complex.
+
+The local search considers up to 24 multiplet envelopes. It combines splitting patterns, intensities, approximate areas per proton and broad structural shift predictions to shortlist up to 20 placements. One envelope may contain two sites. First-order spacings propose starting magnitudes. Differential evolution scores exact spin-Hamiltonian transitions on a reduced grid with decreasing broadening. It tests alternative placements of the splittings, restarts candidates and refines up to four finalists at full resolution. A broad J prior helps distinguish similar placements. The search assumes negative geminal and positive intercarbon couplings. It cannot resolve all sign combinations, especially for weak coupling, alkenes and small rings.
+
+The acceptance checks are heuristic. A local relative residual above 35%, site support below 40% or the poor-match flag rejects the result. A competing placement within 0.02 of the selected penalized score triggers an ambiguity warning. The finalists may cover different windows. Strong overlap, unresolved equivalent groups, missing couplings or large impurities can defeat the search.
+
+The automatic local fit tests detected ¹³C pairs against their isolated partners. It includes them when the combined residual falls by more than one percentage point and site support remains adequate. The report records both results. Use **Simulation → Edit model…** to remove pairs and refit. No extra impurity peaks are added to hide a residual.
+
+### Reproduce a fresh assignment
+
+Pass the acquisition and structure to the example. Its JSON includes the fit scope, site numbers, parent atom IDs, shifts, signed J values, linewidth, residuals and warnings.
+
+```sh
+cargo run --locked --release -p renmr --example find_fragment -- sample.fid 'ClC(Br)CCl'
+cargo run --locked --release -p renmr --example fragment_challenge -- 19001
+```
+
+The second command runs a synthetic recovery and rejection benchmark. It uses the same simulator as the fitter. For an independent experiment, freeze the fit before looking up reference values. Compare shifts and couplings under a consistent exchange of methylene labels. Count all failures.
+
+## Refine a fragment from a structure
+
+When a spectrum contains intense signals outside the model, use **Fit near starts** on a 1D proton recording. This requires approximate site assignments. Chemical shifts predicted from a fragment can be far from those of the intact compound, especially near metals.
+
+1. Paste a ReShiki drawing or enter SMILES under **Structure**. Check the atom numbers and the hydrogen counts. For a fragment, specify the hydrogen count at any cut bond so the program does not add a spurious proton.
+2. Choose **Simulation → Edit model…**. Split an inequivalent CH₂ pair, remove unwanted couplings or add missing long-range pairs. The suffixes a and b identify separate sites on a common parent, without assigning stereochemistry.
+3. Choose **Done**. Enter approximate shifts in ppm, signed J values and the starting FWHM in Hz. Click **Fit near starts**. The fit uses the union of ±22 Hz windows centered on the entered shifts, counting overlaps once. It jointly refines the free shifts, coupling magnitudes, shared Lorentzian width and amplitude using the quantum model. The spin fit uses only those windows. If you supply external satellite pairs, their calibration uses separate regions described below.
+4. Click a fitted site label in **Simulation** to zoom to the corresponding signal. Compare the measured trace, fit and residual. **Start windows** reports the error over the original windows. **Residual · full trace** includes everything outside them. A fragment fit cannot establish the identity of the whole molecule.
+5. To compare signs, repeat from the same starting parameters and reverse only the trial J. Check both residuals in the same windows. Changing just one fitted value and refitting starts the other parameters at their most recent values and can shift the windows.
+
+The local fit uses 0.004 ppm as the free shift prior width. For free J values the prior width is the smaller of 0.6 Hz and 28% of the absolute starting J. The ±3.5σ bounds retain each starting sign. A zero start stays zero. The active fit preserves the listed pairs. The separate [local review](#review-a-local-fit) can suggest a missing weak coupling for an explicit trial.
+
+### Reuse a starting model
+
+Choose **Simulation → Open model…** on a 1D proton spectrum. If the mixture comparison is open, first choose **Close mixture**. The following JSON example loads an editable structure and its starting parameters. Opening a model replaces the workspace structure and resets its assignments. Use Undo to restore the previous state.
+
+```json
+{
+  "structure": "CCCl",
+  "shifts_ppm": [["C1", 1.5], ["C2", 3.5]],
+  "couplings_hz": [["C1", "C2", 7.2]],
+  "width_hz": 1.2
+}
+```
+
+Use the atom labels shown by ReNMR. Give each proton-bearing parent one starting shift, or two entries such as `C2a` and `C2b` for separate CH₂ protons. List every modeled pair exactly once, including any geminal coupling. Only listed pairs enter the Hamiltonian. **Open model…** supplies initial values for refinement. **Fit mixture…** accepts a separate [library format](validation.md) with fixed internal couplings.
+
+### Review a local fit
+
+After **Fit near starts**, check the structure panel for suggestions. ReNMR keeps the original fit until you choose a trial. Undo restores the previous analysis.
+
+- **Include satellites and refit** tests ¹³C pairs from strong external singlets. The detector looks for two lines with plausible heights, shapes and spacing, one isolated and one in the residual. ReNMR assumes a −0.002 ppm midpoint displacement and uses only the isolated side to estimate and refine |¹JCH|. The partner in the residual can rule out a suggestion but cannot move it. Check **Offset** in **Simulation** if this assumption is unsuitable. This is a hypothesis from the same data. The detector does not infer a chemical identity for the parent.
+- **Try coupling** tests an absent coupling or an editable zero in the supplied table. A locked zero stays fixed. The suggested percentage is the residual of a separate trial using the original ±22 Hz windows. For a local model with up to five individual protons, ReNMR tries missing pairs in separate windows with starts of ±0.5 and ±1.0 Hz. A trial must improve both regions, the robust fit score and the combined residual. If satellite suggestions are pending, review those first. With an unsuitable suggestion, use **Edit model…** to make an independent comparison.
+- **Signal detail** flags positive peaks remaining after the fit. **Extra intensity** indicates little modeled signal there. **Overlap or height mismatch** means the simulation accounts for a substantial part of the line. Click a shift to inspect it. The display scales these flags to nearby signals after removing modeled satellites. Neither label identifies the source of a discrepancy.
+
+These are screening heuristics. Weak J, broadening and unresolved overlap can mimic one another. Verify a trial against another acquisition and consider testing a different line shape. The search can miss strongly coupled, crowded, grouped or poorly sampled signals. Candidate signs are relative to the starting spin system. No concentration, uncertainty interval or assignment confidence follows from a lower residual.
+
+### Account for ¹³C satellites from an external singlet
+
+Use this option for a proton spectrum with an intense, isolated singlet outside the spin system. The singlet must be unsaturated, correctly phased and present on the same measured trace. Leave this off for ¹³C-decoupled data, complex parent multiplets, or if the model already includes these satellites.
+
+1. Select the parent singlet. In **Simulation → Edit model…**, add its pair and choose the isolated satellite at higher or lower ppm. Repeat for other parents.
+2. Scroll below the **J** couplings. Enter the separation |¹JCH| in Hz. **Range ±** at zero fixes J. A positive range lets ReNMR refine J within that many Hz of the start using the chosen side only. **Offset** is the midpoint displacement from the singlet in Hz, positive toward higher ppm. Set it independently. One satellite alone cannot determine both the isotope shift and J.
+3. Choose **Fit near starts**. The measured trace stays intact. In **Signal detail** blue shows the combined prediction and green shows the included satellite contribution where it overlaps the view. Check the residual and rerun with the pair removed if the assignment is uncertain. The report records the calibration settings and final J.
+
+For reuse, add an optional array to a starting model. For example, this parent uses the higher-ppm satellite (+1) for calibration. Use −1 for lower ppm. The numerical values illustrate one experiment.
+
+```json
+{"satellites":[{"parent_ppm":2.226697,"j_hz":126.0,"refine_hz":2.0,"isolated_side":1,"isotope_shift_hz":-0.75,"abundance":0.0107}]}
+```
+
+ReNMR removes a straight local baseline from a ±5 Hz copy of the parent and scales each shifted copy by p / [2(1 − p)] relative to the measured parent. At p = 0.0107 each partner is about 0.54% of the parent area, consistent with [natural-abundance satellite intensities](https://pubs.acs.org/ancham/article/89/22/11898/817792/13C-Satellite-Free-1H-NMR-Spectra). The parent itself stays outside the spin model. The template and any calibration window must be outside the ±22 Hz spin windows. Refinement requires more than a 90% reduction in squared error over a blank in the isolated window. The largest absolute residual there must be at most half the predicted satellite height. Check for overlap or set the range to zero with an independently known J. This is a quality check, not a statistical confidence level.
+
 ## Check a fit
 
 [![Measured proton spectrum with the fitted trace in blue and signed residual in red](images/assignment.png)](images/assignment.png)

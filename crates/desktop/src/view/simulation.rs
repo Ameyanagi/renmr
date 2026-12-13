@@ -58,8 +58,13 @@ impl Workspace {
                 };
                 let mut line = row![container(label).width(Fill)].align_y(Center);
                 if let Some(scale) = c.scale {
+                    let scale_text = if scale == 0. || (0.001..10_000.).contains(&scale) {
+                        format!("{scale:.4}")
+                    } else {
+                        format!("{scale:.3e}")
+                    };
                     line = line
-                        .push(num(format!("{scale:.4}")).width(84))
+                        .push(hint(num(scale_text).width(84), format!("Scale {scale}")))
                         .push(num(format!("{:+.5}", c.shift_ppm)).width(98))
                         .push(num(format!("{:.3}", c.linewidth_hz)).width(90));
                 } else {
@@ -108,6 +113,17 @@ impl Workspace {
             (model, &a.fit.system, Some(a))
         } else {
             (model, &model.system, None)
+        };
+        let satellites: Vec<_> = if let Some(pending) = &self.simulation.model {
+            pending.satellites.iter().map(|p| (p, None)).collect()
+        } else if let Some(a) = fitted {
+            a.fit
+                .satellites
+                .iter()
+                .map(|(p, j)| (p, Some(*j)))
+                .collect()
+        } else {
+            Vec::new()
         };
         let site = |index: usize| crate::simulation::site_label(self, model, index);
         let input = |field: SimulationField, initial: f64| {
@@ -204,13 +220,41 @@ impl Workspace {
                     ));
                 }
             }
-            let options = column![
+            let mut options = column![
                 row![ghost("Done", Msg::EditModel), ghost("Reset model", Msg::ResetModel)].spacing(6),
                 sub("Edit the new starts before fitting. Geminal J starts at −12 Hz. Other new couplings start at 2 Hz."),
                 sub("Keep equivalent protons together. Split only to test distinct environments. The a/b labels do not assign stereochemistry.")
             ]
             .padding([7, 16])
             .spacing(6);
+            if d.spectrum.axes[0].nucleus == "1H" {
+                options = options
+                    .push(hair())
+                    .push(sub("External ¹³C satellites · local fit"));
+                for (i, (pair, _)) in satellites.iter().enumerate() {
+                    options = options.push(ghost(
+                        format!("Remove pair at {:.5} ppm", pair.parent_ppm),
+                        Msg::RemoveSatellite(i),
+                    ));
+                }
+                if let Some(ppm) = self.selected {
+                    options = options
+                        .push(sub(format!(
+                            "Parent at {ppm:.5} ppm. Choose the isolated satellite for calibration."
+                        )))
+                        .push(
+                            row![
+                                ghost("Add · higher ppm", Msg::AddSatellite(ppm, 1)),
+                                ghost("Add · lower ppm", Msg::AddSatellite(ppm, -1))
+                            ]
+                            .wrap(),
+                        );
+                } else {
+                    options = options.push(sub(
+                        "Select an isolated singlet outside the fit windows to add its satellites.",
+                    ));
+                }
+            }
             return row![
                 column![
                     heading("Proton pairs and J", ""),
@@ -239,8 +283,8 @@ impl Workspace {
                 button(txt(site(i), 13., BLUE).font(MED))
                     .padding([3, 2])
                     .style(flat(false))
-                    .on_press(if fitted.is_some() {
-                        Msg::Plot(plot::Action::Select(spin.ppm))
+                    .on_press(if fitted.is_some() || self.simulation.model.is_some() {
+                        Msg::Inspect(spin.ppm)
                     } else {
                         Msg::Atom(model.atom_ids[i][0])
                     })
@@ -278,15 +322,61 @@ impl Workspace {
         if system.couplings.is_empty() {
             pairs = pairs.push(sub("No couplings in this model."));
         }
+        if !satellites.is_empty() {
+            pairs = pairs
+                .push(hair())
+                .push(sub("External ¹³C satellites · Hz"))
+                .push(sub(
+                    "Set range to 0 for a fixed J. Offset shifts the pair midpoint.",
+                ));
+            for (i, (pair, result)) in satellites.iter().enumerate() {
+                let side = if pair.isolated_side > 0 {
+                    "higher"
+                } else {
+                    "lower"
+                };
+                pairs = pairs.push(sub(format!(
+                    "{:.5} ppm · {:.2}% ¹³C · {side} ppm side",
+                    pair.parent_ppm,
+                    100. * pair.abundance
+                )));
+                let label = result.map_or_else(|| "¹JCH".to_string(), |j| format!("¹JCH → {j:.3}"));
+                for (name, field, value) in [
+                    (label, SimulationField::SatelliteJ(i), pair.j_hz),
+                    (
+                        "Range ±".into(),
+                        SimulationField::SatelliteRange(i),
+                        pair.refine_hz,
+                    ),
+                    (
+                        "Offset".into(),
+                        SimulationField::IsotopeShift(i),
+                        pair.isotope_shift_hz,
+                    ),
+                ] {
+                    pairs = pairs.push(row![sub(name), gap(), input(field, value)].align_y(Center));
+                }
+            }
+        }
         let note = if let Some(error) = &self.simulation.error {
             txt(error, 12., RED)
+        } else if !satellites.is_empty() {
+            sub(format!(
+                "External ¹³C pairs · {} · settings below J couplings",
+                satellites.len()
+            ))
         } else if self.simulation.model.is_some() {
-            sub("Pending model. Fit to apply it. Reset cancels these edits.")
+            sub("Pending model. Fit near starts limits refinement to ±22 Hz around each site.")
         } else if d.analysis.is_some() {
-            sub("Edit the next start. The plot and arrows show the last completed fit.")
+            if d.analysis.as_ref().is_some_and(|a| a.local_error.is_some()) {
+                sub("Local fit · ±22 Hz. Use Fit near starts to refine again.")
+            } else {
+                sub("Edit the next start. The plot and arrows show the last completed fit.")
+            }
         } else {
-            sub("Starting values only. Fit the full trace, including strong coupling.")
+            sub("Structure estimates. Fit & assign searches the spectrum automatically.")
         };
+        let local = self.simulation.prefers_local(d.analysis.as_deref());
         let mut controls = column![
             row![
                 sub(fitted.map_or_else(
@@ -299,16 +389,46 @@ impl Workspace {
             ]
             .align_y(Center),
             row![
-                primary("Fit spectrum", Msg::Fit)
-                    .padding([7, 10])
-                    .width(Fill),
+                primary(
+                    if local {
+                        "Fit near starts"
+                    } else if fitted.is_none()
+                        && self.simulation.edits.is_empty()
+                        && self.simulation.model.is_none()
+                    {
+                        "Fit & assign"
+                    } else {
+                        "Fit spectrum"
+                    },
+                    Msg::Fit
+                )
+                .padding([7, 10])
+                .width(Fill),
                 ghost("Reset", Msg::ResetStart)
             ]
             .spacing(8)
             .align_y(Center),
         ];
         if d.spectrum.axes[0].nucleus == "1H" {
-            controls = controls.push(ghost("Edit model…", Msg::EditModel));
+            if fitted.is_some()
+                && self.simulation.model.is_none()
+                && self.simulation.edits.is_empty()
+                && !system.spins.iter().any(|s| s.pinned)
+            {
+                controls=controls.push(hint(ghost("Search fragment again",Msg::FindFragment),"Start from the drawing and spectrum only. Excludes isolated sites. Undo restores your fit."));
+            }
+            if satellites.is_empty() {
+                controls = controls.push(row![
+                if local {
+                    hint(ghost("Fit full trace",Msg::FitFull),"Use the entire spectrum, including signals outside this model.")
+                }else{
+                    hint(ghost("Fit near starts",Msg::FitNear),"Use ±22 Hz around each starting shift. Keep the starting signs while refining J, shifts and width.")
+                },
+                ghost("Edit model…", Msg::EditModel)
+            ].spacing(3).wrap());
+            } else {
+                controls = controls.push(ghost("Edit model…", Msg::EditModel));
+            }
         }
         let controls = controls.push(note).spacing(8).padding([7, 16]);
         row![

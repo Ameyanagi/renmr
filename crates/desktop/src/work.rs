@@ -137,8 +137,16 @@ impl Document {
             .join(" / ")
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FragmentStatus {
+    Tentative,
+    Ambiguous,
+}
+
 #[derive(Clone, Debug)]
 pub struct Analysis {
+    pub fragment: Option<FragmentStatus>,
+    pub local_error: Option<f64>,
     pub prediction: structure::Prediction,
     pub fit: spin::Fit,
     pub initial: spin::System,
@@ -146,6 +154,57 @@ pub struct Analysis {
     pub checks: Result<case::Candidate>,
 }
 impl Analysis {
+    pub fn local_title(&self) -> &'static str {
+        if self.fit.poor_match {
+            "Poor local match"
+        } else {
+            match self.fragment {
+                Some(FragmentStatus::Ambiguous) => "Ambiguous fragment",
+                Some(FragmentStatus::Tentative) => "Tentative fragment",
+                None => "Local fit only",
+            }
+        }
+    }
+    fn from_fragment(found: spin::FragmentFit, mhz: f64) -> Result<Self> {
+        let mut prediction = found.start;
+        let initial = prediction.system;
+        prediction.system = spin::local_prior(&initial);
+        let note = if let Some(alt) = &found.alternative {
+            let labels = alt
+                .shifts_ppm
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    format!(
+                        "C{}{} {p:.3}",
+                        prediction.atom_ids[i][0],
+                        crate::simulation::spin_suffix(&prediction, i)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            format!(
+                "Another assignment fits similarly ({:.1}% in its windows before satellites). {labels} ppm. Check correlations. J signs assumed.",
+                alt.window_error * 100.
+            )
+        } else {
+            "Tentative fragment. Starts came from the trace. Coupling signs are assumed.".to_owned()
+        };
+        Ok(Self {
+            fragment: Some(if found.alternative.is_some() {
+                FragmentStatus::Ambiguous
+            } else {
+                FragmentStatus::Tentative
+            }),
+            local_error: Some(found.window_error),
+            lines: spin::lines(&found.fit.system, mhz)?,
+            fit: found.fit,
+            initial,
+            prediction,
+            checks: Err(note),
+        })
+    }
+
     pub fn conflict(&self) -> bool {
         self.fit.poor_match || self.checks.as_ref().is_ok_and(|c| c.poor_match)
     }
@@ -434,6 +493,8 @@ impl Rankings {
                         .cloned()
                         .ok_or("Missing candidate evidence")?;
                     let analysis = Analysis {
+                        fragment: None,
+                        local_error: None,
                         lines: spin::lines(&candidate.fit.system, axis.frequency_mhz)?,
                         initial: candidate.prediction.system.clone(),
                         fit: candidate.fit,
@@ -462,8 +523,21 @@ pub enum Work {
     PeakTable(Arc<Vec<renmr::reference::Entry>>),
     Library(Arc<renmr::shiftdb::Search>),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessStep {
+    Phase,
+    Signs,
+    Baseline,
+    ZeroFill,
+    Window,
+    Reference,
+    DirectOffset,
+    IndirectReference,
+}
+
 #[derive(Clone, Debug)]
 pub enum Msg {
+    Auto(ProcessStep),
     Pick(bool),
     Picked(Result<Files>),
     Demo,
@@ -535,6 +609,10 @@ pub enum Msg {
     RemoveCoupling(usize),
     ChoosePartner(Option<usize>),
     AddCoupling(usize, usize),
+    ApplySatellites,
+    TryWeakCoupling,
+    AddSatellite(f64, i8),
+    RemoveSatellite(usize),
     ResetModel,
     Parameter(usize, String),
     Toggle(usize),
@@ -545,6 +623,8 @@ pub enum Msg {
     Undo,
     Input(String),
     Paste,
+    #[cfg(target_arch = "wasm32")]
+    BrowserPaste(Result<String>),
     Pasted(Result<String>),
     Atom(u64),
     Pin(usize),
@@ -552,7 +632,12 @@ pub enum Msg {
     Search,
     Include(usize),
     Candidate(String),
+    FindFragment,
     Fit,
+    FitNear,
+    FitFull,
+    PickModel,
+    ModelFile(Result<Files>),
     Cancel,
     Finished(u64, Result<Work>),
     Export(bool),
@@ -819,7 +904,12 @@ impl Workspace {
             ))),
             _ => None,
         });
-        Subscription::batch([keys, drops])
+        Subscription::batch([
+            keys,
+            drops,
+            #[cfg(target_arch = "wasm32")]
+            platform::pastes().map(Msg::BrowserPaste),
+        ])
     }
     pub fn previous_fit_error(&self) -> Option<f64> {
         let last = self.snapshots.last()?;
@@ -829,6 +919,8 @@ impl Workspace {
         let b = old.analysis.as_ref()?;
         (last.active == self.active
             && Arc::ptr_eq(&d.spectrum, &old.spectrum)
+            && a.local_error.is_none()
+            && b.local_error.is_none()
             && a.fit.evaluations != 0
             && !Arc::ptr_eq(a, b)
             && (a.fit.relative_error - b.fit.relative_error).abs() >= 0.0005)
@@ -1287,6 +1379,7 @@ impl Workspace {
                 let action = match key.as_ref() {
                     Key::Character(k) if mods.command() => match k.to_ascii_lowercase().as_str() {
                         "z" => Msg::Restore,
+                        #[cfg(not(target_arch = "wasm32"))]
                         "v" => Msg::Paste,
                         "s" => Msg::Export(true),
                         "b" => Msg::Panel,
@@ -1791,6 +1884,10 @@ impl Workspace {
                 return self.reveal_row();
             }
             Msg::Tab(t) => {
+                if t == Tab::Process && self.docs[self.active].can_phase_1d {
+                    self.integrate = false;
+                    self.pan = false;
+                }
                 if t == Tab::Edit {
                     self.draft =
                         if self.source.lines().count() == 1 && !self.source.starts_with('{') {
@@ -1825,6 +1922,13 @@ impl Workspace {
                         self.selected = Some(x);
                         self.indirect_selected = Some(y);
                         self.atom = self.linked_site(&self.docs[self.active], x, Some(y));
+                    }
+                    plot::Action::Phase(i, value) => {
+                        let text = corrections::angle(value);
+                        if self.params[i] != text {
+                            return self.update(Msg::Parameter(i, text));
+                        }
+                        return Task::none();
                     }
                     plot::Action::Pivot(p) => return self.update(Msg::PhasePivot(Some(p))),
                     plot::Action::Select(p) => {
@@ -1893,6 +1997,60 @@ impl Workspace {
                 self.simulation.edits.insert(field, value);
                 self.simulation.error = None;
             }
+            Msg::ApplySatellites | Msg::TryWeakCoupling => {
+                let Some(a) = self.docs[self.active].analysis.as_ref() else {
+                    return Task::none();
+                };
+                let Some(review) = &a.fit.local_review else {
+                    return Task::none();
+                };
+                if self.simulation.model.is_some()
+                    || !self.simulation.edits.is_empty()
+                    || self.busy.is_some()
+                {
+                    return Task::none();
+                }
+                let satellites: Vec<_> = a
+                    .fit
+                    .satellites
+                    .iter()
+                    .map(|(pair, _)| pair.clone())
+                    .collect();
+                // Keep identical starts and windows for comparison to the original fit.
+                let mut model = crate::simulation::Model {
+                    prediction: a.prediction.clone(),
+                    start: a.initial.clone(),
+                    local: true,
+                    satellites,
+                };
+                if matches!(msg, Msg::TryWeakCoupling) {
+                    let Some(t) = &review.weak_trial else {
+                        return Task::none();
+                    };
+                    if !t.apply(&mut model.start) {
+                        return Task::none();
+                    }
+                    model
+                        .prediction
+                        .system
+                        .couplings
+                        .clone_from(&model.start.couplings);
+                    model.prediction.warnings.push(format!("Trial coupling between sites {} and {} from a residual screen. Verify independently.",t.a+1,t.b+1));
+                } else {
+                    if review.suggestions.is_empty() {
+                        return Task::none();
+                    }
+                    model.satellites.extend_from_slice(&review.suggestions);
+                    model.prediction.warnings.push("Automatic ¹³C pairs assume a −0.002 ppm midpoint shift. Only the isolated partner calibrates J. Check the offset in Simulation.".into());
+                }
+                // FitNear captures its own draft. Keep the active draft clean so
+                // cancellation and Undo also restore the original suggestions.
+                self.simulation.model = Some(model);
+                self.simulation.editing = false;
+                let task = self.update(Msg::FitNear);
+                self.simulation.model = None;
+                return task;
+            }
             Msg::EditModel => {
                 self.simulation.editing = !self.simulation.editing;
                 self.simulation.partner = None;
@@ -1901,6 +2059,8 @@ impl Workspace {
             Msg::SplitSite(_)
             | Msg::JoinSite(_)
             | Msg::RemoveCoupling(_)
+            | Msg::AddSatellite(_, _)
+            | Msg::RemoveSatellite(_)
             | Msg::AddCoupling(_, _)
             | Msg::ResetModel => {
                 let d = &self.docs[self.active];
@@ -1958,6 +2118,12 @@ impl Workspace {
                     self.phase_preview = None;
                     self.cache.clear();
                 }
+            }
+            Msg::Auto(step) => {
+                if self.tab == Tab::Reference {
+                    let _ = self.update(Msg::Tab(Tab::Process));
+                }
+                self.restore_auto(step);
             }
             Msg::BaselineAnchors(n) => {
                 self.opts.baseline_anchors = n;
@@ -2127,34 +2293,13 @@ impl Workspace {
                 } else if matches!(msg, Msg::Apply(true)) {
                     Document::defaults(&d.raw)
                 } else {
-                    let mut opts = self.opts.clone();
-                    let mut v = [0.; 7];
-                    for (i, s) in self.params.iter().enumerate().skip(2) {
-                        if (i == 3 && s.trim().is_empty()) || (!opts.signed_2d && i > 4) {
-                            continue;
+                    match self.processing_options(d) {
+                        Ok(options) => options,
+                        Err(message) => {
+                            self.status = message.into();
+                            return Task::none();
                         }
-                        let Ok(n) = s.trim().parse::<f64>() else {
-                            self.status = "Enter numeric processing values".into();
-                            return Task::none();
-                        };
-                        v[i] = n;
                     }
-                    let original = self.processing_fields(d);
-                    if d.can_phase_1d || opts.signed_2d {
-                        let Some(phase) = self.draft_phase(d) else {
-                            self.status = "Enter numeric phase angles".into();
-                            return Task::none();
-                        };
-                        [opts.phase0, opts.phase1] = phase;
-                    }
-                    opts.shift_ppm = v[2];
-                    opts.indirect_shift_ppm = v[4];
-                    opts.indirect_phase0 = v[5];
-                    opts.indirect_phase1 = v[6];
-                    if self.params[3] != original[3] {
-                        opts.lb_hz = (!self.params[3].trim().is_empty()).then_some(v[3]);
-                    }
-                    opts
                 };
                 if !undo && options == d.settings {
                     self.phase_preview = None;
@@ -2179,8 +2324,34 @@ impl Workspace {
                 #[cfg(not(target_arch = "wasm32"))]
                 return Task::perform(super::clipboard::paste(), Msg::Pasted);
                 #[cfg(target_arch = "wasm32")]
-                return iced::clipboard::read()
-                    .map(|s| Msg::Pasted(s.ok_or("Paste SMILES directly in the field".into())));
+                return Task::perform(platform::paste(), Msg::Pasted);
+            }
+            #[cfg(target_arch = "wasm32")]
+            Msg::BrowserPaste(text) => {
+                use iced::advanced::widget::{operate, operation::focusable};
+                if self.docs.is_empty() {
+                    return Task::none();
+                }
+                // Browser paste targets the entire canvas. Never treat a paste
+                // into an unrelated field as a replacement for the molecule.
+                return operate(focusable::count()).then(move |count| {
+                    if count.focused.is_none() {
+                        return Task::done(Msg::Pasted(text.clone()));
+                    }
+                    let text = text.clone();
+                    iced::widget::operation::is_focused("structure-input").then(move |focused| {
+                        if !focused {
+                            return Task::none();
+                        }
+                        if let Ok(s) = &text
+                            && s.trim().lines().count() == 1
+                            && !s.trim_start().starts_with('{')
+                        {
+                            return Task::done(Msg::Input(s.trim().into()));
+                        }
+                        Task::done(Msg::Pasted(text.clone()))
+                    })
+                });
             }
             Msg::Candidate(s) => {
                 self.tab = Tab::Structure;
@@ -2278,7 +2449,77 @@ impl Workspace {
                     Rankings::evaluate(&formula, &active, &spectra, &stop).map(Work::Search)
                 });
             }
-            Msg::Fit => {
+            Msg::PickModel => return Task::perform(platform::pick(false), Msg::ModelFile),
+            Msg::ModelFile(Err(e)) => self.status = e,
+            Msg::ModelFile(Ok(mut files)) => {
+                if files.is_empty() || self.docs.is_empty() {
+                    return Task::none();
+                }
+                let d = &self.docs[self.active];
+                if files.len() != 1
+                    || d.spectrum.axes.len() != 1
+                    || d.spectrum.axes[0].nucleus != "1H"
+                {
+                    self.status = "Select one model file for a 1D proton spectrum.".into();
+                    return Task::none();
+                }
+                let (path, bytes) = files.pop().unwrap();
+                let loaded = if !cfg!(target_arch = "wasm32") && bytes.is_empty() {
+                    std::fs::read(path).map_err(|e| e.to_string())
+                } else {
+                    Ok(bytes)
+                }
+                .and_then(|b| crate::simulation::Model::from_file(&b));
+                match loaded {
+                    Err(e) => self.status = e,
+                    Ok((source, model)) => {
+                        self.checkpoint();
+                        self.set_structure(source);
+                        self.docs[self.active].mixture = None;
+                        self.component = None;
+                        self.simulation.model = Some(model);
+                        self.tab = Tab::Structure;
+                        self.closed = false;
+                        self.sheet_hidden = false;
+                        self.sheet = Sheet::Simulation;
+                        self.status="Structure and starting parameters loaded. Check site labels, then choose Fit near starts.".into();
+                    }
+                }
+            }
+            Msg::FindFragment => {
+                let Some(molecule) = self.molecule.clone() else {
+                    return Task::none();
+                };
+                let spectrum = self.docs[self.active].spectrum.clone();
+                if self.busy.is_some()
+                    || !matches!(spectrum.axes.as_slice(), [axis] if axis.nucleus == "1H")
+                {
+                    return Task::none();
+                }
+                // Keep the search independent of model files, manual edits and previous fits.
+                return self.run("Finding proton fragment", move |stop| {
+                    let axis = &spectrum.axes[0];
+                    let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
+                    let y: Vec<_> = spectrum.data.iter().map(|c| c.re).collect();
+                    let found =
+                        spin::find_fragment(&molecule, &ppm, &y, axis.frequency_mhz, || {
+                            stop.load(Ordering::Relaxed)
+                        })?;
+                    Ok(Work::Fit(Arc::new(Analysis::from_fragment(
+                        found,
+                        axis.frequency_mhz,
+                    )?)))
+                });
+            }
+            Msg::Fit | Msg::FitNear | Msg::FitFull => {
+                let automatic = matches!(msg, Msg::Fit)
+                    && self.simulation.edits.is_empty()
+                    && self.simulation.model.is_none();
+                let local = matches!(msg, Msg::FitNear)
+                    || (matches!(msg, Msg::Fit)
+                        && self
+                            .simulation
+                            .prefers_local(self.docs[self.active].analysis.as_deref()));
                 if self.docs[self.active].spectrum.axes.len() != 1 || self.busy.is_some() {
                     return Task::none();
                 }
@@ -2291,12 +2532,57 @@ impl Workspace {
                 let all = self.spectra();
                 let text = self.source.clone();
                 let draft = self.simulation.clone();
+                // All fresh, unedited proton fits use the same library path.
+                // Refinement and imported starts keep their own constraints.
+                if automatic && prior.is_none() && s.axes[0].nucleus == "1H" {
+                    return self.run("Assigning and fitting proton multiplets", move |stop| {
+                        let a = &s.axes[0];
+                        let ppm: Vec<_> = (0..a.points).map(|i| a.ppm(i)).collect();
+                        let y: Vec<_> = s.data.iter().map(|v| v.re).collect();
+                        let analysis =
+                            match spin::assign_protons(&m, &ppm, &y, a.frequency_mhz, || {
+                                stop.load(Ordering::Relaxed)
+                            })? {
+                                spin::ProtonAssignment::Local(found) => {
+                                    Analysis::from_fragment(found, a.frequency_mhz)?
+                                }
+                                spin::ProtonAssignment::Whole { prediction, fit } => Analysis {
+                                    fragment: None,
+                                    local_error: None,
+                                    initial: prediction.system.clone(),
+                                    lines: spin::lines(&fit.system, a.frequency_mhz)?,
+                                    prediction,
+                                    fit,
+                                    checks: case::check(
+                                        &text,
+                                        &all.iter().map(Arc::as_ref).collect::<Vec<_>>(),
+                                    ),
+                                },
+                            };
+                        Ok(Work::Fit(Arc::new(analysis)))
+                    });
+                }
                 return self.run("Fitting quantum spin system", move |stop| {
                     let a = &s.axes[0];
                     let model = draft.model(&m, &a.nucleus, prior.as_deref())?;
-                    let prediction = model.prediction;
+                    let mut prediction = model.prediction;
                     let initial = model.start;
                     let mut fit_prior = prediction.system.clone();
+                    if !local
+                        && prior.as_ref().is_some_and(|a| a.local_error.is_some())
+                        && draft.model.is_none()
+                    {
+                        // Carry split topology and locks over to the full fit,
+                        // without using local ppm constraints as chemical priors.
+                        let empirical = m.predict(&a.nucleus)?;
+                        for (spin, ids) in fit_prior.spins.iter_mut().zip(&prediction.atom_ids) {
+                            if let Some(parent) = empirical.spin_for_atom(ids[0]) {
+                                spin.ppm = empirical.system.spins[parent].ppm;
+                                spin.sigma_ppm = empirical.system.spins[parent].sigma_ppm;
+                            }
+                        }
+                        prediction.system = fit_prior.clone();
+                    }
                     for (s, start) in fit_prior.spins.iter_mut().zip(&initial.spins) {
                         if start.pinned {
                             s.ppm = start.ppm;
@@ -2305,17 +2591,55 @@ impl Workspace {
                     }
                     let ppm: Vec<_> = (0..a.points).map(|i| a.ppm(i)).collect();
                     let y: Vec<_> = s.data.iter().map(|c| c.re).collect();
-                    let fit = spin::fit_from_with_cancel(
-                        &fit_prior,
-                        &initial,
-                        &ppm,
-                        &y,
-                        a.frequency_mhz,
-                        || stop.load(Ordering::Relaxed),
-                    )?;
-                    let checks =
-                        case::check(&text, &all.iter().map(Arc::as_ref).collect::<Vec<_>>());
+                    let fit = if local {
+                        prediction.system = spin::local_prior(&initial);
+                        spin::fit_near_with_satellites(
+                            &initial,
+                            &ppm,
+                            &y,
+                            a.frequency_mhz,
+                            &model.satellites,
+                            || stop.load(Ordering::Relaxed),
+                        )?
+                    } else {
+                        if !model.satellites.is_empty() {
+                            return Err("External satellite pairs require Fit near starts.".into());
+                        }
+                        spin::fit_from_with_cancel(
+                            &fit_prior,
+                            &initial,
+                            &ppm,
+                            &y,
+                            a.frequency_mhz,
+                            || stop.load(Ordering::Relaxed),
+                        )?
+                    };
+                    let local_error = if local {
+                        Some(
+                            spin::local_relative_error(
+                                &initial,
+                                &ppm,
+                                &y,
+                                &fit.residual,
+                                a.frequency_mhz,
+                            )
+                            .ok_or("No signal within the starting windows.")?,
+                        )
+                    } else {
+                        None
+                    };
+                    let checks = if local {
+                        Err("Local refinement does not test whole-structure identity.".into())
+                    } else {
+                        case::check(&text, &all.iter().map(Arc::as_ref).collect::<Vec<_>>())
+                    };
                     Ok(Work::Fit(Arc::new(Analysis {
+                        fragment: if local {
+                            prior.as_ref().and_then(|a| a.fragment)
+                        } else {
+                            None
+                        },
+                        local_error,
                         lines: spin::lines(&fit.system, a.frequency_mhz)?,
                         fit,
                         initial,
@@ -2488,11 +2812,28 @@ impl Workspace {
                         self.hide_simulation = false;
                         self.hide_residual = false;
                         self.simulation = Default::default();
-                        self.sheet = Sheet::Assignments;
+                        self.sheet = if a.local_error.is_some() {
+                            // The mixture overlay would otherwise hide the new local fit.
+                            self.docs[self.active].mixture = None;
+                            self.component = None;
+                            if a.fragment.is_some() {
+                                Sheet::Assignments
+                            } else {
+                                Sheet::Simulation
+                            }
+                        } else {
+                            Sheet::Assignments
+                        };
                         self.sheet_hidden = false;
                         self.tab = Tab::Structure;
                         self.closed = false;
-                        self.status = if a.conflict() {
+                        self.status = if a.fragment==Some(FragmentStatus::Ambiguous){
+                            "Ambiguous fragment. Another assignment fits similarly. Check independent correlations."
+                        }else if a.fragment.is_some(){
+                            "Tentative local assignment. Select a site to inspect its multiplet. Unmodeled signals remain."
+                        }else if a.local_error.is_some() {
+                            "Local fit only. Inspect the residual and check signals outside the fitted windows."
+                        } else if a.conflict() {
                             "Poor match. Review unexplained signal."
                         } else {
                             "Fit complete. Review residual and assignments."
@@ -2568,6 +2909,57 @@ mod tests {
     }
 
     #[test]
+    fn fragment_search_preserves_pending_starts_on_cancel_and_undo() {
+        use crate::SimulationField::Linewidth;
+        let mut w = imported(0.);
+        w.set_structure("ClCC(Br)I".into());
+        let _ = w.update(Msg::EditStart(Linewidth, "8.5".into()));
+        let _ = w.update(Msg::FindFragment);
+        let first = w.job;
+        let stop = w.stop.clone();
+        assert!(w.busy.is_some());
+        let _ = w.update(Msg::Cancel);
+        assert!(stop.load(Ordering::Relaxed));
+        assert_eq!(w.simulation.edits[&Linewidth], "8.5");
+
+        // Stand in for the background search with a split CH₂ and an ambiguous match.
+        let molecule = w.molecule.as_ref().unwrap();
+        let mut model = crate::simulation::Model::predicted(molecule, "1H").unwrap();
+        model.split(0).unwrap();
+        let mut start = model.prediction;
+        start.system = model.start;
+        let ppm: Vec<_> = (0..4096).map(|i| i as f64 / 512.).collect();
+        let y = spin::simulate(&start.system, &ppm, 400.).unwrap();
+        let found = spin::FragmentFit {
+            fit: spin::fit_near_with_cancel(&start.system, &ppm, &y, 400., || false).unwrap(),
+            start,
+            window_error: 0.01,
+            alternative: Some(spin::FragmentAlternative {
+                window_error: 0.02,
+                shifts_ppm: vec![3.52, 5.1, 3.88],
+            }),
+        };
+        let result = Arc::new(Analysis::from_fragment(found, 400.).unwrap());
+        assert_eq!(result.prediction.revision, molecule.revision);
+        assert_eq!(
+            crate::simulation::site_label(&w, &result.prediction, 2),
+            "C2b"
+        );
+        assert!(result.checks.as_ref().unwrap_err().contains("C2b 3.880"));
+        let _ = w.update(Msg::FindFragment);
+        let _ = w.update(Msg::Finished(first, Ok(Work::Fit(result.clone()))));
+        assert!(w.docs[0].analysis.is_none());
+        let _ = w.update(Msg::Finished(w.job, Ok(Work::Fit(result))));
+        assert_eq!(w.sheet, Sheet::Assignments);
+        assert!(w.status.contains("Ambiguous"));
+        assert!(w.simulation.edits.is_empty());
+        assert_eq!(w.docs[0].analysis.as_ref().unwrap().local_error, Some(0.01));
+        let _ = w.update(Msg::Restore);
+        assert!(w.docs[0].analysis.is_none());
+        assert_eq!(w.simulation.edits[&Linewidth], "8.5");
+    }
+
+    #[test]
     fn real_imports_can_preview_baseline_without_changing_applied_quality_or_enabling_phase() {
         let mut w = imported(0.);
         let _ = w.update(Msg::Toggle(0));
@@ -2619,6 +3011,115 @@ mod tests {
             w.phase_preview.as_ref().unwrap()[64],
             doc.spectrum.data[64].re
         );
+    }
+
+    #[test]
+    fn phase_gestures_share_the_manual_draft_and_discard_leaves_data_intact() {
+        let mut w = imported(6.);
+        let original = w.docs[0].spectrum.clone();
+        let _ = w.update(Msg::Pan);
+        let _ = w.update(Msg::Tab(Tab::Process));
+        assert!(!w.pan);
+        let _ = w.update(Msg::Plot(plot::Action::Pivot(7.5)));
+        let _ = w.update(Msg::Parameter(0, "12.25".into()));
+        let pivot = w.phase_preview.as_ref().unwrap()[64];
+        let _ = w.update(Msg::Plot(plot::Action::Phase(1, 80.)));
+        assert_eq!(w.phase_angles(), Some([12.25, 80.]));
+        assert_eq!(w.draft_phase(&w.docs[0]), Some([32.25, 80.]));
+        assert!((w.phase_preview.as_ref().unwrap()[64] - pivot).abs() < 1e-8);
+        let _ = w.update(Msg::DiscardProcessing);
+        assert!(w.phase_preview.is_none());
+        assert!(!w.processing_changed(&w.docs[0]));
+        assert!(Arc::ptr_eq(&w.docs[0].spectrum, &original));
+    }
+
+    #[test]
+    fn auto_steps_only_restore_the_requested_draft() {
+        let mut w = Workspace::default();
+        w.docs.push(example().unwrap());
+        w.select(0);
+        let _ = w.update(Msg::PhasePivot(Some(4.208)));
+        let _ = w.update(Msg::Toggle(0));
+        let _ = w.update(Msg::Parameter(0, "-".into()));
+        let _ = w.update(Msg::BaselineMethod(BaselineMethod::Asls));
+        let _ = w.update(Msg::BaselineAnchors(24));
+        let _ = w.update(Msg::Toggle(1));
+        let _ = w.update(Msg::Toggle(2));
+        let _ = w.update(Msg::Toggle(3));
+        let _ = w.update(Msg::Parameter(2, "0.13".into()));
+        let _ = w.update(Msg::Parameter(3, "1.7".into()));
+        let _ = w.update(Msg::Auto(ProcessStep::Phase));
+        assert!(w.opts.auto_phase && w.phase_preview.is_some());
+        assert_eq!(w.phase_angles(), Some([0., 0.]));
+        assert_eq!(w.phase_pivot, Some(4.208));
+        assert!(!w.opts.baseline);
+        assert_eq!(w.opts.baseline_anchors, 24);
+        assert_eq!(w.opts.baseline_method, BaselineMethod::Asls);
+        let _ = w.update(Msg::Auto(ProcessStep::Baseline));
+        assert!(w.opts.baseline);
+        assert_eq!(w.opts.baseline_anchors, 48);
+        assert_eq!(w.opts.baseline_method, BaselineMethod::Robust);
+        assert_eq!(w.params[2], "0.13");
+        assert_eq!(w.params[3], "1.7");
+        assert!(!w.opts.auto_reference);
+        let _ = w.update(Msg::Auto(ProcessStep::DirectOffset));
+        assert!(!w.opts.auto_reference);
+        assert_eq!(w.params[2], "0");
+        let _ = w.update(Msg::Parameter(2, "0.09".into()));
+        let _ = w.update(Msg::Tab(Tab::Reference));
+        let _ = w.update(Msg::Auto(ProcessStep::Reference));
+        assert_eq!(w.tab, Tab::Process);
+        assert!(w.opts.auto_reference);
+        assert_eq!(w.params[2], "0");
+        assert_eq!(w.params[3], "1.7");
+        let _ = w.update(Msg::Auto(ProcessStep::Window));
+        assert_eq!(w.params[3], "0.15");
+        assert_eq!(w.opts.zero_fill, 1);
+        let _ = w.update(Msg::Auto(ProcessStep::ZeroFill));
+        assert!(!w.processing_changed(&w.docs[0]));
+        assert!(w.phase_preview.is_none() && w.docs[0].history.is_empty());
+    }
+
+    #[test]
+    fn auto_window_removes_an_applied_override_and_preserves_manual_phase() {
+        let mut w = Workspace::default();
+        let original = example().unwrap();
+        let settings = Options {
+            lb_hz: Some(1.7),
+            auto_phase: false,
+            phase0: 15.,
+            ..original.settings
+        };
+        w.docs
+            .push(Document::new(original.name, original.raw, settings).unwrap());
+        w.select(0);
+        let _ = w.update(Msg::Auto(ProcessStep::Window));
+        assert!(w.processing_changed(&w.docs[0]));
+        let draft = w.processing_options(&w.docs[0]).unwrap();
+        assert_eq!(draft.lb_hz, None);
+        assert_eq!(draft.phase0, 15.);
+        assert!(!draft.auto_phase);
+        let _ = w.update(Msg::Parameter(3, "0.45".into()));
+        assert_eq!(w.processing_options(&w.docs[0]).unwrap().lb_hz, Some(0.45));
+        let _ = w.update(Msg::DiscardProcessing);
+        assert_eq!(w.params[3], "1.7");
+    }
+
+    #[test]
+    fn auto_on_imports_enables_only_available_corrections() {
+        let mut w = imported(0.);
+        let _ = w.update(Msg::Auto(ProcessStep::Phase));
+        assert!(!w.opts.auto_phase);
+        let _ = w.update(Msg::Auto(ProcessStep::Baseline));
+        assert!(w.opts.baseline && w.opts.reprocess_1d && !w.opts.auto_phase);
+        let mut w = imported(6.);
+        let _ = w.update(Msg::Toggle(5));
+        let _ = w.update(Msg::Auto(ProcessStep::Phase));
+        assert!(w.opts.auto_phase && w.opts.reprocess_1d && !w.opts.baseline);
+        assert_eq!(w.opts.mixed_sign, Some(true));
+        let _ = w.update(Msg::Auto(ProcessStep::Signs));
+        assert_eq!(w.opts.mixed_sign, None);
+        assert_eq!(w.processing_options(&w.docs[0]).unwrap().phase0, 0.);
     }
 
     #[test]
@@ -2684,6 +3185,15 @@ mod tests {
         let _ = w.update(Msg::Estimate2D);
         let _ = w.update(Msg::Toggle(4));
         assert!(!w.opts.signed_2d && !w.opts.auto_phase_2d);
+        let _ = w.update(Msg::Parameter(2, "0.03".into()));
+        let _ = w.update(Msg::Parameter(4, "-0.08".into()));
+        let _ = w.update(Msg::Parameter(6, "81".into()));
+        let _ = w.update(Msg::Auto(ProcessStep::Phase));
+        assert!(w.opts.signed_2d && w.opts.auto_phase_2d);
+        assert!([0, 1, 5, 6].iter().all(|&i| w.params[i] == "0"));
+        let _ = w.update(Msg::Auto(ProcessStep::IndirectReference));
+        assert_eq!(w.params[2], "0.03");
+        assert_eq!(w.params[4], "0");
     }
 
     #[test]

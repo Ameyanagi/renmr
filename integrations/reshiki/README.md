@@ -2,6 +2,14 @@
 
 This opt-in patch adds a **ReNMR** button to ReShiki’s native command bar and **Open ReNMR** to the command palette. All ReNMR interfaces use ReShiki’s Rust model crate for molecular drawings. The integrated app uses the host checkout’s copy of the crate. Cargo fetches the pinned revision for standalone and browser builds.
 
+## Copy a molecule into standalone ReNMR
+
+1. In ReShiki, double-click an atom to select the whole molecule. Use **Copy** (⌘C or Ctrl+C). Copying only part of the drawing transfers that fragment.
+2. In desktop ReNMR, open the spectrum and choose **Structure → Paste** or press ⌘V or Ctrl+V outside a text field. Native paste prefers the drawing data, including atom IDs and available geometry.
+3. To revise the structure, edit it in ReShiki and copy it again. The standalone app receives a snapshot each time. If you want to move between the editor and the spectrum in one window, use the integrated build below.
+
+For the browser, use **Copy as → SMILES** or **MOL** in ReShiki. Paste the text over the workspace. If the browser blocks the **Paste** button, use ⌘V or Ctrl+V. Pasting a SMILES string into the structure entry field leaves it available to edit before choosing **Use structure**.
+
 ## Build a separate macOS application
 
 With a sibling ReShiki checkout, Rust, the ReShiki native build prerequisites and Python 3.11 or later, run `scripts/build-reshiki-macos.sh` from the ReNMR root. An alternate ReShiki path can be passed as the first argument. The optional second argument selects a host commit. The script archives the same revision as the Cargo dependency by default (`590f0618d`), applies the patch in a temporary directory and builds `target/release/ReShiki-NMR.app`. Neither source edits nor lockfile changes are made in the original ReShiki checkout. This application has a separate bundle identifier and leaves file associations to the regular editor. It uses a local ad hoc signature and omits the optional xTB engine.

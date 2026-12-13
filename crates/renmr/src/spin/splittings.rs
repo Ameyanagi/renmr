@@ -1,0 +1,212 @@
+//! First-order starting magnitudes for couplings to individual spin-½ nuclei.
+//! The exact fit determines the assignment and evaluates the spectrum.
+
+/// A first-order multiplet contains every subset sum of |J| above its
+/// lowest line. Adding one neighbour at a time traces a path through just
+/// degree + 1 peaks. Enumerate these paths, including ones that skip
+/// unrelated peaks, then check the full pattern against the picked lines.
+#[derive(Clone, Default)]
+pub(super) struct Pattern {
+    pub guesses: Vec<Vec<f64>>,
+    pub similarity: f64,
+}
+
+pub(super) fn proposals(peaks: &[(f64, f64)], mhz: f64, degree: usize, width: f64) -> Pattern {
+    if !(1..=3).contains(&degree) || peaks.len() <= degree {
+        return Pattern::default();
+    }
+    let n = 1 << degree;
+    let mut peaks = peaks.to_vec();
+    peaks.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    // At most eight expected lines. Keep room for contaminants, but
+    // bound the path search and cap the leverage of a single tall peak.
+    peaks.truncate(16);
+    let cap = 2. * peaks[(n / 2 - 1).max(1)].1;
+    for (ppm, height) in &mut peaks {
+        *ppm *= mhz;
+        *height = height.min(cap);
+    }
+    peaks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let pattern = |start: f64, js: &[f64]| {
+        let mut lines = [0.; 8];
+        lines[0] = start;
+        for (k, &j) in js.iter().enumerate() {
+            let bit = 1 << k;
+            for i in 0..bit {
+                lines[i + bit] = lines[i] + j;
+            }
+        }
+
+        lines
+    };
+
+    let mut ranked = Vec::new();
+    let mut consider = |start: f64, mut gaps: [f64; 3]| {
+        let js = &mut gaps[..degree];
+        let lines = &mut pattern(start, js)[..n];
+        // Average over all copies of each splitting. Several lines can
+        // share a maximum when similar couplings merge. The +/- columns
+        // for the different neighbours are orthogonal, so the least
+        // squares estimates are simply differences of group means.
+        for x in lines.iter_mut() {
+            let mut distance = width;
+            let mut nearest = *x;
+            for &(p, _) in &peaks {
+                let d = (p - *x).abs();
+                if d < distance {
+                    distance = d;
+                    nearest = p;
+                }
+            }
+            *x = nearest;
+        }
+        let center = lines.iter().sum::<f64>() / n as f64;
+        for (k, j) in js.iter_mut().enumerate() {
+            let half = 1 << k;
+            *j = lines
+                .chunks_exact(2 * half)
+                .flat_map(|pair| pair[half..].iter().zip(&pair[..half]))
+                .map(|(b, a)| b - a)
+                .sum::<f64>()
+                / (n / 2) as f64;
+        }
+        js.sort_unstable_by(f64::total_cmp);
+        if js[0] <= 0. {
+            return;
+        }
+        let lines = &pattern(center - js.iter().sum::<f64>() / 2., js)[..n];
+
+        // The overlap of two equal-width Lorentzians is a Lorentzian
+        // with twice the width. Normalize by the template norm so that
+        // a pile of coincident lines doesn't dominate. The data norm is
+        // constant across proposals.
+        let overlap = |d: f64| 1. / (1. + (d / width).powi(2));
+        let mut dot = 0.;
+        let mut norm = n as f64;
+        for (i, &x) in lines.iter().enumerate() {
+            for &(p, height) in &peaks {
+                dot += height * overlap(p - x);
+            }
+            for y in &lines[..i] {
+                norm += 2. * overlap(x - y);
+            }
+        }
+        ranked.push((dot / norm.sqrt(), gaps));
+    };
+
+    for (i, &(a, _)) in peaks.iter().enumerate() {
+        for (j, &(b, _)) in peaks.iter().enumerate().skip(i + 1) {
+            if degree == 1 {
+                consider(a, [b - a, 0., 0.]);
+                continue;
+            }
+            for (k, &(c, _)) in peaks.iter().enumerate().skip(j + 1) {
+                if degree == 2 {
+                    consider(a, [b - a, c - b, 0.]);
+                    continue;
+                }
+                for &(d, _) in &peaks[k + 1..] {
+                    consider(a, [b - a, c - b, d - c]);
+                }
+            }
+        }
+    }
+    ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    // The same overlap kernel on the observed peaks normalizes the
+    // score across regions with different absolute intensity.
+    let norm: f64 = peaks
+        .iter()
+        .map(|&(x, a)| {
+            peaks
+                .iter()
+                .map(|&(y, b)| a * b / (1. + ((x - y) / width).powi(2)))
+                .sum::<f64>()
+        })
+        .sum();
+    let similarity = ranked.first().map_or(0., |pair| pair.0 / norm.sqrt());
+    let mut result: Vec<Vec<f64>> = Vec::new();
+    for (_, gaps) in ranked {
+        let js = &gaps[..degree];
+        if result.iter().any(|old| {
+            old.iter()
+                .zip(js)
+                .all(|(a, b)| (a - b).abs() < 0.25 * width)
+        }) {
+            continue;
+        }
+        result.push(js.to_vec());
+        if result.len() == 5 {
+            break;
+        }
+    }
+    Pattern {
+        guesses: result,
+        similarity,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(lines: &[(f64, f64)], expected: &[f64]) {
+        let peaks: Vec<_> = lines
+            .iter()
+            .rev()
+            .map(|&(hz, h)| (3. + hz / 400., h))
+            .collect();
+        let guesses = proposals(&peaks, 400., expected.len(), 0.8).guesses;
+        assert!((1..=5).contains(&guesses.len()));
+        assert_eq!(guesses[0].len(), expected.len());
+        assert!(
+            guesses[0]
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 0.1),
+            "{guesses:?}"
+        );
+    }
+
+    #[test]
+    fn doublet_with_roofing() {
+        check(&[(0., 1.3), (4.3, 0.7), (9., 0.1)], &[4.3]);
+    }
+
+    #[test]
+    fn nearly_equal_splittings_and_uneven_heights() {
+        check(
+            &[(0., 0.7), (5.5, 1.), (6.4, 1.1), (11.9, 1.3), (14.3, 0.3)],
+            &[5.5, 6.4],
+        );
+    }
+
+    #[test]
+    fn merged_lines() {
+        check(&[(0., 1.), (6., 2.), (12., 1.)], &[6., 6.]);
+        check(&[(0., 1.), (6., 3.), (12., 3.), (18., 1.)], &[6., 6., 6.]);
+        check(
+            &[(0., 1.), (2., 1.), (6., 2.), (8., 2.), (12., 1.), (14., 1.)],
+            &[2., 6., 6.],
+        );
+    }
+
+    #[test]
+    fn interleaved_and_perturbed_lines_with_contaminants() {
+        check(
+            &[
+                (-3., 0.4),
+                (0., 0.72),
+                (2.1, 1.2),
+                (4.9, 0.9),
+                (6., 0.95),
+                (7., 1.1),
+                (7.95, 1.25),
+                (11.1, 0.96),
+                (13., 1.05),
+                (17., 0.2),
+            ],
+            &[2., 5., 6.],
+        );
+    }
+}

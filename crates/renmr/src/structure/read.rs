@@ -395,7 +395,8 @@ fn smiles_atom(chars: &mut Chars<'_>, id: u64) -> Result<(Atom, bool)> {
     if matches!(
         (letter, chars.peek()),
         ('C', Some('l')) | ('B', Some('r')) | ('S', Some('i'))
-    ) {
+    ) || (bracket && letter == 'R' && chars.peek() == Some(&'u'))
+    {
         element.push(chars.next().unwrap());
     }
     let mut a = Atom {

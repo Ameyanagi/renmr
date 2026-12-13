@@ -59,3 +59,32 @@ export function listen(send) {
     document.removeEventListener("drop", drop);
   };
 }
+
+export async function readClipboard() {
+  return navigator.clipboard.readText();
+}
+
+export function listenPaste(send) {
+  function workspace(event) {
+    return event.target === document.body || event.target.tagName === "CANVAS";
+  }
+  function keydown(event) {
+    if (workspace(event) && (event.ctrlKey || event.metaKey) &&
+        !event.altKey && event.key.toLowerCase() === "v") {
+      // winit cancels keydown on its canvas, suppressing the browser's paste.
+      // Leave the default action intact so the paste event supplies the text.
+      event.stopPropagation();
+    }
+  }
+  function paste(event) {
+    if (!workspace(event)) return;
+    event.preventDefault();
+    send(Promise.resolve(event.clipboardData?.getData("text/plain") ?? ""));
+  }
+  document.addEventListener("keydown", keydown, {capture: true});
+  document.addEventListener("paste", paste);
+  return () => {
+    document.removeEventListener("keydown", keydown, {capture: true});
+    document.removeEventListener("paste", paste);
+  };
+}

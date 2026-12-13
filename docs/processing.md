@@ -17,7 +17,36 @@ Start with the complex acquisition whenever possible. ReNMR corrects supported d
 
 **Applied signal** summarizes the current result. A strong solvent can dominate peak S/N. Inspect weak signals locally even when this number is large. Review warnings help locate issues and cannot certify sample purity.
 
+## Return one step to Auto
+
+Open **Process** and look for the **A inside a circular arrow**. Blue means you can restore that step. Gray means the automatic setting is already selected. Hover for the exact action. Review the changes, then choose **Apply changes** or **Discard**. **Apply all defaults** resets the entire processing chain immediately.
+
+| Auto control | What changes |
+| --- | --- |
+| Automatic phase | Re-estimate both angles and clear their offsets. Keep the pivot. A real-only import cannot be phased. |
+| Signed 2D spectrum | Enable signed reconstruction and estimate F2 and F1 together on supported raw quadrature data. Verify polarity. |
+| Mixed signs | Use the experiment metadata to decide whether to preserve both signs. |
+| Baseline correction | Enable correction and restore default flexibility. In 1D this also selects Robust. |
+| Zero fill | Restore 2× zero filling. |
+| Line broadening | Use the default exponential window of 0.15 Hz for ¹H, 1 Hz for ¹³C or 0 Hz additional broadening for 2D. |
+| Automatic TMS reference | Clear the direct offset and run the TMS check for eligible ¹H data in CDCl₃. |
+| Shift offset | Clear only the indicated axis offset. The TMS setting stays as selected. |
+
+The Auto controls in the results table act immediately. They restore the 2% cross-peak threshold or return a manually selected integral reference to automatic selection at 1 H.
+
 ## Repair the phase
+
+Open **Process** (B) on a complex 1D spectrum. The **Zoom** tool supports both navigation and manual phase adjustment. Start the drag in the direction you want. If you switched to **Pan** or **Integrate**, press Z first.
+
+| Gesture on the spectrum | Result |
+| --- | --- |
+| Shift-click | Place the pivot, snapping to a nearby displayed peak |
+| Left-drag vertically | Change zero order across the spectrum |
+| Right-drag vertically or Shift + vertical left-drag | Change first order while holding the phase at the pivot fixed |
+| Hold Alt or Option before dragging | Reduce the adjustment to one tenth of its usual rate |
+| Drag horizontally with the left or right button | Zoom or pan, respectively |
+
+Drag upward to increase the angle and downward to decrease it. The degree fields and sliders edit the same preview. For exact values, type in the fields.
 
 1. Select an isolated line and choose **Use peak**, or Shift-click the spectrum. The pivot marks the frequency that stays fixed as first order changes.
 2. Adjust zero order until the line has symmetric wings. Inspect a second line far from the pivot and adjust first order.

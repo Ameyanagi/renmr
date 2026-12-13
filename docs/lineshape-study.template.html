@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ReNMR · Testing peak shape on ethyl acetoacetate</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0; color:var(--foreground,#232936);font:13px/1.45 var(--font-sans,system-ui);font-variant-numeric:tabular-nums}
+main{max-width:800px;margin:auto;--quiet:color-mix(in srgb,currentColor 72%,transparent);--line:var(--border,#d9dfea);--blue:color-mix(in srgb,var(--chart-1,#275ed9) 78%,var(--foreground,#18233a))}
+header,nav,.legend,.axis{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px}
+header,.axis{justify-content:space-between}
+header{border-bottom:1px solid var(--line);padding-bottom:6px}
+nav{gap:3px}
+button{color:inherit;background:none;font:inherit;border:0;border-radius:6px;padding:5px 8px;cursor:pointer}
+button:hover{background:var(--secondary,#edf1f7)}
+button[aria-pressed=true]{background:color-mix(in srgb,var(--blue) 10%,transparent);color:var(--blue);font-weight:600}
+.legend{padding:8px 0 0;font-size:12px}
+.legend span:before{content:"";display:inline-block;width:16px;border-top:2px solid currentColor;margin-right:5px;vertical-align:middle}
+#model{color:var(--blue)}
+#model:before{border-top-style:dashed}
+svg{display:block;width:100%;height:203px}
+small,.axis,footer{font-size:12px;color:var(--quiet)}
+.axis{padding:6px 7px 4px;border-top:1px solid var(--line)}
+#scores button{display:grid;width:100%;grid-template-columns:minmax(150px,42%) 1fr 55px;align-items:center;gap:7px;font-size:12px;text-align:left;line-height:1.25;padding:6px 7px}
+#scores i,#scores b{display:block;border-radius:3px;height:6px}
+#scores i{background:var(--line)}
+#scores b{background:color-mix(in srgb,currentColor 60%,transparent)}
+#scores button[aria-pressed=true] b{background:var(--blue)}
+#scores strong{font-weight:600;text-align:right}
+footer{padding-top:9px}
+a{color:inherit}
+</style>
+<main>
+<header>
+<div><strong>Ethyl acetoacetate</strong> &nbsp;<small>¹H · 499.84 MHz</small></div>
+<nav id="sites" aria-label="Choose the region"></nav>
+</header>
+<div class="legend"><span>Measured</span><span id="model"></span><small id="note"></small></div>
+<svg id="plot" role="img" aria-label="Measured spectrum and selected fitted curve"></svg>
+<div class="axis"><span>Choose a model</span><span id="scoreLabel"></span></div>
+<div id="scores"></div>
+<footer>Bars show the relative error on omitted lines, lower is better. The overlay uses the fit to all four windows. The shaded edges fall outside the ±20 Hz used for fitting. Shifts and J came from the full recording. The second ethyl pattern is exploratory. <a href="https://doi.org/10.13018/BMSE000944">BMRB data</a></footer>
+</main>
+<script>
+const {source,results}=__STUDY__;
+const el=id=>document.getElementById(id);
+let site=0, trial=2;
+function controls(parent, labels, picked, change) {
+  labels.forEach((label,i)=>{
+    const button=document.createElement("button");
+    button.innerHTML=label;
+    button.setAttribute("aria-pressed",picked===i);
+    button.onclick=()=>{change(i);draw();parent.children[i].focus({preventScroll:true})};
+    parent.appendChild(button);
+  });
+}
+function draw(){
+  const g=source.groups[site], samples=g.samples;
+  const index=source.groups.slice(0,site).reduce((sum,a)=>sum+a.samples.length,0);
+  const fit=results[trial], max=Math.max(...samples.map(s=>s[1]));
+  el("model").textContent=fit.name;
+  el("note").textContent=g.ppm.toFixed(4)+" ppm";
+  const plot=el("plot"), w=plot.clientWidth;
+  const px=hz=>9+(w-18)*(25-hz)/50;
+  const path=values=>values.map((v,i)=>(i?"L":"M")+px(samples[i][0]).toFixed(2)+" "+(172-142*v/max).toFixed(2)).join(" ");
+  let s="";
+  for(const start of [25,-20]){
+    s+='<rect x="'+px(start)+'" width="'+(w-18)/10+'" y="8" height="167" fill="currentColor" opacity=".055"/>';
+  }
+  for(const hz of [20,10,0,-10,-20]){
+    const x=px(hz);
+    s+='<path d="M'+x+' 8V180" stroke="currentColor" opacity=".12"/><text font-size="11" fill="currentColor" text-anchor="middle" x="'+x+'" y="196">'+(g.ppm+hz/source.frequency).toFixed(3)+'</text>';
+  }
+  s+='<path d="'+path(samples.map(a=>a[1]))+'" stroke="currentColor" stroke-width="1.8" fill="none"/>';
+  s+='<path d="'+path(fit.fitted.slice(index,index+samples.length))+'" stroke="var(--blue)" stroke-width="1.9" stroke-dasharray="5 3" fill="none"/>';
+  plot.innerHTML=s;
+  el("sites").replaceChildren();
+  controls(el("sites"),["C1 triplet","C3 quartet"],site/2,i=>site=i*2);
+  el("scoreLabel").textContent="Held-out "+(site===0?"triplet":"quartet")+" error";
+  el("scores").replaceChildren();
+  controls(el("scores"),results.map(r=>{
+    const score=r.scores[site===0?"C1_held":"C3_held"];
+    return "<span>"+r.name+'</span><i><b style="width:'+score*4+'%"></b></i><strong>'+score.toFixed(2)+'%</strong>';
+  }),trial,i=>trial=i);
+}
+draw();window.addEventListener("resize",draw);
+</script>
+</html>

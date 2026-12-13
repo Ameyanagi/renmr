@@ -224,6 +224,54 @@ fn abx_with_negative_geminal_coupling() {
 }
 
 #[test]
+fn resolve_relative_signs_without_claiming_an_absolute_sign() {
+    let truth = system(
+        &[(2.90, 1), (2.96, 1), (3.015, 1)],
+        &[(0, 1, 8.2), (1, 2, -11.4), (0, 2, 5.3)],
+    );
+    let mhz = 400.;
+    let ppm: Vec<_> = (0..=1600).map(|i| 3.2 - i as f64 * 0.00025).collect();
+    let observed = spin::simulate(&truth, &ppm, mhz).unwrap();
+    let mut reversed = truth.clone();
+    for j in &mut reversed.couplings {
+        j.hz = -j.hz;
+    }
+    let mirror = spin::simulate(&reversed, &ppm, mhz).unwrap();
+    assert!(
+        observed
+            .iter()
+            .zip(mirror)
+            .all(|(a, b)| (a - b).abs() < 1e-9)
+    );
+
+    // Fix the first sign as a convention. Use identical magnitude priors
+    // in every branch, narrow enough that the bounds exclude zero.
+    for (second, third) in [(1., 1.), (1., -1.), (-1., 1.), (-1., -1.)] {
+        let mut prior = truth.clone();
+        prior.linewidth_hz = 1.1;
+        for (j, guess) in prior
+            .couplings
+            .iter_mut()
+            .zip([8., second * 11.6, third * 5.1])
+        {
+            j.hz = guess;
+            j.sigma_hz = 1.;
+        }
+        let fit = spin::fit(&prior, &ppm, &observed, mhz).unwrap();
+        if second < 0. && third > 0. {
+            check_parameters(&fit, &truth, mhz);
+            assert!(fit.relative_error < 0.02);
+        } else {
+            assert!(
+                fit.relative_error > 0.05,
+                "{second}, {third}: {}",
+                fit.relative_error
+            );
+        }
+    }
+}
+
+#[test]
 fn low_field_para_disubstituted_aromatic_aa_prime_bb_prime() {
     // H2,H6,H3,H5. Each pair shares a shift but has distinct ortho and
     // para couplings to the other pair. The two within-pair J are meta.

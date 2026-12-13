@@ -76,7 +76,8 @@ impl Prediction {
 }
 
 /// Paste a ReShiki clipboard string, native JSON document, MDL V2000
-/// molecule, or small organic SMILES. Drawing coordinates use y down.
+/// molecule, or small organic SMILES. Explicit Ru supplies connectivity
+/// only. Drawing coordinates use y down.
 pub fn parse(text: &str) -> Result<Molecule> {
     let mut m = parse_unlaid(text)?;
     if m.atoms.iter().all(|a| a.xy == [0.; 2]) {
@@ -113,11 +114,17 @@ pub fn parse_unlaid(text: &str) -> Result<Molecule> {
 
 type Neighbors = Vec<Vec<(usize, u8)>>;
 impl Molecule {
-    fn neighbors(&self) -> Neighbors {
+    // A ligand sees its bond to Ru for valence and substitution, but
+    // ring and shift analysis must never traverse Ru to another ligand.
+    fn ligand_neighbors(&self) -> Neighbors {
         let mut graph = vec![vec![]; self.atoms.len()];
         for &Bond { a, b, order, .. } in &self.bonds {
-            graph[a].push((b, order));
-            graph[b].push((a, order));
+            if self.atoms[a].element != "Ru" {
+                graph[a].push((b, order));
+            }
+            if self.atoms[b].element != "Ru" {
+                graph[b].push((a, order));
+            }
         }
         graph
     }
@@ -144,11 +151,22 @@ impl Molecule {
                 self.atoms[b].aromatic = true;
             }
         }
-        let graph = self.neighbors();
+        let graph = self.ligand_neighbors();
+        let mut has_ru = false;
         for (i, atom) in self.atoms.iter_mut().enumerate() {
             let q = atom.charge as i32;
             if q.abs() > 3 {
                 return Err(format!("Unsupported charge at {}{}", atom.element, atom.id));
+            }
+            if atom.hydrogens > 6 {
+                return Err(format!("Invalid valence at {}{}", atom.element, atom.id));
+            }
+            if atom.element == "Ru" {
+                if atom.aromatic {
+                    return Err("Aromatic Ru bonds are unsupported".into());
+                }
+                has_ru = true;
+                continue;
             }
             let mut valence = match atom.element.as_str() {
                 "H" | "F" | "Cl" | "Br" | "I" => 1 + q,
@@ -176,9 +194,12 @@ impl Molecule {
             if !fixed[i] && atom.element != "H" {
                 atom.hydrogens = (valence - used).max(0) as usize;
             }
-            if atom.hydrogens > 6 || used + atom.hydrogens as i32 > valence {
+            if used + atom.hydrogens as i32 > valence {
                 return Err(format!("Invalid valence at {}{}", atom.element, atom.id));
             }
+        }
+        if has_ru {
+            self.warnings.push("Ru provides connectivity only. Ru–H signals, metal couplings and metal-induced shifts are omitted. Check ligand hydrogen counts and shifts.".into());
         }
 
         // Drawn benzene and pyridine rings often use alternating orders.

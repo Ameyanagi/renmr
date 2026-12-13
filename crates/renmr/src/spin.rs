@@ -1,9 +1,20 @@
-//! Isotropic, liquid-state spin-½ spectra and whole-trace refinement.
+//! Isotropic, liquid-state spin-½ spectra and whole-trace or local refinement.
 //! Frequencies are positive offsets in Hz from 0 ppm. A single, common
 //! Lorentzian full width at half maximum is fitted to an absorptive trace.
 
 use crate::Result;
+use std::ops::Range;
 
+mod detect;
+mod fragment;
+mod regions;
+mod splittings;
+pub use detect::{LocalReview, WeakTrial};
+pub use fragment::{
+    FragmentAlternative, FragmentFit, ProtonAssignment, assign_protons, find_fragment,
+};
+mod satellites;
+pub use satellites::{SatellitePair, satellite_trace};
 mod mixture;
 mod quantum;
 pub use mixture::{Contribution, Evidence, LibraryFit, MixtureFit, fit_library, fit_mixture};
@@ -54,7 +65,13 @@ pub struct Line {
 #[derive(Clone, Debug)]
 pub struct Fit {
     pub system: System,
+    /// Combined spin-system trace and any external satellite contributions.
     pub simulated: Vec<f64>,
+    /// Parent inputs and final |JCH| in Hz, in input order.
+    pub satellites: Vec<(SatellitePair, f64)>,
+    /// External satellite contribution in measured units, empty when disabled.
+    pub satellite_signal: Vec<f64>,
+    pub local_review: Option<LocalReview>,
     /// Measured minus simulated, including unassigned peaks.
     pub residual: Vec<f64>,
     pub scale: f64,
@@ -398,6 +415,7 @@ struct Trace<'a> {
     coordinates: Vec<Coordinate>,
     mhz: f64,
     grid: Grid,
+    windows: Vec<Range<usize>>,
     data: Vec<f64>,
     blank: f64,
     peaks: Vec<usize>,
@@ -406,6 +424,14 @@ struct Trace<'a> {
 }
 
 impl Trace<'_> {
+    // The full grid is retained for rendering, seeding and diagnostics.
+    // Project the scale, loss and joint derivatives on exactly the same samples.
+    fn samples(&self) -> impl Iterator<Item = (&f64, &f64)> {
+        self.windows
+            .iter()
+            .flat_map(|r| self.model[r.clone()].iter().zip(&self.data[r.clone()]))
+    }
+
     // Match translated first-order templates against the remaining signal.
     // Each resolved line may anchor the template; no experimental multiplet
     // boundaries, pattern labels or pre-assigned peaks are needed.
@@ -512,7 +538,7 @@ impl Trace<'_> {
         let mut scale = 0.0;
         for iter in 0..3 {
             let (mut xy, mut xx) = (0.0, 0.0);
-            for (&x, &y) in self.model.iter().zip(&self.data) {
+            for (&x, &y) in self.samples() {
                 if x == 0.0 {
                     continue;
                 }
@@ -530,9 +556,7 @@ impl Trace<'_> {
             }
         }
         let error = self
-            .model
-            .iter()
-            .zip(&self.data)
+            .samples()
             .map(|(&x, &y)| loss(y - x * scale))
             .sum::<f64>()
             / self.blank;
@@ -553,7 +577,7 @@ impl Trace<'_> {
         // Coordinate pattern search at successively finer physical scales.
         // Couplings are shared edges, so both sides move together.
         for factor in [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125] {
-            // Dense systems exceed the joint solver limit. Repeat a sweep when
+            // In dense systems repeat a sweep when
             // moving one coordinate changes the optimum of its neighbors.
             let passes = if self.coordinates.len() > 12 { 3 } else { 1 };
             for _ in 0..passes {
@@ -593,18 +617,22 @@ impl Trace<'_> {
         cancelled: &impl Fn() -> bool,
     ) -> Result<Option<f64>> {
         let n = self.coordinates.len();
-        if n > 12 || self.grid.hz > system.linewidth_hz {
+        // A five-proton fragment can have 16 coordinates. Allow the
+        // joint step for small sampled windows even on long recordings.
+        if n > 32
+            || (n > 12 && self.windows.iter().map(Range::len).sum::<usize>() > 16384)
+            || self.grid.hz > system.linewidth_hz
+        {
             return Ok(None);
         }
         let mut improved = None;
         for _ in 0..4 {
             let (best, scale) = self.evaluate(system)?;
-            let predicted: Vec<_> = self.model.iter().map(|x| x * scale).collect();
+            let predicted: Vec<_> = self.samples().map(|(x, _)| x * scale).collect();
             let residual: Vec<_> = self
-                .data
-                .iter()
+                .samples()
                 .zip(&predicted)
-                .map(|(y, x)| y - x)
+                .map(|((_, y), x)| y - x)
                 .collect();
             let weights: Vec<_> = residual
                 .iter()
@@ -622,10 +650,9 @@ impl Trace<'_> {
                     .assign(&mut trial, c.parameter.value(system) + delta);
                 let (_, scale) = self.evaluate(&trial)?;
                 let column: Vec<_> = self
-                    .model
-                    .iter()
+                    .samples()
                     .zip(&predicted)
-                    .map(|(x, base)| (x * scale - base) / delta)
+                    .map(|((x, _), base)| (x * scale - base) / delta)
                     .collect();
                 columns.push(column);
             }
@@ -686,6 +713,111 @@ pub fn fit_with_cancel(
     fit_from_with_cancel(system, system, ppm, measured, mhz, cancelled)
 }
 
+/// Half-width of each fixed window around a supplied starting shift.
+pub const LOCAL_WINDOW_HZ: f64 = 22.;
+
+/// Priors used by [`fit_near_with_cancel`]. Pinned shifts and zero-uncertainty
+/// parameters stay locked. At 3.5 standard deviations a J can move by at most
+/// 98% of its starting magnitude, preserving its sign. A zero J stays zero.
+pub fn local_prior(initial: &System) -> System {
+    let mut prior = initial.clone();
+    for s in prior.spins.iter_mut().filter(|s| free(s)) {
+        s.sigma_ppm = 0.004;
+    }
+    for j in prior.couplings.iter_mut().filter(|j| j.sigma_hz > 0.) {
+        j.sigma_hz = 0.6_f64.min(0.28 * j.hz.abs());
+    }
+    prior
+}
+
+fn local_windows(initial: &System, ppm: &[f64], mhz: f64) -> Result<Vec<Range<usize>>> {
+    let (&first, &last) = ppm.first().zip(ppm.last()).ok_or("Empty ppm grid")?;
+    let mut windows: Vec<Range<usize>> = Vec::new();
+    for (i, s) in initial.spins.iter().enumerate() {
+        if !(first.min(last)..=first.max(last)).contains(&s.ppm) {
+            return Err(format!(
+                "Starting shift for site {} is outside the ppm grid",
+                i + 1
+            ));
+        }
+        let direction = if first < last { 1. } else { -1. };
+        let offset = |x: f64| (x - s.ppm) * direction * mhz;
+        let start = ppm.partition_point(|&x| offset(x) < -LOCAL_WINDOW_HZ);
+        let end = ppm.partition_point(|&x| offset(x) <= LOCAL_WINDOW_HZ);
+        if start == end {
+            return Err(format!("No samples near starting shift for site {}", i + 1));
+        }
+        windows.push(start..end);
+    }
+    windows.sort_unstable_by_key(|r| r.start);
+    windows.dedup_by(|next, prev| {
+        if next.start > prev.end {
+            return false;
+        }
+        prev.end = prev.end.max(next.end);
+        true
+    });
+    Ok(windows)
+}
+
+/// Relative L2 residual over the union of the fixed windows used by
+/// [`fit_near_with_cancel`]. Pass the starting system, before refinement.
+/// Returns None for incompatible data, uncovered starts or zero local power.
+pub fn local_relative_error(
+    initial: &System,
+    ppm: &[f64],
+    measured: &[f64],
+    residual: &[f64],
+    mhz: f64,
+) -> Option<f64> {
+    if measured.len() != ppm.len() || residual.len() != ppm.len() || !(mhz.is_finite() && mhz > 0.)
+    {
+        return None;
+    }
+    Grid::new(ppm, mhz).ok()?;
+    let (mut error, mut power) = (0., 0.);
+    for i in local_windows(initial, ppm, mhz).ok()?.into_iter().flatten() {
+        error += residual[i].powi(2);
+        power += measured[i].powi(2);
+    }
+    (power > 0. && power.is_finite() && error.is_finite()).then(|| (error / power).sqrt())
+}
+
+/// Refine an assigned system with [`local_prior`] in the union of ±22 Hz
+/// windows fixed at the supplied shifts. The score and amplitude use these
+/// windows. Simulation, residual, relative error and unexplained peaks still
+/// cover the whole trace. Starting signs are inputs to this fit.
+pub fn fit_near_with_cancel(
+    initial: &System,
+    ppm: &[f64],
+    measured: &[f64],
+    mhz: f64,
+    cancelled: impl Fn() -> bool,
+) -> Result<Fit> {
+    fit_near_with_satellites(initial, ppm, measured, mhz, &[], cancelled)
+}
+
+/// Local spin refinement with known external singlets. Estimate the satellite
+/// contribution independently of the spin system, before refining it. The fit
+/// and residual are returned on the original, unmodified measurement scale.
+pub fn fit_near_with_satellites(
+    initial: &System,
+    ppm: &[f64],
+    measured: &[f64],
+    mhz: f64,
+    pairs: &[SatellitePair],
+    cancelled: impl Fn() -> bool,
+) -> Result<Fit> {
+    validate(initial, mhz)?;
+    let prior = local_prior(initial);
+    let mut fit = fit_trace(&prior, &prior, ppm, measured, mhz, Some(pairs), &cancelled)?;
+    let trial = detect::check_edges(initial, ppm, measured, mhz, pairs, &fit, cancelled)?;
+    if let Some(review) = &mut fit.local_review {
+        review.weak_trial = trial;
+    }
+    Ok(fit)
+}
+
 /// Fit from an explicit starting point. The prior system supplies the spin
 /// topology, fixed parameters, uncertainties and centers for the penalties.
 /// Initial values change only the first start, which is always refined when edited.
@@ -698,6 +830,19 @@ pub fn fit_from_with_cancel(
     cancelled: impl Fn() -> bool,
 ) -> Result<Fit> {
     validate(system, mhz)?;
+    fit_trace(system, initial, ppm, measured, mhz, None, cancelled)
+}
+
+fn fit_trace(
+    system: &System,
+    initial: &System,
+    ppm: &[f64],
+    measured: &[f64],
+    mhz: f64,
+    local_pairs: Option<&[SatellitePair]>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Fit> {
+    let local = local_pairs.is_some();
     if !system
         .spins
         .iter()
@@ -730,19 +875,66 @@ pub fn fit_from_with_cancel(
         validate(&start, mhz)?;
     }
     let grid = Grid::new(ppm, mhz)?;
-    let max = measured.iter().copied().fold(0.0_f64, f64::max);
-    if measured.len() != ppm.len() || max <= 0.0 || measured.iter().any(|y| !y.is_finite()) {
+    let full_max = measured.iter().copied().fold(0.0_f64, f64::max);
+    if measured.len() != ppm.len()
+        || (!local && full_max <= 0.0)
+        || measured.iter().any(|y| !y.is_finite())
+    {
         return Err("Expected a finite absorptive trace matching the ppm grid".into());
     }
     if cancelled() {
         return Err("Fit cancelled".into());
     }
-    let data: Vec<_> = measured.iter().map(|&y| y / max).collect();
-    let mut peaks: Vec<_> = (1..data.len() - 1)
-        .filter(|&i| data[i] > 0.005 && data[i] > data[i - 1] && data[i] >= data[i + 1])
-        .collect();
-    peaks.sort_unstable_by(|&a, &b| data[b].total_cmp(&data[a]));
-    peaks.truncate(256);
+    let windows = if local {
+        local_windows(initial, ppm, mhz)?
+    } else {
+        std::iter::once(0..ppm.len()).collect()
+    };
+    let pairs = local_pairs.unwrap_or_default();
+    let (satellite_signal, calibrated) = if pairs.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        // Keep both calibration regions independent of the target spectrum.
+        for pair in pairs {
+            for site in &initial.spins {
+                let distance = (site.ppm - pair.parent_ppm) * mhz;
+                let margin = LOCAL_WINDOW_HZ + satellites::RADIUS_HZ;
+                if distance.abs() <= margin {
+                    return Err("Choose a satellite parent outside the spin fit windows.".into());
+                }
+                let outer = pair.isotope_shift_hz + f64::from(pair.isolated_side) * pair.j_hz / 2.;
+                if pair.refine_hz > 0. && (distance - outer).abs() <= margin + pair.refine_hz / 2. {
+                    return Err("Calibration satellite overlaps a fit window. Choose the other side or set range to 0 Hz.".into());
+                }
+            }
+        }
+        satellites::calibrated_trace(pairs, &grid, measured)?
+    };
+    let clean = |i: usize| measured[i] - satellite_signal.get(i).copied().unwrap_or(0.);
+    let max = if local {
+        windows
+            .iter()
+            .flat_map(|r| r.clone().map(clean))
+            .fold(0.0_f64, f64::max)
+    } else {
+        full_max
+    };
+    if max <= 0. {
+        return Err("No positive signal in the local fit windows".into());
+    }
+    let mut data = vec![0.; ppm.len()];
+    for i in windows.iter().cloned().flatten() {
+        data[i] = clean(i) / max;
+    }
+    let find_peaks = |data: &[f64], threshold: f64| {
+        let mut peaks: Vec<_> = (1..data.len() - 1)
+            .filter(|&i| data[i] > threshold && data[i] > data[i - 1] && data[i] >= data[i + 1])
+            .collect();
+        peaks.sort_unstable_by(|&a, &b| data[b].total_cmp(&data[a]));
+        peaks.truncate(256);
+        peaks
+    };
+    let peaks = find_peaks(&data, 0.005);
     let blank = data.iter().copied().map(loss).sum();
     let mut coordinates = vec![];
     let penalty = 0.025 / system.spins.len() as f64;
@@ -779,6 +971,7 @@ pub fn fit_from_with_cancel(
         quantum: Hamiltonian::new(system, true)?,
         mhz,
         grid,
+        windows,
         data,
         peaks,
         blank,
@@ -831,7 +1024,10 @@ pub fn fit_from_with_cancel(
     let (system, _) = finalists.pop().unwrap();
     let (score, unit_scale) = trace.evaluate(&system)?;
     let scale = unit_scale * max;
-    let simulated: Vec<_> = trace.model.iter().map(|&x| scale * x).collect();
+    let mut simulated: Vec<_> = trace.model.iter().map(|&x| scale * x).collect();
+    for (total, extra) in simulated.iter_mut().zip(&satellite_signal) {
+        *total += extra;
+    }
     let residual: Vec<_> = measured
         .iter()
         .zip(&simulated)
@@ -845,12 +1041,20 @@ pub fn fit_from_with_cancel(
     for l in trace.quantum.lines(&system, mhz)? {
         totals[l.spin] += l.intensity;
         let x = trace.grid.index(l.ppm).round();
-        if x >= 0.0 && x < ppm.len() as f64 && simulated[x as usize] > 0.0 {
+        if x >= 0.0 && x < ppm.len() as f64 {
             let i = x as usize;
-            support[l.spin] += l.intensity * (measured[i] / simulated[i]).clamp(0.0, 1.0);
+            let signal = scale * trace.model[i];
+            if signal > 0. {
+                support[l.spin] += l.intensity * (clean(i) / signal).clamp(0.0, 1.0);
+            }
         }
     }
     let mut warnings = vec![];
+    if local {
+        warnings.push(format!(
+            "Local fit within ±{LOCAL_WINDOW_HZ} Hz of starting shifts. Signed J priors preserve the supplied signs."
+        ));
+    }
     if finalists.iter().any(|(alternative, other_score)| {
         (other_score - score).abs() < CLOSE_SCORE
             && alternative
@@ -899,8 +1103,13 @@ pub fn fit_from_with_cancel(
     // Leave solvent and reference signals in the residual. The caller can
     // annotate likely origins using acquisition metadata unavailable here.
     let mut unexplained_ppm: Vec<f64> = Vec::new();
-    for &i in &trace.peaks {
-        if residual[i] > 0.008 * max
+    let observed = if local {
+        find_peaks(measured, 0.005 * full_max)
+    } else {
+        trace.peaks
+    };
+    for i in observed {
+        if residual[i] > 0.008 * full_max
             && residual[i] > measured[i] * 0.5
             && unexplained_ppm
                 .iter()
@@ -938,7 +1147,22 @@ pub fn fit_from_with_cancel(
         }
     }
     let site_error = (power > 0.).then(|| (error / power).sqrt());
+    let satellites: Vec<_> = pairs.iter().cloned().zip(calibrated).collect();
+    let local_review = local.then(|| {
+        detect::review(
+            &trace.grid,
+            &trace.windows,
+            &system.spins,
+            measured,
+            &satellite_signal,
+            &residual,
+            &satellites,
+        )
+    });
     Ok(Fit {
+        local_review,
+        satellites,
+        satellite_signal,
         system,
         simulated,
         residual,
@@ -1195,6 +1419,144 @@ mod tests {
         assert!(!f.poor_match);
         let bad = pair((0.4, 3), (2.0, 2), 7.0);
         assert!(fit(&bad, &ppm, &data, 500.0).unwrap().poor_match);
+    }
+
+    #[test]
+    fn local_fit_refines_signed_abx_and_retains_the_full_residual() {
+        let mut truth = pair((1., 1), (1.018, 1), -12.);
+        truth.spins.push(Spin {
+            ppm: 1.24,
+            ..truth.spins[0].clone()
+        });
+        for (a, hz) in [(0, 6.4), (1, -0.35)] {
+            truth.couplings.push(Coupling {
+                a,
+                b: 2,
+                hz,
+                sigma_hz: 4.,
+            });
+        }
+        truth.linewidth_hz = 1.3;
+        let ppm: Vec<_> = (0..=1800).map(|i| 1.35 - i as f64 / 4000.).collect();
+        let mut y = simulate(&truth, &ppm, 500.).unwrap();
+        let mut start = truth.clone();
+        start.spins[0].pinned = true;
+        start.spins[1].ppm -= 0.0005;
+        start.spins[2].ppm += 0.0007;
+        start.couplings[0].hz = -11.8;
+        start.couplings[1].hz = 6.6;
+        start.linewidth_hz = 1.;
+        let clean = fit_near_with_cancel(&start, &ppm, &y, 500., || false).unwrap();
+        // Dominant unrelated peak between the two disjoint regions.
+        y[900] += 100.;
+        let f = fit_near_with_cancel(&start, &ppm, &y, 500., || false).unwrap();
+        assert_eq!(f.score, clean.score);
+        assert_eq!(f.simulated, clean.simulated);
+        assert_eq!(f.unexplained_ppm[0], ppm[900]);
+        assert_eq!(f.residual[900], y[900] - f.simulated[900]);
+        assert!(f.relative_error > 0.99);
+        let local = local_relative_error(&start, &ppm, &y, &f.residual, 500.).unwrap();
+        assert!(local < 0.02, "{local} {:?}", f.system);
+        assert_eq!(f.system.spins[0].ppm, 1.);
+        assert_eq!(f.system.spins[1].sigma_ppm, 0.004);
+        assert_eq!(f.system.couplings[0].sigma_hz, 0.6);
+        assert_eq!(f.system.couplings[2].sigma_hz, 0.28 * 0.35);
+        for (actual, expected) in f.system.couplings.iter().zip(&truth.couplings) {
+            assert!((actual.hz - expected.hz).abs() < 0.1, "{actual:?}");
+        }
+        assert!((f.system.linewidth_hz - truth.linewidth_hz).abs() < 0.03);
+        assert!(f.warnings.iter().any(|w| w.contains("Signed J")));
+    }
+
+    #[test]
+    fn local_fit_excludes_simulated_wings_from_loss_and_scale() {
+        // Large splitting puts some strong lines beyond the fitting windows.
+        let mut start = pair((1., 1), (1.25, 1), -42.);
+        start.couplings[0].sigma_hz = 0.;
+        start.spins[1].sigma_ppm = 0.;
+        let ppm: Vec<_> = (0..=2048).map(|i| 0.875 + i as f64 / 4096.).collect();
+        let y: Vec<_> = simulate(&start, &ppm, 512.)
+            .unwrap()
+            .iter()
+            .map(|x| 3. * x)
+            .collect();
+        let f = fit_near_with_cancel(&start, &ppm, &y, 512., || false).unwrap();
+        assert!(f.score < 1e-20);
+        assert!((f.scale - 3.).abs() < 1e-10);
+        assert!(f.relative_error < 1e-10);
+        assert_eq!(f.system.couplings[0].sigma_hz, 0.);
+        assert_eq!(f.system.spins[1].sigma_ppm, 0.);
+    }
+
+    #[test]
+    fn local_fit_counts_the_satellite_once_and_keeps_calibration_outside() {
+        let ppm: Vec<_> = (0..4096).map(|i| 2.5 - i as f64 / 4096.).collect();
+        let system = pair((2.125, 1), (2.36, 1), 6.);
+        let ring = simulate(&system, &ppm, 512.).unwrap();
+        let mut data = ring.clone();
+        for (v, x) in data.iter_mut().zip(&ppm) {
+            let shape = |p: f64| (-((x - p) * 512.).powi(2)).exp();
+            *v += 50. * shape(2.) + 0.25 * (shape(1.875) + shape(2.125));
+        }
+        let mut parent = SatellitePair {
+            parent_ppm: 2.,
+            j_hz: 127.,
+            isotope_shift_hz: 0.,
+            abundance: 1. / 101.,
+            refine_hz: 2.,
+            isolated_side: -1,
+        };
+        let run = |p: &SatellitePair| {
+            fit_near_with_satellites(&system, &ppm, &data, 512., std::slice::from_ref(p), || {
+                false
+            })
+        };
+        let f = run(&parent).unwrap();
+        assert!((f.satellites[0].1 - 128.).abs() < 0.03);
+        assert!(f.site_error.unwrap() < 0.01);
+        assert!((f.satellite_signal[1536] - 0.25).abs() < 0.001);
+        for (i, &y) in data.iter().enumerate() {
+            assert!((f.residual[i] + f.simulated[i] - y).abs() < 1e-10);
+        }
+        parent.isolated_side = 1;
+        assert!(run(&parent).unwrap_err().contains("overlaps"));
+        parent.refine_hz = 0.;
+        assert_eq!(run(&parent).unwrap().satellites[0].1, 127.);
+    }
+
+    #[test]
+    fn local_windows_count_overlaps_once_and_require_covered_starts_and_signal() {
+        let start = pair((1., 1), (1.125, 1), 7.);
+        let ppm: Vec<_> = (-32..=64).map(|i| 1. + i as f64 / 256.).collect();
+        let mut y = vec![0.; ppm.len()];
+        y[0] = 10.;
+        assert!(
+            fit_near_with_cancel(&start, &ppm, &y, 256., || false)
+                .unwrap_err()
+                .contains("No positive signal")
+        );
+        assert_eq!(local_relative_error(&start, &ppm, &y, &y, 256.), None);
+        // ±22 Hz around centers 32 samples apart. Only one overlapping point
+        // has a residual and both outer boundary samples have signal.
+        y[10] = 3.;
+        y[48] = 4.;
+        y[86] = 12.;
+        let mut residual = vec![0.; ppm.len()];
+        residual[48] = 4.;
+        assert_eq!(
+            local_relative_error(&start, &ppm, &y, &residual, 256.),
+            Some(4. / 13.)
+        );
+        assert!(
+            fit_near_with_cancel(&start, &ppm[..60], &y[..60], 256., || false)
+                .unwrap_err()
+                .contains("site 2")
+        );
+        assert!(
+            fit_near_with_cancel(&start, &ppm, &y, 256., || true)
+                .unwrap_err()
+                .contains("cancelled")
+        );
     }
 
     #[test]

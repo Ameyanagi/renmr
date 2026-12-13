@@ -522,13 +522,9 @@ fn text_report(
             }
         }
         if !d.raw.processed {
-            let lb = p.lb_hz.unwrap_or(if s.axes.len() == 2 {
-                0.
-            } else if s.axes[0].nucleus == "13C" {
-                1.
-            } else {
-                0.15
-            });
+            let lb = p
+                .lb_hz
+                .unwrap_or_else(|| renmr::process::default_broadening(&d.raw));
             write!(
                 out,
                 "   LB {lb} Hz{}   Zero fill {}×",
@@ -660,7 +656,14 @@ fn text_report(
                 writeln!(out, "Input   {source}").unwrap();
             }
         }
-        out.push_str("Model   Isotropic spin-½ Hamiltonian with full scalar coupling, including second-order effects.\nFit   Multistart whole-trace optimization with a shared Lorentzian linewidth.\n");
+        out.push_str("Model   Isotropic spin-½ Hamiltonian with full scalar coupling, including second-order effects.\n");
+        if let Some(error) = a.local_error {
+            writeln!(out,"Fit   Local refinement with a shared Lorentzian linewidth. Residual within ±22 Hz of initial shifts {:.2}% (overlaps counted once). Whole-trace residual includes unmodeled signals. No identity test.",100.*error).unwrap();
+        } else {
+            out.push_str(
+                "Fit   Multistart whole-trace optimization with a shared Lorentzian linewidth.\n",
+            );
+        }
         writeln!(out, "Initial linewidth {:.4} Hz", a.initial.linewidth_hz).unwrap();
         out.push_str("Loss is dimensionless robust error relative to a blank model plus prior penalties. Lower values favor a fit on the same data.\n");
         writeln!(out,"Fit loss {:.5}   Full-trace residual {:.2}%   Linewidth {:.3} Hz   Scale {:.6e}   {} evaluations",
@@ -671,7 +674,32 @@ fn text_report(
         out.push_str(
             "Assignments are provisional. Other structures may explain the observations.\n",
         );
-        out.push_str("Observed intensity is the fraction of predicted intensity supported by the measured trace. σ is the prior width. Start is one initial model of a multistart fit.\n");
+        out.push_str("Observed intensity is the fraction of predicted intensity supported by the measured trace. σ is the prior width. Start gives the input to the final refinement.\n");
+        if let Some(r) = &fit.local_review {
+            if let Some(t) = &r.weak_trial {
+                writeln!(out,"Unapplied trial · sites {}–{} · start {:+.2} Hz · fitted {:+.3} Hz · starting-window residual {:.2}% on the same data. Sign relative to the starting model. Verify independently.",t.a+1,t.b+1,t.start_hz,t.fitted_hz,100.*t.window_error).unwrap();
+            }
+            for p in &r.suggestions {
+                writeln!(out,"Possible ¹³C satellite pair from {:.5} ppm, |¹JCH| {:.2} Hz, assumed midpoint offset {:+.2} Hz (−0.002 ppm, not applied).",p.parent_ppm,p.j_hz,p.isotope_shift_hz).unwrap();
+            }
+            for (kind, list) in [
+                ("Extra intensity", &r.extra_ppm),
+                ("Overlap or height mismatch", &r.overlap_ppm),
+            ] {
+                for v in list {
+                    writeln!(
+                        out,
+                        "{kind} near {v:.5} ppm (local residual, identity unknown)."
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        for (pair, j) in &fit.satellites {
+            writeln!(out,"External ¹³C satellites · parent {:.6} ppm · abundance {:.3}% · midpoint offset {:+.3} Hz · |¹JCH| {:.3} ± {:.3} Hz search → {:.3} Hz · calibration side {}. Simulation includes both satellites, excludes the external parent.",
+                pair.parent_ppm,100.*pair.abundance, pair.isotope_shift_hz,pair.j_hz,pair.refine_hz,j,
+                if pair.refine_hz == 0. { "none (fixed)" } else if pair.isolated_side > 0 { "higher ppm" } else { "lower ppm" }).unwrap();
+        }
         out.push_str("Local residual is the relative L2 error within ±20 Hz of a site. Overlap can contribute.\n");
         out.push_str("\nSite\tAtom IDs (parent first)\tCount\tPrior (ppm)\tStart (ppm)\tσ (ppm)\tFit (ppm)\tObserved intensity\tLocal residual\tPinned\n");
         let site = |i: usize| {
@@ -920,6 +948,8 @@ mod tests {
         fit.support[2] = 0.8;
         fit.support[b] = 0.8;
         d.analysis = Some(Arc::new(Analysis {
+            fragment: None,
+            local_error: None,
             initial: model.start,
             prediction: model.prediction,
             lines: spin::lines(&fit.system, axis.frequency_mhz).unwrap(),
@@ -953,6 +983,8 @@ mod tests {
             .unwrap();
         let fit = spin::fit(&prediction.system, &ppm, &measured, axis.frequency_mhz).unwrap();
         d.analysis = Some(Arc::new(Analysis {
+            fragment: None,
+            local_error: None,
             initial: prediction.system.clone(),
             lines: spin::lines(&fit.system, axis.frequency_mhz).unwrap(),
             prediction,

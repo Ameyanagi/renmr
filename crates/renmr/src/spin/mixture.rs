@@ -550,6 +550,10 @@ fn joint(grid: &Grid, profiles: &mut [Profile], residual: &mut Vec<f64>) {
 #[derive(Debug, Clone)]
 pub struct LibraryFit {
     pub names: Vec<String>,
+    /// Untranslated library systems, including the fixed, signed couplings.
+    pub systems: Vec<System>,
+    /// Labels within each reference. Defaults to one-based site numbers.
+    pub site_labels: Vec<Vec<String>>,
     /// Up to five separated residual extrema (ppm, signed % of measured maximum).
     pub differences: Vec<(f64, f64)>,
     pub max_shift_ppm: f64,
@@ -562,6 +566,7 @@ pub fn fit_library(input: impl std::io::Read, spectrum: &crate::Dataset) -> Resu
     #[derive(serde::Deserialize)]
     struct Reference {
         name: String,
+        labels: Option<Vec<String>>,
         sites: Vec<(f64, usize)>,
         #[serde(rename = "J")]
         couplings: Vec<(usize, usize, f64)>,
@@ -579,12 +584,27 @@ pub fn fit_library(input: impl std::io::Read, spectrum: &crate::Dataset) -> Resu
     let data: Library = serde_json::from_reader(input)
         .map_err(|e| format!("Expected a JSON spin library with sites and J values. {e}"))?;
     let mut names = Vec::new();
+    let mut site_labels = Vec::new();
     let mut systems = Vec::new();
     for r in data.library {
         let name = r.name.trim().to_owned();
         if name.is_empty() || names.contains(&name) {
             return Err("Give every reference a distinct, nonempty name".into());
         }
+        let labels = r
+            .labels
+            .unwrap_or_else(|| (1..=r.sites.len()).map(|i| i.to_string()).collect());
+        let mut seen = std::collections::HashSet::new();
+        if labels.len() != r.sites.len()
+            || labels
+                .iter()
+                .any(|label| label.trim().is_empty() || !seen.insert(label.trim()))
+        {
+            return Err(format!(
+                "{name} needs one distinct, nonempty label per spin site."
+            ));
+        }
+        site_labels.push(labels);
         names.push(name);
         systems.push(System {
             spins: r
@@ -639,6 +659,8 @@ pub fn fit_library(input: impl std::io::Read, spectrum: &crate::Dataset) -> Resu
     }
     Ok(LibraryFit {
         names,
+        systems,
+        site_labels,
         differences,
         max_shift_ppm: data.max_shift_ppm,
         fit,

@@ -22,7 +22,7 @@ impl Molecule {
         {
             return Err("Supply finite, nonnegative conformer weights with positive total".into());
         }
-        let graph = self.neighbors();
+        let graph = self.ligand_neighbors();
         let mut warnings = self.warnings.clone();
         let mut spins = vec![];
         let mut atom_ids = vec![];
@@ -31,7 +31,7 @@ impl Molecule {
         for (i, atom) in self.atoms.iter().enumerate() {
             let mut ids = vec![atom.id];
             let count = if proton {
-                if atom.element == "H" {
+                if matches!(atom.element.as_str(), "H" | "Ru") {
                     continue;
                 }
                 ids.extend(graph[i].iter().filter_map(|&(j, _)| {

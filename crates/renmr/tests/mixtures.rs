@@ -143,6 +143,25 @@ fn local_spin_library_applies_the_supplied_shift_bound_and_signed_j() {
     let run = |v: &serde_json::Value, d: &Dataset| spin::fit_library(v.to_string().as_bytes(), d);
     let result = run(&reference, &d).unwrap();
     assert_eq!(result.names, ["ABX"]);
+    assert_eq!(result.site_labels[0], ["1", "2", "3"]);
+    reference["library"][0]["labels"] = serde_json::json!(["Ha", "Hb", "Hx"]);
+    let labeled = run(&reference, &d).unwrap();
+    assert_eq!(labeled.site_labels[0], ["Ha", "Hb", "Hx"]);
+    assert_eq!(labeled.fit.simulated, result.fit.simulated);
+    for (actual, expected) in labeled.systems[0].couplings.iter().zip(&model.couplings) {
+        assert_eq!(actual.hz, expected.hz);
+    }
+    for invalid in [
+        serde_json::json!(["Ha"]),
+        serde_json::json!(["Ha", "Ha", "Hx"]),
+    ] {
+        reference["library"][0]["labels"] = invalid;
+        assert!(run(&reference, &d).is_err());
+    }
+    reference["library"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("labels");
     assert!(result.fit.relative_error < 1e-6);
     assert_eq!(result.fit.components[0].shift_ppm, 0.);
     d.processed = false;

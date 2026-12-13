@@ -135,6 +135,16 @@ fn tool<'a>(i: Icon, v: &str, m: Msg, on: bool) -> iced::widget::Button<'a, Msg>
     }
     button(contents).padding([7, 8]).style(flat(on)).on_press(m)
 }
+fn auto_icon<'a>(action: Msg, automatic: bool, tip: impl Into<String>) -> El<'a> {
+    let color = if automatic { MUTED } else { BLUE };
+    hint(
+        button(icon(Icon::Auto, color, 17.))
+            .padding(5)
+            .style(flat(false))
+            .on_press_maybe((!automatic).then_some(action)),
+        tip,
+    )
+}
 fn primary<'a>(label: &str, action: Msg) -> iced::widget::Button<'a, Msg> {
     button(txt(label, 13., WHITE).font(MED).align_x(Center).width(Fill))
         .style(|_, s| button::Style {
@@ -364,6 +374,8 @@ impl Workspace {
             };
             let w = size.width - side;
             let mut work = column![self.toolbar(d, w), hair()];
+            let phase_mode =
+                self.tab == Tab::Process && !self.closed && d.can_phase_1d && !self.background;
             let preview = self
                 .phase_preview
                 .as_deref()
@@ -382,7 +394,10 @@ impl Workspace {
                         .as_ref()
                         .map(|a| (&a.fit.simulated, &a.fit.residual))
                 });
-            if d.difference.is_some()
+            // Reserve the legend while phasing so the first preview does not
+            // move or recreate the canvas under an active drag.
+            if phase_mode
+                || d.difference.is_some()
                 || self.overlay.is_some()
                 || traces.is_some()
                 || preview.is_some()
@@ -509,6 +524,18 @@ impl Workspace {
                         layers = layers.push(gap()).push(compare);
                     }
                 }
+                if phase_mode
+                    && !self.pan
+                    && !self.integrate
+                    && traces.is_none()
+                    && preview.is_none()
+                    && w > 585.
+                    && self.overlay.is_none()
+                {
+                    layers = layers.push(gap()).push(sub(
+                        "Shift-click to set pivot    ·    Drag vertically to phase",
+                    ));
+                }
                 work = work.push(container(layers).padding([2, 20]));
             }
             let s = &d.spectrum;
@@ -578,11 +605,12 @@ impl Workspace {
                 regions: &d.regions,
                 integral_scale: d.integral_scale(),
                 selected: self.focus(),
-                pivot: (self.tab == Tab::Process
-                    && !self.closed
-                    && d.can_phase_1d
-                    && !self.background)
-                    .then_some(self.phase_pivot.unwrap_or(s.axes[0].center_ppm)),
+                pivot: phase_mode.then_some(self.phase_pivot.unwrap_or(s.axes[0].center_ppm)),
+                phase_angles: if phase_mode {
+                    self.phase_angles()
+                } else {
+                    None
+                },
                 indirect_selected: self.indirect_selected,
                 cache: &self.cache,
                 view: d.view,
@@ -630,6 +658,8 @@ impl Workspace {
                 "Drag across a signal to integrate   ·   Esc to finish"
             } else if self.pan {
                 "Drag to pan   ·   Esc to zoom"
+            } else if phase_mode {
+                "Vertical drag    ·    Left = zero order    ·    Right = first order    ·    Alt / ⌥ for fine control"
             } else {
                 "Drag to zoom    ·    Scroll to zoom    ·    Alt / ⌥ scroll for gain"
             };

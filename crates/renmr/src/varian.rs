@@ -227,6 +227,15 @@ pub fn read(fid: &[u8], procpar: &str) -> Result<Dataset> {
         });
     }
 
+    // A single scale leaves all within-experiment intensity ratios intact.
+    // Keep the stored units. Scaling each increment differently would change
+    // the indirect spectrum and needs an explicit correction.
+    let scale = i16::from_be_bytes([fid[32], fid[33]]);
+    if scale != 0 {
+        dataset.warnings.push(format!(
+            "VNMR block scale {scale} is constant. Intensities are in stored units. Check scaling before comparing amplitudes across experiments."
+        ));
+    }
     dataset.data.reserve(rows * (np / 2));
     for block in fid[32..].chunks_exact(block_bytes) {
         let flags = u16::from_be_bytes([block[2], block[3]]);
@@ -235,8 +244,8 @@ pub fn read(fid: &[u8], procpar: &str) -> Result<Dataset> {
         {
             return Err("Invalid or inconsistent VNMR block status".into());
         }
-        if block[..2] != [0, 0] {
-            return Err("Scaled VNMR blocks are unsupported".into());
+        if i16::from_be_bytes([block[0], block[1]]) != scale {
+            return Err("VNMR blocks with different scales are unsupported".into());
         }
         let sample = |s: &[u8]| -> f64 {
             if status & FLOAT != 0 {
@@ -321,6 +330,31 @@ rfl 1 1 1e6 0 0 4 1 0 1 64
         fid[35] = flags;
         fid.extend_from_slice(bytes);
         fid
+    }
+
+    #[test]
+    fn constant_block_scale_keeps_stored_values_and_warns() {
+        let mut fid = single_block(
+            0x45,
+            &[0, 0, 0, 5, 255, 255, 255, 254, 0, 0, 0, 6, 0, 0, 0, 9],
+        );
+        fid[32..34].copy_from_slice(&(-4i16).to_be_bytes());
+        let dataset = read(&fid, PARAMS).unwrap();
+        assert_eq!(dataset.data, [C::new(5., -2.), C::new(6., 9.)]);
+        assert!(dataset.warnings.iter().any(|w| w.contains("scale -4")));
+
+        fid[3] = 2;
+        fid.extend_from_within(32..);
+        let params = format!(
+            "{PARAMS}\nni 7 1 32 0 1 2 1 0 1 64\n1 2\n0\nsw1 1 1 1e6 0 0 2 1 0 1 64\n1 5000\n0"
+        );
+        assert_eq!(read(&fid, &params).unwrap().data.len(), 4);
+        fid[76..78].copy_from_slice(&0i16.to_be_bytes());
+        assert!(
+            read(&fid, &params)
+                .unwrap_err()
+                .contains("different scales")
+        );
     }
 
     #[test]

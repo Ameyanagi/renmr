@@ -145,13 +145,9 @@ impl Workspace {
             sub("→"),
             num(format!(
                 "{:.2} Hz window",
-                d.settings.lb_hz.unwrap_or(if two {
-                    0.
-                } else if axis.nucleus == "13C" {
-                    1.
-                } else {
-                    0.15
-                })
+                d.settings
+                    .lb_hz
+                    .unwrap_or_else(|| renmr::process::default_broadening(&d.raw))
             )),
             sub("→"),
             num(format!("FFT {} pts", d.spectrum.axes[0].points))

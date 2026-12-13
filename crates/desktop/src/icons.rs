@@ -17,6 +17,7 @@ pub enum Icon {
     Expand,
     Undo,
     Back,
+    Auto,
     Adjust,
     Label,
     Side,
@@ -147,6 +148,23 @@ impl<M> canvas::Program<M> for IconArt {
                 lines(&[(4., 9.), (14., 9.)]);
                 lines(&[(7., 6.), (4., 9.), (7., 12.)]);
                 lines(&[(11., 6.), (14., 9.), (11., 12.)])
+            }
+            Auto => {
+                // An A inside a return arrow, distinct from history Undo.
+                lines(&[(6.1, 12.3), (9., 5.6), (11.9, 12.3)]);
+                lines(&[(7.2, 10.), (10.8, 10.)]);
+                lines(&[(1.4, 2.2), (1.4, 6.2), (5.2, 6.2)]);
+                frame.stroke(
+                    &Path::new(|b| {
+                        b.arc(canvas::path::Arc {
+                            center: Point::new(9., 9.),
+                            radius: 7.55,
+                            start_angle: iced::Radians(-2.70),
+                            end_angle: iced::Radians(3.04),
+                        });
+                    }),
+                    stroke,
+                );
             }
             Undo => {
                 lines(&[(6., 3.), (2., 7.), (6., 11.)]);

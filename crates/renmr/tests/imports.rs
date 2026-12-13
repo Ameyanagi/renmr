@@ -7,7 +7,17 @@ use std::{
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
 #[test]
 fn all_bundled_acquisitions_and_reference_open() {
-    let input = open_all(Path::new(ROOT)).unwrap();
+    // Local recordings under fixtures/private are separate, opt-in tests.
+    let input: Vec<_> = [
+        "bmse000944",
+        "jeol",
+        "subtraction",
+        "varian",
+        "zenodo-24366286",
+    ]
+    .into_iter()
+    .flat_map(|dir| open_all(&Path::new(ROOT).join(dir)).unwrap())
+    .collect();
     assert_eq!(input.len(), 12);
     for (path, data) in input {
         let d = data.unwrap_or_else(|err| panic!("{path}: {err}"));

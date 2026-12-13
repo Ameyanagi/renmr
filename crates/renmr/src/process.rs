@@ -357,6 +357,15 @@ pub struct PhaseEstimates {
     pub plane: Option<[f64; 4]>,
 }
 
+/// Direct exponential window in Hz used when no broadening is specified.
+pub fn default_broadening(input: &Dataset) -> f64 {
+    match input.axes.as_slice() {
+        [axis] if axis.nucleus == "13C" => 1.,
+        [_] => 0.15,
+        _ => 0.,
+    }
+}
+
 /// Return the spectrum and the automatic estimates, in degrees.
 pub fn process_with_estimates(
     input: &Dataset,
@@ -457,13 +466,7 @@ pub fn process_with_estimates(
     let mut planner = FftPlanner::new();
     let fft = planner.plan_fft_forward(width);
     let mut scratch = vec![C::default(); fft.get_inplace_scratch_len()];
-    let default_lb = if two {
-        0.
-    } else if direct.nucleus == "13C" {
-        1.
-    } else {
-        0.15
-    };
+    let default_lb = default_broadening(input);
     let lb = options.lb_hz.unwrap_or(default_lb);
     let count = direct.points - delay;
     let window: Vec<_> = (0..count)

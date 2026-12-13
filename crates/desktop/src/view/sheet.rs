@@ -12,6 +12,7 @@ fn label<'a>(v: &str) -> El<'a> {
 }
 fn mini(d: &Document, p: f64, residual: bool) -> El<'_> {
     let lens: Element<'_, ()> = canvas(Lens {
+        satellites: None,
         data: &d.spectrum,
         center: p,
         span_hz: if d.origin(p) == "Possible CDCl₃" {
@@ -132,11 +133,22 @@ impl Workspace {
                         false,
                     ),
                     "Raise pick threshold (% of absolute maximum)",
+                ))
+                .push(auto_icon(
+                    Msg::PickLevel(2),
+                    d.pick_percent == 2,
+                    "Auto · restore the 2% cross-peak threshold",
                 ));
         } else if !self.sheet_hidden
             && self.sheet == Simulation
             && d.spectrum.axes[0].nucleus == "1H"
         {
+            if d.mixture.is_none() {
+                tabs = tabs.push(hint(
+                    ghost("Open model…", Msg::PickModel),
+                    "Load a structure with starting shifts and couplings from JSON.",
+                ));
+            }
             tabs = tabs.push(hint(
                 ghost(
                     if d.mixture.is_some() {
@@ -153,7 +165,11 @@ impl Workspace {
             } else if self.spin_library.is_some() {
                 tabs = tabs.push(primary("Fit last library", Msg::RefitMixture));
             } else if self.simulation.model.is_some() && w > 980. {
-                tabs = tabs.push(sub("Pending model · last fit still shown"));
+                tabs = tabs.push(sub(if fitted.is_some() {
+                    "Pending model · last fit still shown"
+                } else {
+                    "Starting model"
+                }));
             }
         } else if !self.sheet_hidden && w > if fitted.is_some() { 880. } else { 780. } {
             if self.sheet == Signals
@@ -185,6 +201,13 @@ impl Workspace {
                         Msg::AreaUnits(d.area_units + 1),
                         false,
                     ));
+                if let Some(ppm) = d.area_reference {
+                    tabs = tabs.push(auto_icon(
+                        Msg::Normalize(ppm),
+                        false,
+                        "Auto · choose the integral reference again and set it to 1 H",
+                    ));
+                }
             } else {
                 tabs = tabs.push(sub(match self.sheet {
                     Signals | Peaks => format!("{} picked lines", d.peaks.len()),
@@ -609,7 +632,12 @@ impl Workspace {
                 }
                 Assignments => {
                     let proton = d.spectrum.axes[0].nucleus == "1H";
-                    head = vec!["Site", if proton { "nH" } else { "Nuclei" }, "Pred. (ppm)"];
+                    let prior = if fitted.is_some_and(|a| a.local_error.is_some()) {
+                        "Start (ppm)"
+                    } else {
+                        "Pred. (ppm)"
+                    };
+                    head = vec!["Site", if proton { "nH" } else { "Nuclei" }, prior];
                     right_from = 1;
                     pinned = fitted.is_some();
                     if pinned {

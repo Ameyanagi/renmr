@@ -45,6 +45,7 @@ pub enum Action {
     View(View),
     Select(f64),
     Pivot(f64),
+    Phase(usize, f64),
     Hover(Option<f64>),
     CrossPeak(f64, f64),
     Integrate(f64, f64),
@@ -68,6 +69,7 @@ pub struct Plot<'a> {
     pub regions: &'a [(f64, f64, f64)],
     pub selected: Option<f64>,
     pub pivot: Option<f64>,
+    pub phase_angles: Option<[f64; 2]>,
     pub indirect_selected: Option<f64>,
     pub cache: &'a canvas::Cache,
     pub view: View,
@@ -75,8 +77,27 @@ pub struct Plot<'a> {
     pub pan: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PhaseDrag {
+    order: usize,
+    initial: f64,
+    degrees_per_pixel: f64,
+    vertical: bool,
+}
+
+impl PhaseDrag {
+    fn adjust(self, delta: iced::Vector) -> Option<Action> {
+        if !self.vertical && (delta.y.abs() < 5. || delta.y.abs() <= delta.x.abs()) {
+            return None;
+        }
+        let degrees = -(f64::from(delta.y) * self.degrees_per_pixel * 10.).round() / 10.;
+        Some(Action::Phase(self.order, self.initial + degrees))
+    }
+}
+
 #[derive(Default)]
 pub struct State {
+    phase_drag: Option<PhaseDrag>,
     drag: Option<(mouse::Button, Point, View)>,
     last_click: Option<(Point, Instant)>,
     hovered: Option<f64>,
@@ -301,6 +322,20 @@ impl canvas::Program<Action> for Plot<'_> {
             }
             Event::Mouse(ButtonPressed(button @ (Left | Right | Middle))) => {
                 state.drag = Some((button, inside?, view));
+                state.phase_drag = self
+                    .phase_angles
+                    .filter(|_| {
+                        self.pivot.is_some() && !self.pan && !self.integrate && button != Middle
+                    })
+                    .map(|angles| {
+                        let order = usize::from(button == Right || state.shift);
+                        PhaseDrag {
+                            order,
+                            initial: angles[order],
+                            degrees_per_pixel: [0.5, 1.0][order] * if state.alt { 0.1 } else { 1. },
+                            vertical: false,
+                        }
+                    });
                 if state.hovered.take().is_some() {
                     return Some(canvas::Action::publish(Action::Hover(None)).and_capture());
                 }
@@ -312,6 +347,19 @@ impl canvas::Program<Action> for Plot<'_> {
                     return None;
                 }
                 state.drag = None;
+                // A short flick can arrive as press and release in a single frame.
+                if let Some(drag) = state.phase_drag.take() {
+                    if self.pivot.is_some()
+                        && let Some(end) = pos
+                        && let Some(phase) = drag.adjust(end - start)
+                    {
+                        state.last_click = None;
+                        return Some(canvas::Action::publish(phase).and_capture());
+                    }
+                    if drag.vertical {
+                        return Some(canvas::Action::request_redraw().and_capture());
+                    }
+                }
                 if button != Left {
                     return Some(canvas::Action::request_redraw().and_capture());
                 }
@@ -381,6 +429,26 @@ impl canvas::Program<Action> for Plot<'_> {
                 }
             }
             Event::Mouse(CursorMoved { .. }) => {
+                // Lock the first deliberate movement. Diagonal drift during
+                // phasing must never pan, select a line or create a zoom box.
+                if let Some((_, start, _)) = state.drag
+                    && let Some(drag) = &mut state.phase_drag
+                {
+                    let delta = pos? - start;
+                    if !drag.vertical && delta.x.abs().max(delta.y.abs()) < 5. {
+                        return Some(canvas::Action::capture());
+                    }
+                    if let Some(phase) = drag.adjust(delta) {
+                        drag.vertical = true;
+                        state.last_click = None;
+                        return Some(if self.pivot.is_some() {
+                            canvas::Action::publish(phase).and_capture()
+                        } else {
+                            canvas::Action::capture()
+                        });
+                    }
+                    state.phase_drag = None;
+                }
                 if let Some((button, start, initial)) = state.drag
                     && (button != Left || self.pan)
                 {
@@ -439,6 +507,8 @@ impl canvas::Program<Action> for Plot<'_> {
             Event::Window(iced::window::Event::Unfocused) | Event::Mouse(CursorLeft) => {
                 if matches!(event, Event::Window(_)) {
                     state.drag = None;
+                    state.phase_drag = None;
+                    state.shift = false;
                     state.alt = false;
                 }
                 if state.hovered.take().is_some() {
@@ -457,6 +527,9 @@ impl canvas::Program<Action> for Plot<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
+        if state.phase_drag.is_some_and(|drag| drag.vertical) {
+            return mouse::Interaction::ResizingVertically;
+        }
         if state
             .drag
             .is_some_and(|(button, ..)| button != mouse::Button::Left || self.pan)
@@ -735,6 +808,28 @@ impl canvas::Program<Action> for Plot<'_> {
             return layers;
         };
         let mut overlay = Frame::new(renderer, bounds.size());
+        // Keep the live readout clear of the pivot label, including when the
+        // carrier sits at the center of a full-width spectrum.
+        let readout_x = match self.pivot.map(|p| x.at_ppm(p)) {
+            Some(px) if px >= area.x && px <= area.center_x() => right - 111.,
+            Some(px) if px > area.center_x() && px <= right => area.x + 111.,
+            _ => area.center_x(),
+        };
+        if let Some(drag) = state.phase_drag.filter(|drag| drag.vertical)
+            && let Some(angles) = self.phase_angles
+        {
+            let order = ["Zero", "First"][drag.order];
+            let value = angles[drag.order];
+            caption(
+                &mut overlay,
+                readout_x,
+                13.,
+                format!("{order} order  {value:+.2}°"),
+                PREVIEW,
+            );
+            layers.push(overlay.into_geometry());
+            return layers;
+        }
         if let Some((mouse::Button::Left, start, _)) = state.drag
             && !self.pan
         {
@@ -799,7 +894,7 @@ impl canvas::Program<Action> for Plot<'_> {
         } else {
             format!("{:.4} ppm    I  {:.3e}", x.ppm(p.x), self.data.data[i].re)
         };
-        label(&mut overlay, area.center_x(), 13., readout, INK);
+        label(&mut overlay, readout_x, 13., readout, INK);
         layers.push(overlay.into_geometry());
         layers
     }
@@ -1426,6 +1521,7 @@ mod tests {
             regions: &[],
             selected: None,
             pivot: None,
+            phase_angles: None,
             indirect_selected: None,
             cache,
             view: View {
@@ -1435,6 +1531,94 @@ mod tests {
             integrate: false,
             pan: false,
         }
+    }
+
+    #[test]
+    fn vertical_phase_drag_locks_direction_and_uses_the_initial_angles() {
+        use mouse::{Button::*, Event::*};
+        let data = Dataset {
+            axes: vec![axis()],
+            ..Default::default()
+        };
+        let cache = canvas::Cache::new();
+        let mut plot = plot(&data, &cache);
+        plot.pivot = Some(7.5);
+        plot.phase_angles = Some([12.25, -40.]);
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(840., 468.));
+        let mut state = State::default();
+        let mouse = |plot: &Plot<'_>, state: &mut State, x, y, button: Option<mouse::Event>| {
+            let position = Point::new(x, y);
+            plot.update(
+                state,
+                &Event::Mouse(button.unwrap_or(CursorMoved { position })),
+                bounds,
+                mouse::Cursor::Available(position),
+            )
+            .and_then(|a| a.into_inner().0)
+        };
+        mouse(&plot, &mut state, 420., 200., Some(ButtonPressed(Left)));
+        assert!(mouse(&plot, &mut state, 422., 197., None).is_none());
+        assert!(matches!(
+            mouse(&plot, &mut state, 422., 180., None),
+            Some(Action::Phase(0, 22.25))
+        ));
+        plot.phase_angles = Some([22.25, -40.]);
+        assert!(matches!(
+            mouse(&plot, &mut state, 500., 210., None),
+            Some(Action::Phase(0, 7.25))
+        ));
+        assert!(!matches!(
+            mouse(&plot, &mut state, 500., 210., Some(ButtonReleased(Left))),
+            Some(Action::View(_) | Action::Select(_))
+        ));
+        mouse(&plot, &mut state, 420., 200., Some(ButtonPressed(Left)));
+        assert!(matches!(
+            mouse(&plot, &mut state, 420., 140., Some(ButtonReleased(Left))),
+            Some(Action::Phase(0, 52.25))
+        ));
+        state.alt = true;
+        mouse(&plot, &mut state, 420., 200., Some(ButtonPressed(Right)));
+        assert!(matches!(
+            mouse(&plot, &mut state, 419., 240., None),
+            Some(Action::Phase(1, -44.))
+        ));
+        mouse(&plot, &mut state, 419., 240., Some(ButtonReleased(Right)));
+        assert!(state.drag.is_none());
+        state.alt = false;
+        state.shift = true;
+        mouse(&plot, &mut state, 420., 200., Some(ButtonPressed(Left)));
+        assert!(matches!(
+            mouse(&plot, &mut state, 420., 160., None),
+            Some(Action::Phase(1, 0.))
+        ));
+        mouse(&plot, &mut state, 420., 160., Some(ButtonReleased(Left)));
+        mouse(&plot, &mut state, 420., 200., Some(ButtonPressed(Left)));
+        assert!(matches!(
+            mouse(&plot, &mut state, 420., 200., Some(ButtonReleased(Left))),
+            Some(Action::Pivot(_))
+        ));
+        state.shift = false;
+        // Horizontal intent stays zoom even if the pointer later moves vertically.
+        mouse(&plot, &mut state, 420., 200., Some(ButtonPressed(Left)));
+        mouse(&plot, &mut state, 450., 201., None);
+        assert!(mouse(&plot, &mut state, 450., 90., None).is_none());
+        assert!(matches!(
+            mouse(&plot, &mut state, 450., 90., Some(ButtonReleased(Left))),
+            Some(Action::View(_))
+        ));
+        mouse(&plot, &mut state, 420., 200., Some(ButtonPressed(Right)));
+        assert!(matches!(
+            mouse(&plot, &mut state, 480., 201., None),
+            Some(Action::View(_))
+        ));
+        mouse(&plot, &mut state, 480., 201., Some(ButtonReleased(Right)));
+        plot.pivot = None;
+        mouse(&plot, &mut state, 420., 200., Some(ButtonPressed(Left)));
+        assert!(mouse(&plot, &mut state, 420., 180., None).is_none());
+        assert!(matches!(
+            mouse(&plot, &mut state, 420., 180., Some(ButtonReleased(Left))),
+            Some(Action::Select(_))
+        ));
     }
 
     #[test]

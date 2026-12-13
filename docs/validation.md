@@ -41,11 +41,13 @@ For custom libraries use a JSON object in this form. Each site is [ppm, number o
 {
   "max_shift_ppm": 0.10,
   "library": [
-    {"name": "Ethyl", "sites": [[1.28, 3], [4.18, 2]], "J": [[0, 1, 7.14]], "width": 1.4},
+    {"name": "Ethyl", "sites": [[1.28, 3], [4.18, 2]], "labels": ["Ha", "Hb"], "J": [[0, 1, 7.14]], "width": 1.4},
     {"name": "Singlet", "sites": [[2.2, 3]], "J": [], "width": 1.4}
   ]
 }
 ```
+
+`labels` is optional. Supply one unique, nonempty label per site, in site order. Without labels the display numbers sites from 1. Coupling indices in the file always start at 0. Select a coupled reference in **Simulation** to inspect its signed J values in **Mixture review**. When only one reference has couplings, its table appears automatically. Select a site to zoom to its shifted position. The table reports library values held fixed during fitting.
 
 Every required reference must be detected with no extras. The scale must be within 10%, the component shift within 0.30 Hz and the linewidth within 15%. An unlisted singlet must produce an unexplained maximum less than 1 Hz away. For the deliberately out-of-range test, success means rejecting all candidates while retaining an unexplained line. Noise alone must yield no detection. The residual ratio is descriptive. A low value alone cannot pass a case.
 

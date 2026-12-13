@@ -33,7 +33,7 @@ pub async fn save(name: String, bytes: Vec<u8>) -> Result<String, String> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use browser::{drops, pick, save};
+pub use browser::{drops, paste, pastes, pick, save};
 
 #[cfg(target_arch = "wasm32")]
 mod browser {
@@ -43,11 +43,17 @@ mod browser {
     use wasm_bindgen_futures::JsFuture;
     use web_sys::{Blob, File, HtmlAnchorElement, Url};
 
+    type EventCallback = Closure<dyn Fn(Promise)>;
+
     #[wasm_bindgen(module = "/../../web/files.js")]
     extern "C" {
         #[wasm_bindgen(js_name = pickFiles)]
         fn pick_files(folder: bool) -> Promise;
-        fn listen(send: &Closure<dyn Fn(Promise)>) -> Function;
+        fn listen(send: &EventCallback) -> Function;
+        #[wasm_bindgen(js_name = listenPaste)]
+        fn listen_paste(send: &EventCallback) -> Function;
+        #[wasm_bindgen(js_name = readClipboard)]
+        fn read_clipboard() -> Promise;
     }
 
     pub async fn pick(folder: bool) -> Result<renmr::Files, String> {
@@ -55,19 +61,41 @@ mod browser {
     }
 
     pub fn drops() -> Subscription<Result<renmr::Files, String>> {
-        Subscription::run(|| {
-            iced::stream::channel(1, async |mut output| {
-                let (sender, mut receiver) = mpsc::unbounded();
-                let callback = Closure::<dyn Fn(Promise)>::new(move |entries| {
-                    let _ = sender.unbounded_send(entries);
-                });
-                let _listener = Listener(listen(&callback));
-                while let Some(entries) = receiver.next().await {
-                    if output.send(read(entries).await).await.is_err() {
-                        break;
-                    }
+        Subscription::run(|| events(listen).then(read))
+    }
+
+    pub fn pastes() -> Subscription<renmr::Result<String>> {
+        Subscription::run(|| events(listen_paste).then(clipboard_text))
+    }
+
+    pub fn paste() -> impl Future<Output = renmr::Result<String>> {
+        // Start the browser permission request during the button action.
+        clipboard_text(read_clipboard())
+    }
+
+    async fn clipboard_text(promise: Promise) -> renmr::Result<String> {
+        JsFuture::from(promise)
+            .await
+            .map_err(|_| "Browser blocked clipboard access. Use Ctrl+V or ⌘V to paste.")?
+            .as_string()
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| "Copy text first. In ReShiki, use Copy as… → SMILES or MOL.".into())
+    }
+
+    fn events(
+        register: fn(&EventCallback) -> Function,
+    ) -> impl iced::futures::Stream<Item = Promise> {
+        iced::stream::channel(1, async move |mut output| {
+            let (sender, mut receiver) = mpsc::unbounded();
+            let callback = EventCallback::new(move |event| {
+                let _ = sender.unbounded_send(event);
+            });
+            let _listener = Listener(register(&callback));
+            while let Some(event) = receiver.next().await {
+                if output.send(event).await.is_err() {
+                    break;
                 }
-            })
+            }
         })
     }
 

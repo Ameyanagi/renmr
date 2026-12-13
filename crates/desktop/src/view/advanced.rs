@@ -293,15 +293,47 @@ impl Workspace {
                     }
                     return body.push(ghost("Back to processing", Msg::Background));
                 }
+                let window = renmr::process::default_broadening(&d.raw);
+                let tms =
+                    raw && !two && axis.nucleus == "1H" && s.solvent.eq_ignore_ascii_case("CDCl3");
+                let zero = |i: usize| self.params[i].trim().parse::<f64>() == Ok(0.);
+                let auto = |step, automatic, tip: &str| auto_icon(Msg::Auto(step), automatic, tip);
+                let label =
+                    |control: El<'a>, reset: El<'a>| row![control, gap(), reset].align_y(Center);
                 let field = |i: usize, label: &str, placeholder: &str| {
-                    column![
-                        sub(label),
-                        entry(placeholder, &self.params[i])
-                            .on_input(move |value| Msg::Parameter(i, value))
-                            .on_submit(Msg::Apply(false))
-                    ]
-                    .width(Fill)
-                    .spacing(5)
+                    let input = entry(placeholder, &self.params[i])
+                        .on_input(move |value| Msg::Parameter(i, value))
+                        .on_submit(Msg::Apply(false));
+                    let mut line = row![input].spacing(3).align_y(Center);
+                    match i {
+                        3 => {
+                            let value = self.params[3].trim();
+                            let default = o.lb_hz.is_none() && value.parse::<f64>() == Ok(window);
+                            line = line.push(auto(
+                                ProcessStep::Window,
+                                default,
+                                &format!(
+                                    "Auto · restore the {window} Hz window for this experiment"
+                                ),
+                            ));
+                        }
+                        2 => {
+                            line = line.push(auto(
+                                ProcessStep::DirectOffset,
+                                zero(2),
+                                "Auto · clear only the direct-axis ppm offset",
+                            ))
+                        }
+                        4 => {
+                            line = line.push(auto(
+                                ProcessStep::IndirectReference,
+                                zero(4),
+                                "Auto · use the original F1 reference",
+                            ))
+                        }
+                        _ => {}
+                    }
+                    column![sub(label), line].width(Fill).spacing(5)
                 };
                 if !raw {
                     body = body.push(sub(if two {
@@ -315,11 +347,13 @@ impl Workspace {
                 if raw || !two {
                     let mut options = column![].spacing(1);
                     if d.can_phase_1d {
-                        options = options.push(check(
-                            "Automatic phase",
-                            o.auto_phase,
-                            Msg::Toggle(0),
-                            BLUE,
+                        options = options.push(label(
+                            check("Automatic phase", o.auto_phase, Msg::Toggle(0), BLUE),
+                            auto(
+                                ProcessStep::Phase,
+                                o.auto_phase && zero(0) && zero(1),
+                                "Auto · estimate phase with no manual offsets. Keep the pivot.",
+                            ),
                         ));
                         if d.quality.is_none() {
                             for message in s
@@ -338,9 +372,13 @@ impl Workspace {
                                 | renmr::Mode::EchoAntiecho
                         )
                     {
-                        options = options.push(hint(
-                            check("Signed 2D spectrum", o.signed_2d, Msg::Toggle(4), BLUE),
-                            "Phase both dimensions to show positive and negative contours.",
+                        options = options.push(label(
+                            hint(
+                                check("Signed 2D spectrum", o.signed_2d, Msg::Toggle(4), BLUE),
+                                "Phase both dimensions to show positive and negative contours.",
+                            ),
+                            auto(ProcessStep::Phase, o.auto_phase_2d && [0,1,5,6].into_iter().all(zero),
+                                "Auto · enable signed 2D, estimate F2 and F1 and clear both phase offsets"),
                         ));
                         if o.signed_2d {
                             options = options.push(check(
@@ -361,16 +399,29 @@ impl Workspace {
                         let mixed = o
                             .mixed_sign
                             .unwrap_or_else(|| renmr::process::phase_sensitive(&d.raw));
-                        options=options.push(hint(check("Mixed signs · DEPT / APT",mixed,Msg::Toggle(5),BLUE),"Keep negative peaks and estimate phase modulo 180°. Verify overall polarity."));
+                        options = options.push(label(
+                            hint(check("Mixed signs · DEPT / APT",mixed,Msg::Toggle(5),BLUE),
+                                "Keep negative peaks and estimate phase modulo 180°. Verify overall polarity."),
+                            auto(ProcessStep::Signs, o.mixed_sign.is_none(), "Auto · use the sign convention from the experiment metadata"),
+                        ));
                         if mixed && o.baseline && o.baseline_method != BaselineMethod::Robust {
                             options=options.push(warning("Asymmetric smoothing may suppress negative peaks. Compare with Robust."));
                         }
                     }
-                    options = options.push(check(
-                        "Baseline correction",
-                        o.baseline,
-                        Msg::Toggle(1),
-                        BLUE,
+                    let defaults = renmr::process::Options::default();
+                    options = options.push(label(
+                        check("Baseline correction", o.baseline, Msg::Toggle(1), BLUE),
+                        auto(
+                            ProcessStep::Baseline,
+                            o.baseline
+                                && o.baseline_method == defaults.baseline_method
+                                && o.baseline_anchors == defaults.baseline_anchors,
+                            if two {
+                                "Auto · restore the 2D baseline and default flexibility"
+                            } else {
+                                "Auto · fit a robust baseline with the default flexibility"
+                            },
+                        ),
                     ));
                     if o.baseline {
                         if !two {
@@ -442,21 +493,23 @@ impl Workspace {
                         ));
                     }
                     if raw {
-                        options = options.push(check(
-                            "Zero fill ×2",
-                            o.zero_fill == 2,
-                            Msg::Toggle(3),
-                            BLUE,
+                        options = options.push(label(
+                            check("Zero fill ×2", o.zero_fill == 2, Msg::Toggle(3), BLUE),
+                            auto(
+                                ProcessStep::ZeroFill,
+                                o.zero_fill == defaults.zero_fill,
+                                "Auto · restore 2× zero filling",
+                            ),
                         ));
                     }
-                    if raw
-                        && !two
-                        && axis.nucleus == "1H"
-                        && s.solvent.eq_ignore_ascii_case("CDCl3")
-                    {
-                        options = options.push(hint(
-                            check("Automatic TMS reference", o.auto_reference, Msg::Toggle(2), BLUE),
-                            "Look for an isolated line near 0 ppm and a chloroform line near 7.26 ppm."
+                    if tms {
+                        options = options.push(label(
+                            hint(
+                                check("Automatic TMS reference", o.auto_reference, Msg::Toggle(2), BLUE),
+                                "Look for an isolated line near 0 ppm and a chloroform line near 7.26 ppm."
+                            ),
+                            auto(ProcessStep::Reference, o.auto_reference && zero(2),
+                                "Auto · clear the direct ppm offset and check for TMS again"),
                         ));
                     }
                     body = body.push(options).push(hair());
@@ -541,19 +594,12 @@ impl Workspace {
                         body = body
                             .push(row![adjust(0, 180.), adjust(1, 360.)].spacing(10))
                             .push(sub(format!(
-                                "Applied at carrier {p0:.1}° / {p1:.1}°. Shift-click the spectrum or choose “Use peak” to set the first-order pivot."
+                                "Applied at carrier {p0:.1}° / {p1:.1}°. Shift-click to set the pivot. Drag vertically with the left button for zero order, or the right button or Shift-drag for first order."
                             )));
                     }
                 }
                 if raw {
-                    let default = if two {
-                        "0"
-                    } else if axis.nucleus == "13C" {
-                        "1.0"
-                    } else {
-                        "0.15"
-                    };
-                    body = body.push(field(3, "Line broadening (Hz)", default));
+                    body = body.push(field(3, "Line broadening (Hz)", &window.to_string()));
                 }
                 if two {
                     body = body.push(
@@ -566,7 +612,8 @@ impl Workspace {
                 } else {
                     body = body.push(field(2, "Shift offset (ppm)", "0"));
                 }
-                let mut actions = row![ghost("Apply defaults", Msg::Apply(true))].align_y(Center);
+                let mut actions =
+                    row![ghost("Apply all defaults", Msg::Apply(true))].align_y(Center);
                 if !self.can_restore() && !d.history.is_empty() {
                     actions = actions
                         .push(gap())
@@ -639,7 +686,14 @@ impl Workspace {
                         ))
                         .push(hair());
                 }
-                body = body.push(detail("Manual offset", format!("{:+.4} ppm", d.settings.shift_ppm)))
+                body = body.push(row![
+                        sub("Manual offset"), gap(), num(format!("{:+.4} ppm", d.settings.shift_ppm)),
+                        auto_icon(
+                            Msg::Auto(ProcessStep::Reference),
+                            d.settings.shift_ppm == 0. && d.settings.auto_reference,
+                            "Auto · review the default direct reference in Processing before applying",
+                        )
+                    ].spacing(6).align_y(Center))
                     .push(title(if two {"Direct reference · F2"} else {"Set from a line"}))
                     .push(sub("Select a known line on the spectrum or in the peak table, then enter its correct shift."));
                 let ready = self.selected.is_some()
@@ -986,6 +1040,15 @@ impl Workspace {
                 ] {
                     body = body.push(detail(name, key));
                 }
+                body = body
+                    .push(hair())
+                    .push(title("1D phase · Process (B)"))
+                    .push(detail("Set pivot", "Shift-click"))
+                    .push(detail("Zero / first order", "Vertical left / right drag"))
+                    .push(detail(
+                        "Fine adjustment",
+                        "Hold Alt / Option before dragging",
+                    ));
                 body = body.push(hair()).push(title("Workspace"));
                 for (name, key) in [
                     (

@@ -160,10 +160,27 @@ impl Workspace {
                                         .width(105)
                                         .padding(8),
                                 );
-                                actions = actions.push(ghost("Refine", Msg::Fit));
+                                actions = actions.push(
+                                    if d.analysis.as_ref().is_some_and(|a| a.local_error.is_some())
+                                    {
+                                        ghost("Refine locally", Msg::FitNear)
+                                    } else {
+                                        ghost("Refine", Msg::Fit)
+                                    },
+                                );
                             } else {
-                                actions = actions
-                                    .push(primary("Fit & assign", Msg::Fit).width(131).padding(9));
+                                actions = actions.push(
+                                    primary(
+                                        if self.simulation.prefers_local(None) {
+                                            "Fit near starts"
+                                        } else {
+                                            "Fit & assign"
+                                        },
+                                        Msg::Fit,
+                                    )
+                                    .width(131)
+                                    .padding(9),
+                                );
                             }
                         }
                         items =
@@ -173,13 +190,21 @@ impl Workspace {
                                 .push(
                                     row![
                                         txt(
-                                            if a.conflict() {
+                                            if a.local_error.is_some() {
+                                                a.local_title()
+                                            } else if a.conflict() {
                                                 "Poor match"
                                             } else {
                                                 "Provisional fit"
                                             },
                                             14.,
-                                            if a.conflict() { RED } else { INK }
+                                            if a.local_error.is_some() {
+                                                WARN
+                                            } else if a.conflict() {
+                                                RED
+                                            } else {
+                                                INK
+                                            }
                                         )
                                         .font(MED),
                                         gap(),
@@ -195,12 +220,61 @@ impl Workspace {
                                     format!("{:.1}%", 100. * a.fit.relative_error),
                                 ))
                                 .push(pair(
-                                    "Fitted windows · ±20 Hz",
-                                    a.fit.site_error.map_or_else(
+                                    if a.local_error.is_some() {
+                                        "Start windows · ±22 Hz"
+                                    } else {
+                                        "Fitted windows · ±20 Hz"
+                                    },
+                                    a.local_error.or(a.fit.site_error).map_or_else(
                                         || "–".into(),
                                         |e| format!("{:.1}%", 100. * e),
                                     ),
                                 ));
+                            if a.local_error.is_some()
+                                && let Err(note) = &a.checks
+                            {
+                                items = items.push(sub(note).color(WARN));
+                                if a.fragment.is_some() {
+                                    if !a.fit.satellites.is_empty() {
+                                        items = items.push(sub(format!(
+                                            "{} modeled ¹³C pairs · edit in Simulation",
+                                            a.fit.satellites.len()
+                                        )));
+                                    }
+                                    if m.atoms.iter().any(|atom| atom.element == "Ru") {
+                                        items = items.push(sub(
+                                            "Ligand only · Ru–H and metal couplings omitted",
+                                        ));
+                                    }
+                                }
+                            }
+                            if let Some(review) = &a.fit.local_review
+                                && !review.suggestions.is_empty()
+                                && self.simulation.model.is_none()
+                                && self.simulation.edits.is_empty()
+                            {
+                                let parents = review
+                                    .suggestions
+                                    .iter()
+                                    .map(|p| format!("{:.3}", p.parent_ppm))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                items=items.push(sub(format!("Possible ¹³C satellites from {parents} ppm")))
+                                  .push(hint(ghost("Include satellites and refit",Msg::ApplySatellites),"Assumes a −0.002 ppm midpoint shift. Only the isolated side sets J. Edit the offset in Simulation. Undo restores the previous fit."));
+                            }
+                            if let Some(trial) = a
+                                .fit
+                                .local_review
+                                .as_ref()
+                                .and_then(|r| r.weak_trial.as_ref())
+                                && self.simulation.model.is_none()
+                                && self.simulation.edits.is_empty()
+                            {
+                                let site =
+                                    |i| crate::simulation::site_label(self, &a.prediction, i);
+                                items=items.push(sub(format!("Possible J · {}–{} {:+.2} Hz",site(trial.a),site(trial.b),trial.fitted_hz)))
+                                    .push(hint(ghost(format!("Try coupling · {:.1}% residual",100.*trial.window_error),Msg::TryWeakCoupling),"Both regions improve. Signs are relative to the starting model. Verify independently. Undo restores the previous fit."));
+                            }
                             if let Some(previous) = self.previous_fit_error() {
                                 let worse = a.fit.relative_error > previous;
                                 items = items.push(
@@ -294,6 +368,15 @@ impl Workspace {
                                     .on_press(Msg::Sheet(Sheet::Residual)),
                                 );
                             }
+                        } else if let Some(model) = &self.simulation.model {
+                            items = items.push(pair(
+                                "Starting model",
+                                format!(
+                                    "{} sites · {} pairs",
+                                    model.start.spins.len(),
+                                    model.start.couplings.len()
+                                ),
+                            ));
                         } else if let Some(p) = &predicted {
                             items = items.push(
                                 row![
@@ -321,7 +404,7 @@ impl Workspace {
                     }
                 } else {
                     items=items.push(sub("Paste a ReShiki drawing or enter a structure to test against the spectrum."))
-                    .push(text_input("SMILES",&self.draft).on_input(Msg::Input).on_submit(Msg::ApplyStructure).padding(9).size(14))
+                    .push(text_input("SMILES",&self.draft).id("structure-input").on_input(Msg::Input).on_submit(Msg::ApplyStructure).padding(9).size(14))
                     .push(row![primary("Use structure",Msg::ApplyStructure).width(Fill),ghost("Find by formula",Msg::Tab(Tab::Search))].align_y(Center).spacing(6));
                 }
                 if one {
@@ -345,7 +428,20 @@ impl Workspace {
                         }) * 6.)
                             .max(40.)
                             .max(18. * d.spectrum.axes[0].step_ppm() * freq);
+                        let satellites = d
+                            .analysis
+                            .as_ref()
+                            .filter(|a| {
+                                !self.hide_simulation
+                                    && a.fit.satellites.iter().any(|(pair, j)| {
+                                        let offset =
+                                            (p - pair.parent_ppm) * freq - pair.isotope_shift_hz;
+                                        (offset.abs() - j / 2.).abs() <= span / 2.
+                                    })
+                            })
+                            .map(|a| a.fit.satellite_signal.as_slice());
                         let lens: Element<'_, ()> = canvas(Lens {
+                            satellites,
                             data: &d.spectrum,
                             simulation: d
                                 .analysis
@@ -392,8 +488,8 @@ impl Workspace {
                                     sub("ppm"),
                                     gap(),
                                     txt(
-                                        if let Some(site) = fitted_site {
-                                            format!("Fitted · {site}")
+                                        if let Some(site) = &fitted_site {
+                                            format!("Model · {site}")
                                         } else if d.origin(p) != "Unexplained" {
                                             d.origin(p).to_owned()
                                         } else {
@@ -407,6 +503,46 @@ impl Workspace {
                                 .align_y(Center),
                             )
                             .push(lens.map(move |_| Msg::Inspect(p)));
+                        if satellites.is_some() {
+                            items = items.push(
+                                row![
+                                    txt("Total fit", 12., BLUE),
+                                    txt("¹³C satellites", 12., crate::lens::SATELLITE)
+                                ]
+                                .spacing(14),
+                            );
+                        }
+                        if fitted_site.is_some()
+                            && let Some(error) = d.local_error(p)
+                        {
+                            items = items.push(pair(
+                                "Local residual · ±20 Hz",
+                                format!("{:.1}%", 100. * error),
+                            ));
+                        }
+                        if let Some(review) = d
+                            .analysis
+                            .as_ref()
+                            .and_then(|a| a.fit.local_review.as_ref())
+                        {
+                            for (kind, positions) in [
+                                ("Extra intensity", &review.extra_ppm),
+                                ("Overlap or height mismatch", &review.overlap_ppm),
+                            ] {
+                                let mut links = row![sub(kind)].align_y(Center).spacing(4);
+                                let mut found = false;
+                                for &v in positions
+                                    .iter()
+                                    .filter(|&&v| (v - p).abs() * freq <= span / 2.)
+                                {
+                                    links = links.push(ghost(format!("{v:.3}"), Msg::Inspect(v)));
+                                    found = true;
+                                }
+                                if found {
+                                    items = items.push(links.wrap());
+                                }
+                            }
+                        }
                         if d.origin(p) == "Unexplained"
                             && let Some((i, c)) = self.correlation(d, p)
                         {
@@ -622,7 +758,7 @@ impl Workspace {
             }
             Tab::Edit => {
                 items=items.push(sub("Type SMILES or paste a drawing from ReShiki. The current fit stays in place while you edit."))
-                  .push(text_input("SMILES",&self.draft).on_input(Msg::Input).on_submit(Msg::ApplyStructure).padding(9).size(14))
+                  .push(text_input("SMILES",&self.draft).id("structure-input").on_input(Msg::Input).on_submit(Msg::ApplyStructure).padding(9).size(14))
                   .push(primary("Use structure",Msg::ApplyStructure).width(Fill))
                   .push(tool(Icon::Paste,"Paste from clipboard",Msg::Paste,false))
                   .push(ghost("Clear structure",Msg::ClearStructure));
@@ -641,6 +777,45 @@ impl Workspace {
                             Msg::SeeComponent(i),
                             true,
                         ));
+                    }
+                    let mut coupled = m
+                        .systems
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| !s.couplings.is_empty())
+                        .map(|(i, _)| i);
+                    let single = coupled.next().filter(|_| coupled.next().is_none());
+                    if let Some(i) = self.component.or(single)
+                        && !m.systems[i].couplings.is_empty()
+                    {
+                        let system = &m.systems[i];
+                        let labels = &m.site_labels[i];
+                        items = items
+                            .push(hair())
+                            .push(title(shorten(&m.names[i], 34)))
+                            .push(sub("Signed J (Hz) · fixed in this reference fit"));
+                        for j in &system.couplings {
+                            items = items.push(pair(
+                                &format!(
+                                    "{} – {}",
+                                    shorten(&labels[j.a], 10),
+                                    shorten(&labels[j.b], 10)
+                                ),
+                                format!("{:+.2}", j.hz),
+                            ));
+                        }
+                        let component = &fit.components[i];
+                        if component.scale.is_some() {
+                            let mut sites = iced::widget::Row::new().spacing(4);
+                            for (spin, label) in system.spins.iter().zip(labels) {
+                                let ppm = spin.ppm + component.shift_ppm;
+                                sites = sites.push(hint(
+                                    ghost(shorten(label, 8), Msg::Inspect(ppm)),
+                                    format!("Zoom to {ppm:.4} ppm"),
+                                ));
+                            }
+                            items = items.push(sub("Zoom to a site")).push(sites.wrap());
+                        }
                     }
                     items = items.push(hair()).push(title("Where the traces differ"));
                     if m.differences.is_empty() {
@@ -675,13 +850,19 @@ impl Workspace {
             }
             Tab::Review => {
                 if let Some(a) = &d.analysis {
-                    items=items.push(title(if a.conflict(){"Poor match"}else{"Provisional assignments"}))
+                    items=items.push(title(if a.local_error.is_some(){a.local_title()}else if a.conflict(){"Poor match"}else{"Provisional assignments"}))
                        .push(sub("Lower residual means closer agreement. No universal threshold establishes a structure."))
                        .push(sub("Local residual compares residual and measured L2 norms within ±20 Hz. Overlap, phase and line shape can all increase it. The fit does not establish identity."))
                        .push(pair("Residual · full trace",format!("{:.1}%",a.fit.relative_error*100.)))
                        .push(pair("Fitted windows · ±20 Hz",a.fit.site_error.map_or_else(||"–".into(),|e|format!("{:.1}%",100.*e))))
                        .push(sub("Fitted windows include supported sites only. Overlapping points count once. The full trace includes solvent and unassigned signals."))
                        .push(pair("Fit evaluations",a.fit.evaluations.to_string()));
+                    if let Some(error) = a.local_error {
+                        items = items.push(pair(
+                            "Local fit · starts ±22 Hz",
+                            format!("{:.2}%", error * 100.),
+                        ));
+                    }
                     for warning in &a.fit.warnings {
                         items = items.push(sub(warning).color(WARN))
                     }

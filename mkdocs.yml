@@ -64,6 +64,7 @@ nav:
   - Reference and methods:
       - Mixtures and validation: validation.md
       - Spin Hamiltonian: spin.md
+      - Linewidth study: linewidth-study.md
       - Processing research: processing-research.md
       - Impurity tables: fulmer.md
       - nmrshiftdb2: shiftdb.md

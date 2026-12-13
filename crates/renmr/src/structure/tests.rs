@@ -100,6 +100,64 @@ fn stereochemistry_isotope_and_charge() {
 }
 
 #[test]
+fn reshiki_keeps_ru_bonds_and_ligand_ids_but_omits_hydrides() {
+    let m = parse(
+        r#"RESHIKI_DRAWING_V1
+    {"atoms":[{"id":71,"element":"Ru","charge":2},{"id":36,"element":"H"},
+              {"id":12,"element":"C"},{"id":94,"element":"H"},{"id":55,"element":"C"}],
+     "bonds":[{"a":71,"b":36,"order":1},{"a":12,"b":71,"order":1},
+              {"a":12,"b":94,"order":1},{"a":12,"b":55,"order":2}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        (m.atoms[0].id, m.atoms[0].charge, m.atoms[0].hydrogens),
+        (71, 2, 0)
+    );
+    assert_eq!((m.bonds[1].a, m.bonds[1].b), (2, 0));
+    let p = m.predict("1H").unwrap();
+    assert_eq!(p.atom_ids, [vec![12, 94], vec![55]]);
+    assert_eq!((p.system.spins[0].count, p.system.spins[1].count), (1, 2));
+    assert_eq!(p.system.couplings.len(), 1);
+    assert!(m.warnings.iter().any(|s| s.contains("Ru–H")));
+    assert!(p.warnings.iter().any(|s| s.contains("metal couplings")));
+}
+
+#[test]
+fn ru_substitution_leaves_five_ring_protons() {
+    let m = parse("[Ru]C1=CCCO1").unwrap();
+    let p = m.predict("1H").unwrap();
+    assert_eq!(p.atom_ids, [vec![3], vec![4], vec![5]]);
+    assert_eq!(
+        p.system.spins.iter().map(|s| s.count).collect::<Vec<_>>(),
+        [1, 2, 2]
+    );
+    assert_eq!(p.system.couplings.len(), 2);
+    assert_eq!(
+        m.predict("13C").unwrap().atom_ids,
+        [vec![2], vec![3], vec![4], vec![5]]
+    );
+}
+
+#[test]
+fn ligand_priors_stop_at_ru() {
+    let p = parse("C[RuH2]C").unwrap().predict("1H").unwrap();
+    assert_eq!(p.atom_ids, [vec![1], vec![3]]);
+    assert!(p.system.couplings.is_empty());
+    assert!(parse("[Ru][H]").unwrap().predict("1H").is_err());
+    // Oxygen on another ligand is not a beta substituent on the methyl.
+    let methoxy = parse("C[Ru]OC").unwrap().predict("1H").unwrap();
+    assert_eq!(p.system.spins[0].ppm, methoxy.system.spins[0].ppm);
+}
+
+#[test]
+fn mol_ru_bond_uses_carbon_valence() {
+    let input = "test\n\n\n  2  1  0  0  0  0            999 V2000\n    0.0000    0.0000    0.0000 Ru  0  0  0  0\n    1.0000    0.0000    0.0000 C   0  0  0  0\n  1  2  1  0\nM  END";
+    let m = parse(input).unwrap();
+    assert_eq!(m.atoms[0].hydrogens, 0);
+    assert_eq!(m.predict("1H").unwrap().system.spins[0].count, 3);
+}
+
+#[test]
 fn invalid_input_is_rejected() {
     for bad in [
         "",
@@ -109,6 +167,10 @@ fn invalid_input_is_rejected() {
         "C(C)(C)(C)(C)C",
         "C11",
         "C@F",
+        "RuC",
+        "[Fe]C",
+        "[Ru]:c1ccccc1",
+        "[Ru]C(C)(C)(C)C",
         r#"{"atoms":[{"id":5,"element":"O"}],"bonds":[{"a":5,"b":9,"order":1}]}"#,
         "title\n\n\n  1  0 V2000\nM  END",
     ] {

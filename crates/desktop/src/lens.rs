@@ -6,6 +6,7 @@ use iced::{
 };
 use renmr::{Dataset, process};
 
+pub const SATELLITE: Color = color!(0x008477);
 const BLUE: Color = color!(0x245eea);
 const INK: Color = color!(0x202939);
 const MUTED: Color = color!(0x536075);
@@ -14,6 +15,7 @@ pub struct Lens<'a> {
     pub data: &'a Dataset,
     pub center: f64,
     pub simulation: Option<&'a [f64]>,
+    pub satellites: Option<&'a [f64]>,
     pub span_hz: f64,
     pub j: Option<f64>,
     pub mini: bool,
@@ -206,6 +208,9 @@ impl canvas::Program<()> for Lens<'_> {
                     .with_line_join(LineJoin::Round),
             );
         };
+        if let Some(sat) = self.satellites {
+            trace(&|i| sample(i, sat[i]), SATELLITE, 1.35);
+        }
         if let Some(sim) = simulation {
             trace(&|i| sample(i, sim[i]), BLUE, 1.15);
         }
@@ -235,6 +240,7 @@ mod tests {
             data: &data,
             center: 4.2,
             simulation: None,
+            satellites: None,
             span_hz: 40.,
             j: None,
             mini: false,
@@ -271,6 +277,7 @@ mod tests {
                 j,
                 center: 0.,
                 simulation: None,
+                satellites: None,
                 span_hz: 40.,
                 mini: false,
                 residual: None,

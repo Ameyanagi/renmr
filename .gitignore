@@ -1,4 +1,5 @@
 /target/
+/fixtures/private/
 /web/pkg/
 .DS_Store
 

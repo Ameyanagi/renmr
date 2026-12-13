@@ -3124,6 +3124,8 @@ dependencies = [
  "renmr",
  "reshiki-model",
  "rfd",
+ "serde",
+ "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
