@@ -5,6 +5,44 @@ use renmr::spin;
 use renmr::{case::Experiment, structure};
 use std::fmt::Write;
 
+impl Document {
+    /// Identity of the decoded acquisition. Only compute it on first
+    /// inspection or export, never on the hot path for opening planes.
+    pub(crate) fn input_id(&self) -> &str {
+        self.input_id.get_or_init(|| {
+            use renmr::Mode;
+            use sha2::{Digest, Sha256};
+            let raw = &self.raw;
+            let mut hash = Sha256::new();
+            hash.update(b"ReNMR input v1\0");
+            hash.update([u8::from(raw.processed)]);
+            hash.update((raw.axes.len() as u64).to_le_bytes());
+            for a in &raw.axes {
+                hash.update((a.nucleus.len() as u64).to_le_bytes());
+                hash.update(a.nucleus.as_bytes());
+                hash.update((a.points as u64).to_le_bytes());
+                for v in [a.width_hz, a.frequency_mhz, a.center_ppm, a.delay] {
+                    hash.update(v.to_le_bytes());
+                }
+                let mode = match a.mode {
+                    Mode::Direct => 0,
+                    Mode::Qf => 1,
+                    Mode::States => 2,
+                    Mode::StatesTppi => 3,
+                    Mode::EchoAntiecho => 4,
+                    Mode::Tppi => 5,
+                };
+                hash.update([mode, u8::from(a.conjugate)]);
+            }
+            for v in &raw.data {
+                hash.update(v.re.to_le_bytes());
+                hash.update(v.im.to_le_bytes());
+            }
+            format!("{:x}", hash.finalize())
+        })
+    }
+}
+
 pub fn encode(
     d: &Document,
     report: bool,
@@ -244,7 +282,14 @@ fn linked_experiments(out: &mut String, w: &Workspace) {
     }
     out.push_str("Carbon links via HSQC are tentative. A shared window cannot distinguish candidates. Height alone cannot identify a site.\n");
     for (i, doc) in &docs {
-        writeln!(out, "  [{}] {}", i + 1, doc.name).unwrap();
+        writeln!(
+            out,
+            "  [{}] {}   Input ID {}",
+            i + 1,
+            doc.name,
+            doc.input_id()
+        )
+        .unwrap();
         if let Some(note) = links.component_hint(doc) {
             writeln!(out, "  {note}").unwrap();
         }
@@ -362,7 +407,7 @@ fn text_report(
     workspace: Option<&Workspace>,
 ) -> String {
     let s = &d.spectrum;
-    let parsed = if workspace.is_none() && d.analysis.is_some() {
+    let parsed = if workspace.is_none() && !source.trim().is_empty() {
         structure::parse_unlaid(source).ok()
     } else {
         None
@@ -385,6 +430,12 @@ fn text_report(
         ),
         None => format!("ReNMR {version}   |   {}   |   {}\n", d.name, d.label()),
     };
+    writeln!(
+        out,
+        "Input ID   {}   SHA-256 of decoded axes and samples v1",
+        d.input_id()
+    )
+    .unwrap();
     let mut warnings: Vec<_> = s.warnings.iter().collect();
     if let Some(difference) = &d.difference {
         writeln!(
@@ -805,22 +856,37 @@ fn text_report(
             .unwrap();
         }
     }
+    if let Some(m) = molecule {
+        let status = if d.analysis.is_some() {
+            "Provisional fit"
+        } else {
+            "No active spin fit for this spectrum"
+        };
+        writeln!(
+            out,
+            "\nStructure hypothesis   Revision {}   {status}",
+            m.revision
+        )
+        .unwrap();
+        describe_structure(&mut out, m);
+        let source = source.trim();
+        if !source.starts_with('{') && !source.contains("DRAWING_V1") && source.lines().count() == 1
+        {
+            writeln!(out, "Input   {source}").unwrap();
+        }
+    } else if let Some(a) = &d.analysis {
+        writeln!(
+            out,
+            "\nStructure hypothesis   Revision {}   Fitted drawing unavailable",
+            a.prediction.revision
+        )
+        .unwrap();
+    }
     if let Some(a) = &d.analysis {
         let fit = &a.fit;
         let pred = &a.prediction;
         warnings.extend(&pred.warnings);
         warnings.extend(&fit.warnings);
-        writeln!(out, "\nStructure hypothesis   Revision {}", pred.revision).unwrap();
-        let source = source.trim();
-        if let Some(m) = molecule {
-            describe_structure(&mut out, m);
-            if !source.starts_with('{')
-                && !source.contains("DRAWING_V1")
-                && source.lines().count() == 1
-            {
-                writeln!(out, "Input   {source}").unwrap();
-            }
-        }
         out.push_str("Model   Isotropic spin-½ Hamiltonian with full scalar coupling, including second-order effects.\n");
         if let Some(error) = a.local_error {
             writeln!(out,"Fit   Local refinement with a shared Lorentzian linewidth. Residual within ±22 Hz of initial shifts {:.2}% (overlaps counted once). Whole-trace residual includes unmodeled signals. No identity test.",100.*error).unwrap();
@@ -1133,6 +1199,43 @@ mod tests {
     use crate::work::{Analysis, Msg, Workspace};
     use renmr::{Axis, C, Dataset, case, structure};
     use std::sync::Arc;
+
+    #[test]
+    fn input_id_is_portable_and_independent_of_the_proposed_structure() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let original = w.docs[0].input_id().to_owned();
+        w.set_structure("COC".into());
+        let report = String::from_utf8(workspace_report(&w).1).unwrap();
+        assert!(report.contains(&original));
+        assert!(report.contains("No active spin fit for this spectrum"));
+        assert!(report.contains("Input   COC"));
+        assert!(report.contains("Formula   C2H6O "));
+        let d = &mut w.docs[0];
+        let mut raw = renmr::Dataset {
+            axes: vec![renmr::Axis {
+                nucleus: "1H".into(),
+                points: 2,
+                width_hz: 3200.,
+                frequency_mhz: 400.,
+                center_ppm: 4.5,
+                delay: 0.25,
+                conjugate: true,
+                ..Default::default()
+            }],
+            data: vec![renmr::C::new(1., -2.), renmr::C::new(3., 4.)],
+            ..Default::default()
+        };
+        // Independent reference vector serialized with Python struct.pack.
+        d.raw = Arc::new(raw.clone());
+        d.input_id = Default::default();
+        let expected = "fb5380a0a5598e4e38539b8e4c4855e369f9d93cc062fe55906cf3293cb85f7c";
+        assert_eq!(d.input_id(), expected);
+        raw.data[0].im = 2.;
+        d.raw = Arc::new(raw);
+        d.input_id = Default::default();
+        assert_ne!(d.input_id(), expected);
+    }
 
     #[test]
     fn report_identifies_the_packaged_build() {
@@ -1484,6 +1587,7 @@ mod tests {
             name: "folder/HSQC".into(),
             difference: None,
             raw: s.clone(),
+            input_id: Default::default(),
             spectrum: s,
             settings: Default::default(),
             estimated_phase: None,

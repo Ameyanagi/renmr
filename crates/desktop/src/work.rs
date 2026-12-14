@@ -24,6 +24,7 @@ pub struct Document {
     // The active draft is edited in Workspace. Park it here on a switch.
     pub(crate) parked: crate::simulation::Draft,
     pub raw: Arc<Dataset>,
+    pub(crate) input_id: std::sync::OnceLock<String>,
     pub(crate) can_phase_1d: bool,
     pub(crate) quality: Option<process::Quality>,
     pub spectrum: Arc<Dataset>,
@@ -76,6 +77,7 @@ impl Document {
             can_phase_1d: raw.axes.len() == 1
                 && (!raw.processed || raw.data.iter().any(|z| z.im != 0.)),
             quality: process::quality(&spectrum),
+            input_id: Default::default(),
             raw,
             spectrum,
             settings,
