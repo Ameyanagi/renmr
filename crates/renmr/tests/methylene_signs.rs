@@ -1,0 +1,107 @@
+//! Post-fit sign review. The simulated system is never passed to assignment.
+use renmr::{
+    spin::{self, Fit, MethyleneReview, ProtonAssignment},
+    structure,
+};
+const SMILES: &str = "CC(COC)OC(=O)C";
+const FIELD: f64 = 400.;
+
+fn spectrum(js: [f64; 4]) -> (Vec<f64>, Vec<f64>) {
+    let mut model = structure::parse(SMILES).unwrap().predict("1H").unwrap();
+    let mut truth = model.system.clone();
+    model.split_proton_pair(2, &mut truth).unwrap();
+    for (spin, ppm) in truth
+        .spins
+        .iter_mut()
+        .zip([1.2254, 5.0387, 3.4567, 3.3682, 2.0322, 3.5138])
+    {
+        spin.ppm = ppm;
+    }
+    for (edge, j) in truth.couplings.iter_mut().zip(js) {
+        edge.hz = j
+    }
+    truth.linewidth_hz = 1.5;
+    let ppm: Vec<_> = (0..=32000).map(|i| 8. - i as f64 / 4000.).collect();
+    let mut y = spin::simulate(&truth, &ppm, FIELD).unwrap();
+    let mut seed = 73129_u32;
+    for yi in &mut y {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *yi += 0.002 * (seed as f64 / u32::MAX as f64 - 0.5);
+    }
+    (ppm, y)
+}
+fn assign((ppm, y): (Vec<f64>, Vec<f64>)) -> Fit {
+    let molecule = structure::parse(SMILES).unwrap();
+    let ProtonAssignment::Whole { fit, .. } =
+        spin::assign_protons(&molecule, &ppm, &y, FIELD, || false).unwrap()
+    else {
+        panic!()
+    };
+    fit
+}
+fn sign_warning(fit: &Fit) -> bool {
+    fit.warnings
+        .iter()
+        .any(|w| w.contains("different relative J sign"))
+}
+
+#[test]
+fn global_reversal_does_not_change_absorption() {
+    let js = [6.3, -3.8, 6.8, -11.1];
+    let (_, plus) = spectrum(js);
+    let (_, minus) = spectrum(js.map(|j| -j));
+    assert!(plus.iter().zip(minus).all(|(y, z)| (y - z).abs() < 1e-8));
+}
+#[test]
+fn check_relative_signs_without_replacing_the_fit() {
+    for (j, expected) in [(3.8, false), (-3.8, true)] {
+        let fit = assign(spectrum([6.3, j, 6.8, -11.1]));
+        assert!(
+            matches!(
+                fit.methylene,
+                Some(MethyleneReview::Split {
+                    local_residual: false,
+                    sensitive_to_singlet: false,
+                    ..
+                })
+            ),
+            "{:?}",
+            fit.warnings
+        );
+        assert_eq!(sign_warning(&fit), expected, "{:?}", fit.warnings);
+        assert!(fit.system.couplings[1].hz > 0. && fit.system.couplings[3].hz < 0.);
+    }
+}
+#[test]
+fn extra_peak_is_not_sign_evidence() {
+    let (ppm, mut y) = spectrum([6.3, 3.8, 6.8, -11.1]);
+    for (&p, v) in ppm.iter().zip(&mut y) {
+        *v += 0.06 / (1. + ((p - 3.50) * FIELD / 0.75).powi(2));
+    }
+    let fit = assign((ppm, y));
+    assert!(!sign_warning(&fit));
+}
+
+#[test]
+fn unrelated_intensity_error_blocks_inference_about_relative_signs() {
+    let (ppm, mut y) = spectrum([6.3, -3.8, 6.8, -11.1]);
+    // The prominent acetyl singlet is outside the two coupling regions.
+    for (&p, v) in ppm.iter().zip(&mut y) {
+        if (p - 2.0322).abs() < 0.04 {
+            *v *= 0.95;
+        }
+    }
+    let fit = assign((ppm, y));
+    assert!(
+        matches!(
+            fit.methylene,
+            Some(MethyleneReview::Split {
+                relative_signs: spin::RelativeSigns::PoorProfiles,
+                ..
+            })
+        ),
+        "{:?}",
+        fit.methylene
+    );
+    assert!(!sign_warning(&fit));
+}

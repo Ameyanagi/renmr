@@ -92,7 +92,8 @@ def trial(rng, index, directory, binary, signs=False, keep=None):
                 dj = max(abs(abs(fitted[k]) - abs(v)) for k, v in truth.items())
             else:
                 dj = max(abs(fitted[k] - v) for k, v in truth.items())
-        yield (index, case, smiles, field, sep, width, int(split), fit["full_error"], df, dj)
+        yield (index, case, smiles, field, sep, width, int(split), fit["full_error"], df, dj,
+               (fit.get("methylene") or {}).get("relative_sign_check", ""))
 
 
 def main():
@@ -112,7 +113,8 @@ def main():
     rng = np.random.default_rng(args.seed)
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("index", "case", "smiles", "field_mhz", "gap_hz", "width_hz", "split",
-                     "residual", "max_shift_error_hz", "max_abs_j_error_hz" if args.signs else "max_j_error_hz"))
+                     "residual", "max_shift_error_hz", "max_abs_j_error_hz" if args.signs else "max_j_error_hz",
+                     "relative_sign_check"))
     with TemporaryDirectory() as tmp:
         for i in range(args.count):
             writer.writerows(trial(rng, i, Path(tmp), args.binary.resolve(), args.signs, args.keep))
