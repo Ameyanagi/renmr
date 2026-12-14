@@ -18,6 +18,7 @@ pub enum Icon {
     Integral,
     Expand,
     Undo,
+    Redo,
     Back,
     Auto,
     Adjust,
@@ -62,6 +63,7 @@ impl<M> canvas::Program<M> for IconArt {
             frame.stroke(
                 &Path::new(|b| {
                     for (i, &(x, y)) in p.iter().enumerate() {
+                        let x = if matches!(self.0, Redo) { 18. - x } else { x };
                         if i == 0 {
                             b.move_to(Point::new(x, y))
                         } else {
@@ -177,7 +179,7 @@ impl<M> canvas::Program<M> for IconArt {
                     stroke,
                 );
             }
-            Undo => {
+            Undo | Redo => {
                 lines(&[(6., 3.), (2., 7.), (6., 11.)]);
                 lines(&[
                     (2., 7.),

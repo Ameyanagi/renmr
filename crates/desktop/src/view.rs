@@ -314,11 +314,16 @@ impl Workspace {
             if let Some(busy) = self.busy {
                 head = head.push(sub(busy)).push(ghost("Cancel", Msg::Cancel));
             }
-            if self.can_restore() {
-                head = head.push(hint(
-                    tool(Icon::Undo, "Undo", Msg::Restore, false),
-                    "Undo analysis change   Cmd+Z / Ctrl+Z",
-                ))
+            for (redo, icon, verb, msg) in [
+                (false, Icon::Undo, "Undo", Msg::Restore),
+                (true, Icon::Redo, "Redo", Msg::Redo),
+            ] {
+                if let Some(tip) = self.history_tip(redo) {
+                    head = head.push(hint(
+                        tool(icon, if size.width > 1210. { verb } else { "" }, msg, false),
+                        tip,
+                    ));
+                }
             }
             head = head
                 .push(hint(
