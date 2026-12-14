@@ -510,6 +510,7 @@ impl Document {
         }
         let g = self.area_group().ok_or("Choose a reference first")?;
         if self.signal_issue(g).is_some()
+            || self.picks.omission(g.interval_ppm).is_some()
             || g.additional_lines > 0
             || self.picks.below_cutoff(g.interval_ppm)
             || g.label == "m"
@@ -1013,6 +1014,7 @@ pub enum Msg {
     ClearPeaks,
     AutoPeaks,
     DeletePeak(f64),
+    RestoreOmitted(f64),
     AutoIntegrals,
     ApplySignalRanges,
     RemoveRegion(usize),
@@ -2474,6 +2476,7 @@ impl Workspace {
             Msg::Plot(plot::Action::Pick(..))
             | Msg::ClearPeaks
             | Msg::AutoPeaks
+            | Msg::RestoreOmitted(_)
             | Msg::DeletePeak(_) => return self.edit_peaks(msg),
             Msg::Plot(
                 plot::Action::Integrate(..) | plot::Action::Resize(..) | plot::Action::Split(_),

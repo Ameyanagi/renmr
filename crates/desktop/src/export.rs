@@ -825,12 +825,24 @@ fn text_report(
         )
         .unwrap();
         for m in groups {
-            let j = m.j_hz.map_or_else(|| "—".into(), |v| format!("{v:.3}"));
+            let missing = d.picks.omission(m.interval_ppm);
+            let pattern = if missing.is_some() {
+                "Incomplete"
+            } else {
+                &m.label
+            };
+            let j = m
+                .j_hz
+                .filter(|_| missing.is_none())
+                .map_or_else(|| "—".into(), |v| format!("{v:.3}"));
             let reading = d.area_reading(m, reference);
             let value = reading
                 .value
                 .map_or_else(|| "—".into(), |v| crate::work::area_number(v, 2));
             let mut notes = Vec::new();
+            if let Some(missing) = missing {
+                notes.push(missing.note());
+            }
             if reading.origin != "Unexplained" {
                 notes.push(reading.origin.to_owned());
             } else if reading.discrepancy {
@@ -871,7 +883,7 @@ fn text_report(
             writeln!(
                 out,
                 "{:.5}\t{}\t{j}\t{:.8e}\t{value}\t{count}\t{note}\t{:.6}\t{:.6}",
-                m.ppm, m.label, m.area, m.interval_ppm[1], m.interval_ppm[0]
+                m.ppm, pattern, m.area, m.interval_ppm[1], m.interval_ppm[0]
             )
             .unwrap();
         }
