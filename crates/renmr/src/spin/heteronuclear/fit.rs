@@ -18,6 +18,9 @@ pub enum Evidence {
 #[derive(Debug, Clone)]
 pub struct Fit {
     pub evidence: Evidence,
+    /// The window excludes significant modeled intensity or the signal does
+    /// not explain enough measured power. Only the residual is diagnostic.
+    pub poor_window: bool,
     pub system: System,
     /// Input group and link order. Omitted groups have zero couplings.
     /// Relative signs are assumptions supplied by the caller.
@@ -466,6 +469,7 @@ pub fn fit(
         let baseline: Vec<_> = measured.iter().zip(&trace.y).map(|(v, y)| v - y).collect();
         return Ok(Fit {
             evidence: Evidence::NoSignal,
+            poor_window: false,
             system: initial.active,
             passive,
             passive_sd_hz: errors,
@@ -611,10 +615,14 @@ pub fn fit(
         .filter(|l| !(0.0..=(n - 1) as f64).contains(&trace.grid.index(l.ppm)))
         .map(|l| l.intensity)
         .sum::<f64>();
-    if outside > 0.01 * sticks.iter().map(|l| l.intensity).sum::<f64>()
+    // On a wide, mostly empty sweep the noise allowance can exceed the
+    // measured power. Require the fit to explain at least half the detrended
+    // power in the chosen window before reporting a resolved splitting.
+    let poor_window = outside > 0.01 * sticks.iter().map(|l| l.intensity).sum::<f64>()
         || best.error > n as f64 * 1.5 * trace.noise.powi(2) + 0.04 * trace.power
-    {
-        warnings.push("Incomplete or poorly matched pattern. Check the spectral window, phase and other components.".into());
+        || best.error > 0.5 * trace.power;
+    if poor_window {
+        warnings.push("Incomplete or poorly matched pattern. Check phase and other components. Zoom to the entire isolated pattern with a little baseline.".into());
         resolved = false;
         errors.iter_mut().for_each(|v| v.fill(None));
     }
@@ -635,6 +643,7 @@ pub fn fit(
         passive: model.passive,
         passive_sd_hz: errors,
         lines: sticks,
+        poor_window,
         evidence: if resolved {
             Evidence::Resolved
         } else {

@@ -59,6 +59,21 @@ The search begins at the midpoint of the selected interval with zero splitting a
 
 The solver refines the shifts, splitting magnitudes and Lorentzian width against the measured samples. It also estimates intensity and a straight baseline. The residual percentage divides the norm of the difference by the norm of the measured trace after linear detrending. The local standard error comes from the residual sensitivity to each parameter after accounting for the others. It omits model choice, reference and processing uncertainty. The status checks compare competing solutions, line resolution, signal strength and truncation at the window edges. Reversing the signs of one partner group leaves this projection average unchanged. Two groups of the same size can exchange magnitudes. Treat unresolved values as candidates.
 
+### When a wide spectrum gives a spurious splitting
+
+An unrelated group or even noise in a long, mostly quiet window can look like a doublet. **Poor window fit** withholds the center, width, splitting and its precision. You can still compare the curves and inspect the residual. Check the proposed structure, observed nucleus and decoupling. If one pattern is isolated, zoom to include its outer lines and a little baseline on both sides. Refit that complete interval.
+
+ReNMR fits a straight baseline. Let P be the sum of squared intensities after detrending, R the sum of squared residuals, N the sample count and σ the estimated noise. The fit must pass both `R ≤ 1.5 N σ² + 0.04 P` and `R ≤ 0.5 P`. The second limit corresponds to a residual norm of 70.71% and prevents a large noise allowance from accepting a fit that explains little of the window. A pattern missing more than 1% of its modeled transition intensity outside the interval also fails. These are screening rules. A genuine weak splitting can fail the test, and a clean doublet alone cannot identify the partner.
+
+[![A deliberately mismatched phosphine model on a public palladium sample. The window residual is 99.51% and coupling values are withheld.](images/window-mismatch.png)](images/window-mismatch.png)
+
+**Negative control.** Use [Sherstiuk et al., CORA replication data](https://doi.org/10.34810/data1275) (CC0). Run `python3 scripts/fetch-multinuclear.py` and open the raw spectra under `target/multinuclear/input/`. Keep the full view and the default 2× zero fill. Enter `CP(F)C` as a deliberately incorrect structure to test rejection. The two mixtures contain phosphorus and fluorine. The tested direct P–F fragment is an intentional mismatch.
+
+| Raw acquisition | Detrended residual | Result |
+|---|---:|---|
+| `data1275-PSS_2DTE-c-C6F5-Pd/31P` | 99.51% | Withheld |
+| `data1275-PSS_2DTE-c-COCF3-Pd/31P-1H` | 98.76% | Withheld |
+
 ### Repeat the comparison on recorded data
 
 With Bruker `31P/` and `19F/` subdirectories each containing `acqus` and `fid`, run the following from the project root. The last two arguments specify exponential broadening in Hz and the FFT length multiplier.

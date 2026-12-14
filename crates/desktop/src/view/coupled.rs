@@ -155,7 +155,9 @@ impl Workspace {
         ]
         .align_y(Center)
         .spacing(15);
-        if f.evidence != Evidence::NoSignal {
+        if f.poor_window {
+            head = head.push(sub(format!("{:.2}% residual", 100. * f.relative_error)).color(WARN));
+        } else if f.evidence != Evidence::NoSignal {
             head = head
                 .push(num(format!("δ {:.4}", f.system.spins[0].ppm)))
                 .push(num(format!("FWHM {:.2} Hz", f.system.linewidth_hz)));
@@ -173,7 +175,9 @@ impl Workspace {
                 .spacing(16);
             if let Some(j) = r.groups.iter().position(|&g| g == i) {
                 let hz = f.passive[j].couplings[0].1.abs();
-                if f.evidence == Evidence::NoSignal || hz == 0. {
+                if f.poor_window {
+                    line = line.push(sub("Coupling withheld · check the fitted range").color(WARN));
+                } else if f.evidence == Evidence::NoSignal || hz == 0. {
                     line = line.push(sub("No resolved splitting").color(WARN));
                 } else {
                     line = line.push(num(format!("|J| {hz:.2} Hz")).width(134));
@@ -195,7 +199,9 @@ impl Workspace {
         if !r.visible(d) {
             content=content.push(sub("Overlay hidden outside fitted range. Return to that range to compare the curves.").color(WARN));
         }
-        content=content.push(sub("Local SE describes precision within this model. It excludes assignment and processing errors."));
+        if f.passive_sd_hz.iter().flatten().any(Option::is_some) {
+            content=content.push(sub("Local SE describes precision within this model. It excludes assignment and processing errors."));
+        }
         for note in f.warnings.iter().chain(&r.model.warnings) {
             content = content.push(sub(note));
         }

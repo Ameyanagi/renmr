@@ -62,3 +62,43 @@ fn a_bond_only_stereocenter_can_break_pf2_equivalence() {
     m.bonds[1].stereo = "6".into();
     assert!(model(&m, "31P", &ppm, 162.).is_ok());
 }
+
+#[test]
+fn wide_noise_allowance_cannot_hide_an_unrelated_peak() {
+    let mol = parse_unlaid("CP(F)C").unwrap();
+    let mhz = 162.;
+    let ppm: Vec<_> = (-4096..4096).map(|i| i as f64 * 0.5 / mhz).collect();
+    let mut seed = 671321u64;
+    let mut uniform = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((seed >> 11) as f64 + 0.5) / 9007199254740992.
+    };
+    let y: Vec<_> = ppm
+        .iter()
+        .map(|p| {
+            let noise = (-2. * uniform().ln()).sqrt() * (std::f64::consts::TAU * uniform()).cos();
+            let line = |hz: f64| 1. / (1. + ((p * mhz - hz) / 2.0_f64).powi(2));
+            noise + 12. * (line(-50.) + line(50.)) + 9. * line(350.)
+        })
+        .collect();
+    let fit = |r: std::ops::Range<usize>| {
+        let m = model(&mol, "31P", &ppm[r.clone()], mhz).unwrap();
+        spin::fit(
+            &m.active,
+            &m.passive,
+            &ppm[r.clone()],
+            &y[r],
+            mhz,
+            m.passive_sigma_hz,
+        )
+        .unwrap()
+    };
+    let isolated = fit(3836..4357);
+    assert_eq!(isolated.evidence, Evidence::Resolved);
+    assert!((isolated.passive[0].couplings[0].1 - 100.).abs() < 1.);
+    let wide = fit(0..ppm.len());
+    assert!(wide.relative_error > 0.8);
+    assert!(wide.poor_window && !isolated.poor_window);
+    assert_eq!(wide.evidence, Evidence::Unresolved);
+    assert_eq!(wide.passive_sd_hz[0][0], None);
+}
