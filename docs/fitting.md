@@ -51,6 +51,22 @@ One additional test exchanges the positions of two free sites with the same H co
 
 The empirical starts distinguish protons next to one or two nonaromatic double bonds. See the [discussion of allylic and bis-allylic shifts](https://doi.org/10.3390/molecules22101663) for the chemical motivation. Carboxylic OH starts at 11.5 ppm with a 1 ppm prior width to keep a missing acid proton from moving into the aliphatic signals. These settings are heuristics. Check the solvent, reference, exchange and overlap before interpreting a match.
 
+### How the drawing changes the start
+
+The [structural predictor](../crates/renmr/src/structure/predict.rs) distinguishes an aromatic carbon next to an acyl group or a conjugated alkene–carbonyl chain from one next to an alkyl group. Five- and six-membered conjugated N rings can be drawn with explicit single and double bonds. Eligible CH sites next to N get a broad 7.35 ppm start even when the importer leaves the ring nonaromatic. These rules affect the starting shifts. They leave connectivity and coupling signs intact.
+
+For a neutral saturated methine with one carbon neighbor, ReNMR adds the existing single-substituent increments for O–CH–O or O–CH–N. This gives provisional ¹H starts of 5.60 and 4.75 ppm and ¹³C starts of 109 and 83 ppm, respectively. The widths of these priors grow by √2. The numbers are model heuristics. A sugar's actual shift depends on its environment. For background see [Primary Structure of Glycans by NMR Spectroscopy](https://doi.org/10.1021/acs.chemrev.2c00580).
+
+**Example with a recorded flavonoid.** Load the deposited MOL and raw ¹H experiment from [BMRB bmse001124](https://doi.org/10.13018/BMSE001124). Look at C1 and C2 in Assignments. The old alkyl-like start of 7.20 ppm placed both near 6.93 ppm even though the measured doublet at 7.929 ppm was visible.
+
+![Earlier fit with the two aromatic protons near 6.93 ppm](images/conjugation-before.png)
+
+The conjugated start of 7.75 ppm places both near 7.93 ppm. All seven eligible sites now fall within 0.05 ppm of the reported values, up from four. The whole-trace residual actually rises from 36.55% to 36.83%. The extra signals and the **Poor match** warning still need attention.
+
+![Both aromatic protons now align with the doublet near 7.93 ppm. The poor-match warning remains.](images/conjugation-after.png)
+
+On [5-methyluridine](https://doi.org/10.13018/BMSE000759) the ring CH moves to 7.541 ppm. The proposed DSS correction would move that line to 7.697 ppm. Even with that offset the 1D fit misses the 5.909 ppm sugar proton. Check referencing, exchange and correlations before assigning the sugar.
+
 ### Inspect the two methylene protons in PGMEA
 
 1. Run `python3 scripts/sample-measurements.py target/practice` with NumPy installed. Open **PGMEA-overlap.dx**. Paste `CC(COC)OC(=O)C` in **Structure** and select **Fit & assign**. Leave all starts at their defaults.

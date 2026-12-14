@@ -233,6 +233,64 @@ impl Molecule {
             .iter()
             .filter(|&&(j, _)| self.atoms[j].element != "H")
             .count();
+        // O–CH–O and O–CH–N centers: add the two mono-substitution
+        // increments relative to a tertiary CH. Widen both starting
+        // distributions in quadrature. These are empirical analogies.
+        if atom.charge == 0
+            && heavy == 3
+            && attached(i, "O", 1)
+            && g[i].iter().all(|&(j, order)| {
+                order == 1
+                    && self.atoms[j].charge == 0
+                    && matches!(self.atoms[j].element.as_str(), "C" | "H" | "N" | "O")
+            })
+            && g[i]
+                .iter()
+                .filter(|&&(j, _)| self.atoms[j].element == "C")
+                .count()
+                == 1
+        {
+            let (h, c) = if attached(i, "N", 1) {
+                (2.8, 46.)
+            } else {
+                (3.65, 72.)
+            };
+            return (
+                (3.65 + (h - 1.7), 0.45 * 2_f64.sqrt()),
+                (72. + (c - 35.), 10. * 2_f64.sqrt()),
+            );
+        }
+
+        // Five- and six-membered donor-N rings can be conjugated
+        // without a fully alternating cycle. Use a broad aromatic
+        // starting H shift without changing atom flags or J topology.
+        if atom.charge == 0
+            && heavy == 2
+            && (attached(i, "N", 1) || attached(i, "N", 2))
+            && (attached(i, "C", 2) || attached(i, "N", 2))
+        {
+            let mut paths = vec![vec![i]];
+            while let Some(path) = paths.pop() {
+                for &(j, order) in &g[*path.last().unwrap()] {
+                    if j == i && path.len() >= 5 && order != 3 {
+                        return ((7.35, 0.45), (135., 10.));
+                    }
+                    if path.len() == 6 || path.contains(&j) || order == 3 {
+                        continue;
+                    }
+                    let other = &self.atoms[j];
+                    if other.charge == 0
+                        && (other.element == "N"
+                            || other.element == "C"
+                                && (other.aromatic || g[j].iter().any(|&(_, o)| o == 2)))
+                    {
+                        let mut next = path.clone();
+                        next.push(j);
+                        paths.push(next);
+                    }
+                }
+            }
+        }
         let (h, c) = if carbonyl(i) {
             let ester = attached(i, "O", 1) || attached(i, "N", 1);
             (
@@ -380,12 +438,35 @@ impl Molecule {
                             _ => (0., 0.),
                         }
                     }
-                    "C" => match d {
-                        0 => (0., 10.),
-                        1 => (-0.15, 1.),
-                        2 => (-0.05, 0.),
-                        _ => (-0.17, -3.),
-                    },
+                    // Use the existing aryl / azaaryl H increments as broad
+                    // first approximations for an extended carbonyl pi system.
+                    // Keep all carbon priors and the coupling model unchanged.
+                    "C" => {
+                        // Compare the two conjugated substituents to the existing
+                        // aryl and azaaryl H increments. Keep the C priors.
+                        let acyl = |u: usize| {
+                            self.atoms[u].element == "C"
+                                && g[u]
+                                    .iter()
+                                    .any(|&(v, o)| o == 2 && self.atoms[v].element == "O")
+                        };
+                        let direct = order == 1 && acyl(k);
+                        let conjugated = direct
+                            || order == 1
+                                && g[k].iter().any(|&(l, o)| {
+                                    o == 2
+                                        && self.atoms[l].element == "C"
+                                        && g[l].iter().any(|&(r, b)| b == 1 && acyl(r))
+                                });
+                        match d {
+                            0 => (0., 10.),
+                            1 if direct => (0.55, 1.),
+                            1 if conjugated => (0.4, 1.),
+                            1 => (-0.15, 1.),
+                            2 => (if conjugated { 0.02 } else { -0.05 }, 0.),
+                            _ => (if conjugated { 0. } else { -0.17 }, -3.),
+                        }
+                    }
                     "O" | "N" => match d {
                         0 => (0., 26.),
                         1 => (-0.5, -13.),
