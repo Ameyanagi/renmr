@@ -151,7 +151,13 @@ impl Workspace {
                     if via_hsqc {
                         items = items.push(sub("δ on marked sites · tentative via HSQC"));
                     }
-                    if one {
+                    if one && (d.coupling_channel() || self.sheet == Sheet::Couplings) {
+                        items = items.push(self.coupling_inspector(d, m));
+                    } else if one {
+                        if d.has_hydride(m) {
+                            items = items
+                                .push(ghost("Fit a metal hydride…", Msg::Sheet(Sheet::Couplings)));
+                        }
                         let mut actions = row![].spacing(5).align_y(Center);
                         if predicted.is_some() || d.analysis.is_some() {
                             if d.analysis.is_some() {
@@ -410,7 +416,7 @@ impl Workspace {
                     .push(text_input("SMILES",&self.draft).id("structure-input").on_input(Msg::Input).on_submit(Msg::ApplyStructure).padding(9).size(14))
                     .push(row![primary("Use structure",Msg::ApplyStructure).width(Fill),ghost("Find by formula",Msg::Tab(Tab::Search))].align_y(Center).spacing(6));
                 }
-                if one {
+                if one && self.sheet != Sheet::Couplings {
                     items = items.push(Space::new().height(4)).push(hair());
                     if let Some(p) = self.focus() {
                         let group = d.group(p);
@@ -611,7 +617,7 @@ impl Workspace {
                         items =
                             items.push(sub("Select a signal on the spectrum to inspect it here."));
                     }
-                } else {
+                } else if !one {
                     items = items.push(hair()).push(title("Cross-peak detail"));
                     if let (Some(x), Some(y)) = (self.selected, self.indirect_selected) {
                         if let Some((parent, ratio)) = d.stronger_neighbor(x, y) {

@@ -168,7 +168,7 @@ fn invalid_input_is_rejected() {
         "C11",
         "C@F",
         "RuC",
-        "[Fe]C",
+        "[Xe]C",
         "[Ru]:c1ccccc1",
         "[Ru]C(C)(C)(C)C",
         r#"{"atoms":[{"id":5,"element":"O"}],"bonds":[{"a":5,"b":9,"order":1}]}"#,

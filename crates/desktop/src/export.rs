@@ -102,6 +102,10 @@ fn csv(d: &Document, mixture: Option<&renmr::spin::MixtureFit>) -> String {
         } else {
             "ppm,measured\n"
         });
+        if d.coupled.result.is_some() && mixture.is_none() {
+            out.pop();
+            out.push_str(",window_fit,window_residual,window_baseline\n");
+        }
         for (i, z) in s.data.iter().enumerate() {
             write!(out, "{},{}", x.ppm(i), z.re).unwrap();
             if let Some(m) = mixture {
@@ -113,6 +117,21 @@ fn csv(d: &Document, mixture: Option<&renmr::spin::MixtureFit>) -> String {
                 .unwrap();
             } else if let Some(a) = &d.analysis {
                 write!(out, ",{},{}", a.fit.simulated[i], a.fit.residual[i]).unwrap();
+            }
+            if let Some(r) = d.coupled.result.as_ref().filter(|_| mixture.is_none()) {
+                if r.window.contains(&i)
+                    && r.fit.evidence != renmr::spin::heteronuclear::Evidence::NoSignal
+                {
+                    let k = i - r.window.start;
+                    write!(
+                        out,
+                        ",{},{},{}",
+                        r.fit.simulated[k], r.fit.residual[k], r.fit.baseline[k]
+                    )
+                    .unwrap();
+                } else {
+                    out.push_str(",,,");
+                }
             }
             out.push('\n');
         }
@@ -362,7 +381,7 @@ fn text_report(
     workspace: Option<&Workspace>,
 ) -> String {
     let s = &d.spectrum;
-    let parsed = if workspace.is_none() && d.analysis.is_some() {
+    let parsed = if workspace.is_none() && (d.analysis.is_some() || d.coupled.result.is_some()) {
         structure::parse_unlaid(source).ok()
     } else {
         None
@@ -646,6 +665,14 @@ fn text_report(
                 m.ppm, m.label, m.area
             )
             .unwrap();
+        }
+    }
+    if let Some(r) = &d.coupled.result {
+        r.write_report(&mut out, d);
+        if d.analysis.is_none()
+            && let Some(m) = molecule.filter(|m| m.revision == r.model.revision)
+        {
+            describe_structure(&mut out, m);
         }
     }
     if let Some(a) = &d.analysis {
@@ -1168,6 +1195,7 @@ mod tests {
             raw: s.clone(),
             spectrum: s,
             settings: Default::default(),
+            coupled: Default::default(),
             estimated_phase: None,
             review_broadening_hz: None,
             history: vec![],
