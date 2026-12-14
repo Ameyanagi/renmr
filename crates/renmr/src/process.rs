@@ -23,7 +23,8 @@ pub struct Options {
     pub mixed_sign: Option<bool>,
     pub baseline: bool,
     pub baseline_method: BaselineMethod,
-    /// Target number of median anchors along the direct axis. The minimum window is 32 samples.
+    /// Smoothing intervals on the direct axis. The robust complex 1D fit
+    /// can sample up to four medians per interval, with at least 32 points each.
     pub baseline_anchors: usize,
     /// Try an isolated near-zero proton reference corroborated by a chloroform line.
     pub auto_reference: bool,
@@ -329,7 +330,7 @@ fn correct_1d(
         }
     }
     if automatic && options.baseline {
-        baseline(
+        baseline::spectrum(
             &mut out.data,
             options.baseline_anchors,
             options.baseline_method,

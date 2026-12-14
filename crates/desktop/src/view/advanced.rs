@@ -470,7 +470,7 @@ impl Workspace {
                                     false
                                 )
                                 .padding(4),
-                                num(format!("{anchors} anchors")),
+                                num(format!("{anchors} intervals")),
                                 tool(
                                     Icon::Plus,
                                     "",
@@ -481,16 +481,35 @@ impl Workspace {
                             ]
                             .spacing(4)
                             .align_y(Center),
-                            "Fewer anchors protect broad peaks. More anchors follow local drift.",
+                            "Fewer intervals protect broad peaks. More intervals follow local drift.",
                         ));
                     }
                     if !two && d.settings.baseline {
-                        options = options.push(check(
-                            "Show trace before baseline correction",
-                            self.preview_before_baseline && self.phase_preview.is_some(),
-                            Msg::BeforeBaseline,
-                            plot::PREVIEW,
-                        ));
+                        let shown =
+                            |mode| self.correction_view == mode && self.phase_preview.is_some();
+                        options = options.push(
+                            row![
+                                hint(
+                                    check(
+                                        "Before correction",
+                                        shown(CorrectionView::BeforeBaseline),
+                                        Msg::BeforeBaseline,
+                                        plot::PREVIEW
+                                    ),
+                                    "Overlay the trace before the applied baseline correction.",
+                                ),
+                                hint(
+                                    check(
+                                        "Removed curve",
+                                        shown(CorrectionView::RemovedBaseline),
+                                        Msg::RemovedBaseline,
+                                        plot::PREVIEW
+                                    ),
+                                    "Overlay the subtracted baseline at the same intensity scale.",
+                                )
+                            ]
+                            .spacing(12),
+                        );
                     }
                     if raw {
                         options = options.push(label(

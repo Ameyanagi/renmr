@@ -543,7 +543,7 @@ fn text_report(
                 if s.axes.len() == 1 {
                     write!(out, " ({})", crate::work::baseline_name(p.baseline_method)).unwrap();
                 }
-                write!(out, "   Target anchors {}", p.baseline_anchors).unwrap();
+                write!(out, "   Smoothing intervals {}", p.baseline_anchors).unwrap();
             }
         }
         out.push('\n');

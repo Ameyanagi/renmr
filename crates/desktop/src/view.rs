@@ -459,10 +459,12 @@ impl Workspace {
                         )
                         .push(
                             txt(
-                                if self.preview_before_baseline {
-                                    "Before baseline correction"
-                                } else {
-                                    "Correction preview · current grid"
+                                match self.correction_view {
+                                    CorrectionView::Pending => "Correction preview · current grid",
+                                    CorrectionView::BeforeBaseline => "Before baseline correction",
+                                    CorrectionView::RemovedBaseline => {
+                                        "Removed baseline · same scale"
+                                    }
                                 },
                                 12.,
                                 plot::PREVIEW,

@@ -59,7 +59,9 @@ A real-only spectrum has no measured quadrature channel for this correction. Reo
 
 ## Preserve broad peaks
 
-Use **Show trace before baseline correction**. Compare the wings and area of a broad feature with correction on and off. Start with **Robust**, which downweights peaks of either sign. Fewer anchors make the baseline less flexible. Try **AsLS** or **arPLS** for mostly positive spectra. The [methods guide](processing-research.md) explains the weighting and diagnostics.
+Select **Before correction** to see the input to the applied baseline step. Select **Removed curve** to see exactly what was subtracted on the same intensity scale. Both views follow the applied phase and grid, even while you edit settings. Toggle the active view off to return to the corrected trace alone.
+
+If the removed curve follows a resonance, compare the wings and area with correction on and off. Start with **Robust**, which downweights peaks of either sign. Fewer smoothing intervals make the baseline less flexible. Try **AsLS** or **arPLS** for mostly positive spectra. The [methods guide](processing-research.md) explains the weighting and diagnostics.
 
 ## Subtract a recorded blank
 

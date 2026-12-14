@@ -532,6 +532,14 @@ pub enum Work {
     PeakTable(Arc<Vec<renmr::reference::Entry>>),
     Library(Arc<renmr::shiftdb::Search>),
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CorrectionView {
+    #[default]
+    Pending,
+    BeforeBaseline,
+    RemovedBaseline,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessStep {
     Phase,
@@ -561,6 +569,7 @@ pub enum Msg {
     PhasePivot(Option<f64>),
     Estimate2D,
     BeforeBaseline,
+    RemovedBaseline,
     SolventReference(f64, f64),
     Subtract(usize),
     FidStart,
@@ -706,7 +715,7 @@ pub struct Workspace {
     pub blank_scale: String,
     pub fid_start: bool,
     pub phase_preview: Option<Vec<f64>>,
-    pub(crate) preview_before_baseline: bool,
+    pub(crate) correction_view: CorrectionView,
     pub(crate) phase_pivot: Option<f64>,
     last_zoom: Option<iced::time::Instant>,
     pub embedded: bool,
@@ -2099,12 +2108,17 @@ impl Workspace {
                 self.hide_residual = !self.hide_residual;
                 self.cache.clear()
             }
-            Msg::BeforeBaseline => {
-                if self.preview_before_baseline && self.phase_preview.is_some() {
+            Msg::BeforeBaseline | Msg::RemovedBaseline => {
+                let view = if matches!(msg, Msg::BeforeBaseline) {
+                    CorrectionView::BeforeBaseline
+                } else {
+                    CorrectionView::RemovedBaseline
+                };
+                if self.correction_view == view && self.phase_preview.is_some() {
                     self.phase_preview = None;
                     self.cache.clear();
                 } else if self.docs[self.active].settings.baseline {
-                    self.preview_corrections(true);
+                    self.preview_corrections(view);
                 }
             }
             Msg::PhasePivot(pivot) => {
@@ -2128,7 +2142,7 @@ impl Workspace {
             Msg::Parameter(i, s) => {
                 self.params[i] = s;
                 if i < 2 && self.docs[self.active].can_phase_1d {
-                    self.preview_corrections(false);
+                    self.preview_corrections(CorrectionView::Pending);
                 } else {
                     self.phase_preview = None;
                     self.cache.clear();
@@ -2142,11 +2156,11 @@ impl Workspace {
             }
             Msg::BaselineAnchors(n) => {
                 self.opts.baseline_anchors = n;
-                self.preview_corrections(false);
+                self.preview_corrections(CorrectionView::Pending);
             }
             Msg::BaselineMethod(method) => {
                 self.opts.baseline_method = method;
-                self.preview_corrections(false);
+                self.preview_corrections(CorrectionView::Pending);
             }
             Msg::Estimate2D => {
                 if self.opts.signed_2d {
@@ -2200,7 +2214,7 @@ impl Workspace {
                     if d.raw.processed {
                         self.opts.reprocess_1d = self.opts.baseline || self.opts.auto_phase;
                     }
-                    self.preview_corrections(false);
+                    self.preview_corrections(CorrectionView::Pending);
                 }
             }
             Msg::Inspect(ppm) => {
@@ -3172,6 +3186,20 @@ mod tests {
         assert!(preview.iter().zip(&before.data).all(|(actual, expected)| {
             (actual - expected.re).abs() < 1e-7 * expected.re.abs().max(1.)
         }));
+        let _ = w.update(Msg::RemovedBaseline);
+        let curve = w.phase_preview.as_ref().unwrap();
+        let after = &w.docs[0].spectrum.data;
+        assert_eq!(curve.len(), before.data.len());
+        assert!(
+            curve
+                .iter()
+                .zip(after)
+                .zip(&before.data)
+                .all(|((&v, a), b)| { (v + a.re - b.re).abs() < 1e-7 * b.re.abs().max(1.) })
+        );
+        let _ = w.update(Msg::RemovedBaseline);
+        assert!(w.phase_preview.is_none());
+        let _ = w.update(Msg::BeforeBaseline);
         let _ = w.update(Msg::BeforeBaseline);
         assert!(w.phase_preview.is_none());
     }
