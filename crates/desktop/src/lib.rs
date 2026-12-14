@@ -16,9 +16,13 @@ pub use simulation::SimulationField;
 pub use work::{Sheet, Tab};
 
 /// Development packages carry the source revision from the packaging workflow.
+fn dev_revision() -> Option<&'static str> {
+    option_env!("RENMR_DEV_REVISION").filter(|sha| sha.get(..12).is_some())
+}
+
 pub fn build_title() -> String {
-    match option_env!("RENMR_DEV_REVISION").and_then(|sha| sha.get(..12)) {
-        Some(revision) => format!("ReNMR Dev · {revision}"),
+    match dev_revision() {
+        Some(revision) => format!("ReNMR Dev · {}", &revision[..12]),
         None => "ReNMR".into(),
     }
 }

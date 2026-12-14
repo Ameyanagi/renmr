@@ -4,7 +4,7 @@ If you already have ReNMR, launch the desktop application or open the standalone
 
 ## Development builds
 
-Look for **ReNMR Dev** on the [downloads page](https://github.com/Ameyanagi/renmr/releases). The 12 characters after `dev-` in each filename identify the source commit. The same revision appears in the Help panel, and the full identifier is in `COMMIT.txt`. Extract the archive in its own folder to keep other installations intact.
+Look for **ReNMR Dev** on the [downloads page](https://github.com/Ameyanagi/renmr/releases). The 12 characters after `dev-` in each filename identify the source commit. The same revision appears in the window title and Help panel. The analysis report and `COMMIT.txt` include the full commit ID. Extract the archive in its own folder to keep other installations intact.
 
 Start the application for your platform, or open **ReNMR.html** in the Web package. The separate [ReNMR-DE.html](ReNMR-DE.html) works offline and includes a practice spectrum for automatic assignment. Development snapshots are experimental. Keep your original data and check assignments against the spectrum.
 

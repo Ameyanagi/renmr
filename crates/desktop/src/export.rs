@@ -375,12 +375,16 @@ fn text_report(
                 .as_ref()
                 .is_none_or(|a| m.revision == a.prediction.revision)
         });
-    let mut out = format!(
-        "ReNMR {}   |   {}   |   {}\n",
-        env!("CARGO_PKG_VERSION"),
-        d.name,
-        d.label()
-    );
+    let version = env!("CARGO_PKG_VERSION");
+    let mut out = match crate::dev_revision() {
+        Some(sha) => format!(
+            "{}   |   {}   |   {}\nPackage version   {version}   Source commit   {sha}\n",
+            crate::build_title(),
+            d.name,
+            d.label()
+        ),
+        None => format!("ReNMR {version}   |   {}   |   {}\n", d.name, d.label()),
+    };
     let mut warnings: Vec<_> = s.warnings.iter().collect();
     if let Some(difference) = &d.difference {
         writeln!(
@@ -910,6 +914,26 @@ mod tests {
     use crate::work::{Analysis, Msg, Workspace};
     use renmr::{Axis, C, Dataset, case, structure};
     use std::sync::Arc;
+
+    #[test]
+    fn report_identifies_the_packaged_build() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let report = String::from_utf8(workspace_report(&w).1).unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        match option_env!("RENMR_DEV_REVISION") {
+            Some(sha) if !sha.is_empty() => {
+                assert!(report.starts_with(&format!("ReNMR Dev · {}   |", &sha[..12])));
+                assert!(report.contains(&format!(
+                    "Package version   {version}   Source commit   {sha}\n"
+                )));
+            }
+            _ => {
+                assert!(report.starts_with(&format!("ReNMR {version}   |")));
+                assert!(!report.contains("Source commit"));
+            }
+        }
+    }
 
     #[test]
     fn mixture_comparison_exports_and_clears_on_switch() {
