@@ -147,31 +147,32 @@ impl Document {
 
     /// One range per signal, with the same picked lines on the same sides
     /// of its boundaries. Refuse empty ranges, cropped limbs and merged groups.
-    pub(crate) fn matching_ranges(&self) -> Option<Vec<usize>> {
-        if !self.custom_ranges || self.groups.is_empty() || self.regions.len() != self.groups.len()
-        {
-            return None;
+    pub(crate) fn matching_ranges(&self) -> Result<Vec<usize>, &'static str> {
+        if !self.custom_ranges || self.groups.is_empty() {
+            return Err("Start from the signal ranges and edit their boundaries.");
+        }
+        if self.regions.len() != self.groups.len() {
+            return Err(
+                "Apply needs one range per signal. Keep split areas separate or undo the split.",
+            );
         }
         let mut used = vec![false; self.groups.len()];
-        self.groups
-            .iter()
-            .map(|g| {
-                let i = self.region_at(g.ppm)?;
-                let (hi, lo, area) = self.regions[i];
-                let [a, b] = g.interval_ppm;
-                if used[i]
-                    || area <= 0.
-                    || self
-                        .peaks
-                        .iter()
-                        .any(|p| (lo..=hi).contains(p) != (a..=b).contains(p))
-                {
-                    return None;
-                }
-                used[i] = true;
-                Some(i)
-            })
-            .collect()
+        self.groups.iter().map(|g| {
+            let i=self.region_at(g.ppm).ok_or("Each signal center must stay inside its range.")?;
+            let (hi,lo,area)=self.regions[i];
+            if used[i] {
+                return Err("One range covers several signal centers. Separate the ranges first.");
+            }
+            if area<=0. {
+                return Err("Each range needs a positive area. Check phase, baseline and limits.");
+            }
+            let [a,b]=g.interval_ppm;
+            if self.peaks.iter().any(|p| (lo..=hi).contains(p)!=(a..=b).contains(p)){
+                return Err("A boundary changed the picked lines in a signal. Keep its original lines together.");
+            }
+            used[i]=true;
+            Ok(i)
+        }).collect()
     }
 
     /// A range midpoint is not a measured shift. Carry a selection into
@@ -498,9 +499,12 @@ impl Workspace {
             return Task::none();
         }
         if matches!(msg, Msg::ApplySignalRanges) {
-            let Some(indices) = d.matching_ranges() else {
-                self.status = "Each signal needs one range with all its original lines.".into();
-                return Task::none();
+            let indices = match d.matching_ranges() {
+                Ok(indices) => indices,
+                Err(reason) => {
+                    self.status = reason.into();
+                    return Task::none();
+                }
             };
             self.checkpoint("link to Signals");
             let d = &mut self.docs[self.active];

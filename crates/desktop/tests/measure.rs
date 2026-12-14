@@ -284,10 +284,12 @@ fn apply_area_edits_requires_intact_line_membership_and_is_reversible() {
     assert!(w.docs[0].custom_ranges);
     send(&mut w, Msg::Plot(Action::Resize(i, hi, ppm + 0.003)));
     send(&mut w, Msg::ApplySignalRanges);
+    assert!(w.status.contains("signal center"));
     assert!(w.docs[0].custom_ranges);
     assert_eq!(w.docs[0].groups[i].area, original);
     send(&mut w, Msg::Plot(Action::Split((hi + ppm + 0.003) / 2.)));
     send(&mut w, Msg::ApplySignalRanges);
+    assert!(w.status.contains("one range per signal"));
     assert_eq!(w.docs[0].regions.len(), w.docs[0].groups.len() + 1);
     assert!(w.docs[0].custom_ranges);
 }
