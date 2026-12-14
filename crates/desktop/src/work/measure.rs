@@ -136,7 +136,7 @@ impl Document {
         self.refresh_signal_checks();
     }
 
-    /// Exact picked singlet identity only. Proximity to a candidate cannot
+    /// Exact picked group identity only. Proximity to a candidate cannot
     /// transfer the satellite annotation to a different signal.
     pub(crate) fn satellite_for(&self, ppm: f64) -> Option<&spin::SatelliteHint> {
         self.picks
@@ -910,6 +910,34 @@ mod tests {
         let _ = w.update(Msg::Restore);
         assert_eq!(report(&w), before);
         assert!(w.docs[0].analysis.is_none());
+    }
+
+    #[test]
+    fn editing_the_recorded_triplet_rebuilds_the_satellite_links() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let report =
+            |w: &Workspace| String::from_utf8(crate::export::workspace_report(w).1).unwrap();
+        let before = report(&w);
+        let tag = "Possible ¹³C satellite of 1.28961 ppm";
+        assert_eq!(before.matches(tag).count(), 2);
+        let flank = w.docs[0]
+            .groups
+            .iter()
+            .find(|g| (g.ppm - 1.415).abs() < 0.001)
+            .unwrap()
+            .ppm;
+        let p = w.docs[0]
+            .peaks
+            .iter()
+            .copied()
+            .min_by(|a, b| (a - flank).abs().total_cmp(&(b - flank).abs()))
+            .unwrap();
+        let _ = w.update(Msg::PeakPicking);
+        let _ = w.update(Msg::DeletePeak(p));
+        assert!(!report(&w).contains(tag));
+        let _ = w.update(Msg::Restore);
+        assert_eq!(report(&w), before);
     }
 
     #[test]

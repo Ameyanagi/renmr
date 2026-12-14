@@ -89,3 +89,75 @@ fn disjoint_pairs_allowed() {
     ]);
     assert_eq!(check_satellites(&d, &spin::multiplets(&d)).len(), 2);
 }
+fn repeated(weights: &[f64], partial: bool) -> Vec<(f64, f64)> {
+    let mut lines = vec![];
+    for (center, scale) in [(0., 1.), (64., R), (-66., R)] {
+        for (i, weight) in weights.iter().enumerate() {
+            let hz = 7. * (i as f64 - (weights.len() - 1) as f64 * 0.5);
+            lines.push((center + hz, scale * weight));
+        }
+    }
+    if partial {
+        // Raises the automatic pick threshold above both weak outer lines.
+        lines.push((135., 3.65));
+    }
+    lines
+}
+#[test]
+fn repeated_profiles_need_trace_support_for_every_line() {
+    for (weights, pattern, partial) in [
+        (&[1., 1.][..], "d", "d"),
+        (&[0.5, 1., 0.5], "t", "s"),
+        (&[1. / 3., 1., 1., 1. / 3.], "q", "d"),
+    ] {
+        for reduced in [false, true] {
+            let mut lines = repeated(weights, reduced);
+            let data = trace(&lines);
+            let mut groups = spin::multiplets(&data);
+            groups.reverse();
+            let hints = check_satellites(&data, &groups);
+            assert_eq!(hints.len(), 1, "{groups:?}");
+            let h = hints[0];
+            assert_eq!(groups[h.parent].label, pattern);
+            for index in [h.high, h.low] {
+                assert_eq!(groups[index].label, if reduced { partial } else { pattern });
+            }
+            assert!((h.separation_hz - 130.).abs() < 0.05);
+            assert!((h.midpoint_offset_hz + 1.).abs() < 0.05);
+            // Remove a predicted outer transition without touching any picked
+            // centers. The label alone must never stand in for the missing line.
+            lines.remove(weights.len());
+            let one_missing = trace(&lines);
+            assert!(check_satellites(&one_missing, &groups).is_empty());
+        }
+    }
+}
+#[test]
+fn extra_transition_and_uncertain_parent_veto_a_repeated_triplet() {
+    let mut lines = repeated(&[0.5, 1., 0.5], true);
+    let data = trace(&lines);
+    let mut groups = spin::multiplets(&data);
+    let h = check_satellites(&data, &groups)[0];
+    groups[h.parent].additional_lines = 1;
+    assert!(check_satellites(&data, &groups).is_empty());
+    lines.push((72.5, 0.18 * R));
+    let impure = trace(&lines);
+    assert!(check_satellites(&impure, &spin::multiplets(&impure)).is_empty());
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ethyl_acetoacetate_triplets_repeat_but_quartet_is_mixed() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/bmse000944/nmr/set01/1H");
+    let raw = renmr::open(&path).unwrap();
+    let data = renmr::process::process(&raw, &Default::default()).unwrap();
+    let groups = spin::multiplets(&data);
+    let hints = check_satellites(&data, &groups);
+    assert_eq!(hints.len(), 1);
+    let h = hints[0];
+    assert!((groups[h.parent].ppm - 1.290).abs() < 0.002);
+    assert_eq!(groups[h.high].label, "t");
+    assert_eq!(groups[h.low].label, "t");
+    assert!((h.separation_hz - 127.2).abs() < 0.1);
+    assert!(h.agreement >= 0.90);
+}

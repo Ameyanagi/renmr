@@ -67,6 +67,17 @@ Here the window contains an added impurity. The measured ratio exceeds the expec
 
 For a proposed satellite pair, **high / low** orders the two windows by ppm. Each percentage divides the measured area by the parent window area. In this synthetic trace, tails and the baseline inflate both fractions. Use the numbers to inspect the windows. They cannot establish isotopic abundance.
 
+### Inspect a possible ¹³C satellite of a proton multiplet
+
+Select the **1.290 ppm** triplet in **Signals** on the unmodified [BMSE000944 recording](https://doi.org/10.13018/BMSE000944) (Jofre, Anderson and Markley). Click **High** or **Low** in Signal detail to inspect the weaker groups. Each repeats the approximately 7.15 Hz spacing. The two groups are 127.21 Hz apart and their midpoint is 0.89 Hz upfield of the parent. Another component could imitate this pattern.
+
+[![Signals shows the parent triplet between two possible satellites, with spacing and measured areas at right.](images/triplet-review.png)](images/triplet-review.png)
+
+ReNMR compares the measured profiles of both flanks with a scaled copy of an isolated doublet, triplet or quartet. It checks separations of 100–180 Hz and allows a small upfield offset. If the peak list misses both outer lines of a weak triplet or quartet, the sampled trace must still resolve them. The table keeps the pattern that was actually picked. A missing hint leaves the relationship open.
+
+These labels leave the peak list, integration windows, reference and spin fit unchanged. Nearby tails and processing choices can strongly bias the two percentages. In this example they differ by over a factor of five. Check the local baseline before interpreting either number.
+
+
 ### Adjust integration ranges
 
 Press **I** or open **Integrals**. For a ¹H experiment with grouped signals, the initial ranges follow **Signals**. Select the target icon on a row and supply the proton count only if you know it. With no count, 1.00 means one reference area. While linked, changing the reference or its count updates both tables. The reference stays at the chosen count by definition.

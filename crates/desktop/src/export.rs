@@ -832,7 +832,7 @@ fn text_report(
     }
     if !groups.is_empty() {
         if !d.picks.satellite_hints.is_empty() {
-            out.push_str("\nPossible satellite pairs are profile matches only. Other singlets can mimic them. Areas unchanged.\n");
+            out.push_str("\nPossible satellite pairs are profile matches only. Other signals can mimic them. Tails and unpicked outer lines can bias the areas. Areas unchanged.\n");
         }
         out.push_str("\nObserved multiplets, first-order estimates\nModel H sums fitted site counts within each integration window, including split pairs. A dash means no reliable comparison.\n");
         writeln!(
@@ -1405,6 +1405,7 @@ mod tests {
         d.area_basis = crate::work::AreaBasis::Manual(anchor.area);
         other.additional_lines = 2;
         d.groups = vec![other, anchor];
+        d.picks.satellite_hints.clear();
         assert_eq!(d.matched_h(), Some((2.4, 3)));
         let report = String::from_utf8(encode(d, true, &w.source, None).1).unwrap();
         assert!(report.contains("2 extra outside main pattern"));
