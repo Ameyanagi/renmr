@@ -57,6 +57,8 @@ Use **Simulation → Fit mixture…** to fit multiple quantum reference profiles
 | NMRPipe | Uniform 1D and 2D quadrature data | Fully transformed 1D and 2D with real indirect axis. No partial transforms |
 | UCSF / Sparky | — | Tiled real 1D and 2D. Synthetic tests |
 
+For a Varian 1D array of one delay or decoupler offset, open **Experiments** to select individual traces in acquisition order. Each step keeps the recorded setting, including repeats.
+
 Support is specific to these layouts. No 3D or higher-dimensional analysis, NUS reconstruction, or universal vendor compatibility is claimed. The file import budget is 512 MiB per selected native path or unpacked ZIP. A browser selection shares one 512 MiB budget. Processing and zero filling require additional RAM.
 
 Raw 2D defaults to magnitude, which discards editing signs. **Process → Signed 2D** is available for paired States, States-TPPI and echo/antiecho data. Choose **Estimate both phase axes** for automatic direct and indirect phase estimates. Editable angles then adjust each estimate. With estimation off, enter absolute angles. Both pivots are at the respective carriers. Verify polarity on a known correlation. The bundled Bruker HSQC gives its four main correlations with direct zero-order phase −90° and the other angles at zero. This setting is specific to that acquisition. Imported real frequency-domain planes retain signed intensities.

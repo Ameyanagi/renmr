@@ -305,6 +305,7 @@ pub fn read(text: &str) -> Result<Dataset> {
         processed,
         assumed_tms_ppm: None,
         mixed_sign: None,
+        array_step: None,
         scans: get("$NS").parse::<u32>().ok().filter(|&v| v > 0),
         receiver_gain: get("$RG")
             .parse::<f64>()

@@ -81,7 +81,19 @@ impl Workspace {
         }
         let mut list = column![top].spacing(8).width(Fill);
         if self.docs.len() > 1 {
-            list = list.push(sub("Include only spectra from the same sample. Folder names alone cannot verify a match."));
+            if let Some(step) = &d.raw.array_step {
+                list = list.push(sub(format!(
+                    "Series · {} of {}   {} = {} {}",
+                    step.number, step.total, step.parameter, step.value, step.unit
+                )));
+                list = list.push(sub(if step.unit == "s" {
+                    "Delays are instrument settings. Verify elapsed time separately. Overlays are normalized."
+                } else {
+                    "The parameter is the decoupler setting. Overlays are normalized."
+                }));
+            } else {
+                list = list.push(sub("Include only spectra from the same sample. Folder names alone cannot verify a match."));
+            }
             if self.results.is_some() || self.docs.iter().any(|doc| doc.analysis.is_some()) {
                 list = list.push(warning("Changing evidence clears fits and rankings."));
             }

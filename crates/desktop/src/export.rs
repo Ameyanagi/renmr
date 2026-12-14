@@ -435,11 +435,20 @@ fn text_report(
             .unwrap();
         }
     }
+    if let Some(step) = &d.raw.array_step {
+        writeln!(
+            out,
+            "VNMR series   {} of {}   {} = {} {}",
+            step.number, step.total, step.parameter, step.value, step.unit
+        )
+        .unwrap();
+    }
     if let Some(scans) = d.raw.scans {
         writeln!(out, "Scans   {scans}").unwrap();
     }
     if let Some(gain) = d.raw.receiver_gain {
-        writeln!(out, "Receiver gain   {gain}").unwrap();
+        let unit = if d.raw.vendor == "Varian" { " dB" } else { "" };
+        writeln!(out, "Receiver gain   {gain}{unit}").unwrap();
     }
     if s.axes.len() == 1
         && d.quality.is_none()
