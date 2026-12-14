@@ -365,6 +365,35 @@ impl Analysis {
     pub fn pooled_overlap(&self) -> bool {
         matches!(self.fit.methylene, Some(spin::MethyleneReview::Unresolved))
     }
+    pub(crate) fn geometry_review(
+        &self,
+        molecule: &structure::Molecule,
+        axis: &renmr::Axis,
+    ) -> Vec<structure::KarplusCheck> {
+        let mut checks = molecule.karplus_review(&self.prediction, &self.fit, axis);
+        let bin = axis.width_hz / axis.points as f64;
+        for (k, check) in checks.iter_mut().enumerate().filter(|(_, c)| c.review) {
+            let [lo, hi] = self.fit.coupling_bounds_hz[k];
+            let [i, j] = check.sites;
+            let width = self.fit.width_hz(i).max(self.fit.width_hz(j));
+            let value = check.fitted_hz;
+            let reason = if hi - lo < 2. * width || value <= lo + bin || value >= hi - bin {
+                "J is constrained. Try a wider fit before comparing geometry."
+            } else if self.conflict() || self.local_error.is_some_and(|v| v > 0.35) {
+                "Check the assignment and residuals before comparing geometry."
+            } else if self.fit.system.couplings.len() > 1
+                && matches!(self.fragment, Some(FragmentStatus::Ambiguous))
+            {
+                "Competing placements. Check which pair gives this coupling."
+            } else {
+                continue;
+            };
+            check.review = false;
+            check.note = reason.into();
+        }
+        checks
+    }
+
     pub fn conflict(&self) -> bool {
         self.fit.poor_match || self.checks.as_ref().is_ok_and(|c| c.poor_match)
     }
@@ -4311,5 +4340,103 @@ mod tests {
         assert!(w.docs[0].analysis.as_ref().unwrap().conflict());
         let _ = w.update(Msg::Formula("C3H6O".into()));
         assert!(w.results.is_none());
+    }
+
+    #[test]
+    fn karplus_review_gates_constrained_or_conflicted_fits_and_exports_details() {
+        let mut mol = structure::parse("ClC(Br)C(Cl)Br").unwrap();
+        let mut c = structure::Conformer {
+            weight: 1.,
+            xyz: std::collections::BTreeMap::new(),
+            hydrogens: std::collections::BTreeMap::new(),
+        };
+        for (side, [parent, cl, br]) in [[2, 1, 3], [4, 5, 6]].into_iter().enumerate() {
+            let x = side as f64 * 1.54;
+            c.xyz.insert(parent, [x, 0., 0.]);
+            for (i, (id, length)) in [(0, 1.09), (cl, 1.77), (br, 1.94)].into_iter().enumerate() {
+                let a = i as f64 * std::f64::consts::TAU / 3. + side as f64 * std::f64::consts::PI;
+                let r = length * (8f64).sqrt() / 3.;
+                let point = [
+                    x + (2. * side as f64 - 1.) * length / 3.,
+                    r * a.cos(),
+                    r * a.sin(),
+                ];
+                if id == 0 {
+                    c.hydrogens.insert(parent, vec![point]);
+                } else {
+                    c.xyz.insert(id, point);
+                }
+            }
+        }
+        mol.conformers.push(c);
+        let axis = renmr::Axis {
+            nucleus: "1H".into(),
+            frequency_mhz: 400.,
+            width_hz: 2000.,
+            center_ppm: 2.,
+            points: 8192,
+            ..Default::default()
+        };
+        let mut prediction = mol.predict("1H").unwrap();
+        for (s, ppm) in prediction.system.spins.iter_mut().zip([1., 3.]) {
+            s.ppm = ppm;
+            s.pinned = true;
+        }
+        prediction.system.couplings[0].hz = 4.;
+        let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
+        let measured = spin::simulate(&prediction.system, &ppm, axis.frequency_mhz).unwrap();
+        let fit = spin::fit(&prediction.system, &ppm, &measured, axis.frequency_mhz).unwrap();
+        let raw = Arc::new(renmr::Dataset {
+            processed: true,
+            axes: vec![axis.clone()],
+            data: measured.iter().map(|&re| renmr::C::new(re, 0.)).collect(),
+            ..Default::default()
+        });
+        let mut doc = Document::new("karplus.dx".into(), raw, Options::default()).unwrap();
+        let base = Analysis {
+            initial: prediction.system.clone(),
+            lines: spin::lines(&fit.system, axis.frequency_mhz).unwrap(),
+            prediction,
+            fit,
+            checks: Err("none".into()),
+            fragment: None,
+            local_error: None,
+        };
+        let flagged = base.geometry_review(&mol, &axis);
+        assert!(flagged[0].review);
+        doc.analysis = Some(Arc::new(base.clone()));
+        let mut w = Workspace::default();
+        w.docs.push(doc);
+        w.molecule = Some(mol.clone());
+        let report = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
+        assert!(report.contains("Karplus review · vicinal ³JHH (Hz)"));
+        assert!(report.contains("Check geometry · Review |J| over 4 Hz"));
+
+        // Constrained J near a search limit or narrow window withholds the UI flag.
+        let mut clipped = base.clone();
+        clipped.fit.coupling_bounds_hz[0] = [3.95, 8.0];
+        let checks = clipped.geometry_review(&mol, &axis);
+        assert!(!checks[0].review && checks[0].note.contains("constrained"));
+
+        // Poor match or high local residual withholds the UI flag.
+        let mut poor = base.clone();
+        poor.local_error = Some(0.4);
+        let checks = poor.geometry_review(&mol, &axis);
+        assert!(!checks[0].review && checks[0].note.contains("residuals"));
+
+        // Flat drawing (no 3D conformers) prints the unavailable note instead.
+        let mut flat = mol.clone();
+        flat.conformers.clear();
+        w.molecule = Some(flat);
+        let flat_report = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
+        assert!(flat_report.contains("Karplus review unavailable"));
+
+        // Stale structure revision produces no Karplus rows and marks review unavailable.
+        let mut edited = mol;
+        edited.revision = "edited".into();
+        w.molecule = Some(edited);
+        let stale_report = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
+        assert!(!stale_report.contains("Karplus review · vicinal"));
+        assert!(stale_report.contains("Karplus review unavailable"));
     }
 }

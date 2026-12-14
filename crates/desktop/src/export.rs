@@ -1178,6 +1178,39 @@ fn text_report(
                 .unwrap();
             }
         }
+        if let Some(m) = molecule.filter(|m| !m.conformers.is_empty()) {
+            let checks = a.geometry_review(m, &s.axes[0]);
+            if !checks.is_empty() {
+                out.push_str("\nKarplus review · vicinal ³JHH (Hz)\nGeometry may have influenced the fit. Compare magnitudes only. A warning requires a supported discrepancy over 4 Hz beyond the supplied conformer range. A missing warning leaves stereochemistry open.\nPair\tFitted |J|\t3D estimate\tDifference\tConformers\tH pairs\tReview\n");
+                for check in checks {
+                    let [i, j] = check.sites;
+                    let value =
+                        |hz: Option<f64>| hz.map_or_else(|| "—".to_string(), |v| format!("{v:.2}"));
+                    writeln!(
+                        out,
+                        "{}–{}\t{:.2}\t{}\t{}\t{}\t{}\t{}{}",
+                        site(i),
+                        site(j),
+                        check.fitted_hz.abs(),
+                        value(check.expected_hz),
+                        value(check.delta_hz),
+                        check.conformers,
+                        check.pairs,
+                        if check.review {
+                            "Check geometry · "
+                        } else {
+                            ""
+                        },
+                        check.note
+                    )
+                    .unwrap();
+                }
+            }
+        } else if s.axes[0].nucleus == "1H" && !fit.system.couplings.is_empty() {
+            out.push_str(
+                "\nKarplus review unavailable · load a matching 3D structure with hydrogen positions.\n",
+            );
+        }
         if let Some(alt) = fit.methylene_alternative {
             out.push_str("\nAlternative coupling magnitudes · review only\nFour opposite-vicinal-sign profiles agree. Values come from the best local profile. Current fit unchanged. Absolute signs unresolved.\nSites\tCurrent |J| (Hz)\tTrial |J| (Hz)\n");
             for (edge, value) in fit.system.couplings.iter().zip(alt.magnitude_hz) {

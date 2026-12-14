@@ -516,7 +516,7 @@ impl Molecule {
 /// Approximate saturated vicinal proton coupling. Project both C–H vectors
 /// perpendicular to the C–C axis. The generic Karplus coefficients (12, −1,
 /// 1) give about 7 Hz under free rotation. No substituent corrections.
-fn karplus(h: Point3, a: Point3, b: Point3, k: Point3) -> Option<f64> {
+pub(super) fn karplus(h: Point3, a: Point3, b: Point3, k: Point3) -> Option<f64> {
     let sub = |p: Point3, q: Point3| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
     let dot = |p: Point3, q: Point3| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
     let axis = sub(b, a);

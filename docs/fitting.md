@@ -222,6 +222,29 @@ ReNMR removes a straight local baseline from a ±5 Hz copy of the parent and sca
 3. Compare the full-trace residual with the residual inside the fitted windows. The latter counts the union of ±20 Hz windows around supported sites. A low local error can coexist with missing components elsewhere.
 4. Check **Residuals** for both lines near fitted sites and unassigned signals. Look for evidence in other experiments before proposing another species.
 
+### Compare vicinal ³J with a 3D model
+
+When the loaded structure includes populated 3D conformers with explicit or attached hydrogen coordinates, ReNMR compares each fitted vicinal `|³JHH|` against the generic Karplus estimate from the [3D geometry review](../crates/renmr/src/structure/stereo.rs). The check is advisory only: it leaves the fitted shifts, couplings, residuals and scores unchanged.
+
+A **Check ³J** prompt appears in **Structure** only when a resolved single H–C–C–H pair differs by more than 4 Hz outside the supplied conformer range and passes quality checks. Choosing **Karplus…** opens **Fit review** with the fitted magnitude, 3D estimate and caveats.
+
+[![A synthetic 3.55 Hz doublet fitted against an anti 180° 3D conformer triggers Check ³J · C1–C5 and the Karplus… link.](images/karplus-mismatch.png)](images/karplus-mismatch.png)
+
+[![Fit review compares the fitted 3.55 Hz magnitude with the 14.00 Hz estimate from the supplied anti conformer.](images/karplus-review.png)](images/karplus-review.png)
+
+Loading the 60° gauche conformer for the same 3.55 Hz spectrum clears the warning (`3.55 vs 3.50 Hz`, within the 4 Hz review scale).
+
+[![The same 3.55 Hz spectrum compared against the 60° gauche 3D conformer stays within the 4 Hz review scale.](images/karplus-consistent.png)](images/karplus-consistent.png)
+
+**When ReNMR declines to flag a discrepancy.** The check abstains—and records the exclusion in **Fit review** and the analysis export—whenever the measurement or model cannot support a stereochemical comparison:
+
+- Flat drawings, SMILES, alkenes, metal-bonded carbons, stale revisions or incomplete/non-tetrahedral 3D coordinates.
+- Geminal pairs, methyl averages, pooled CH₂ groups or split `a`/`b` labels whose 3D hydrogens are not uniquely mapped.
+- Fixed couplings, values outside or within one digital bin of the optimizer's search bounds, or search intervals narrower than twice the effective linewidth.
+- Approximate cluster fits, poor overall or per-site ±20 Hz residuals (> 35%), low site support (< 70%), broad or under-sampled lines, overlapping/strongly coupled multiplets or ambiguous multi-coupling fragment placements.
+
+**Interpretation limits.** The 3D geometry may already have informed the starting prior, so agreement cannot independently establish a configuration. A single 3D model can miss conformational averaging in solution, and electronegative substituent effects (such as those modeled by [Haasnoot et al., 1980](https://doi.org/10.1016/0040-4020(80)80155-4)) lie outside the generic [Karplus (1963)](https://doi.org/10.1021/ja00901a059) curve. Never invert a coupling alone to assign a torsion or absolute configuration. Run `cargo test --locked -p renmr --test stereo` to replay the unit and guardrail checks.
+
 ## Integrate and refine
 
 Imported ¹H spectra start with **Area ratio**. An area of 1.00 is the current reference. For a signal with integrated area A and a reference with area R and known count n, **Relative H** is n × A/R. The built-in teaching example declares its own reference.

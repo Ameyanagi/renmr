@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashSet};
 pub mod heteronuclear;
 mod predict;
 mod read;
+mod stereo;
+pub use stereo::KarplusCheck;
 #[cfg(test)]
 mod tests;
 

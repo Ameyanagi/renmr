@@ -329,6 +329,25 @@ impl Workspace {
                                         |e| format!("{:.1}%", 100. * e),
                                     ),
                                 ));
+                            if let Some(m) =
+                                self.molecule.as_ref().filter(|m| !m.conformers.is_empty())
+                                && let Some(c) = a
+                                    .geometry_review(m, &d.spectrum.axes[0])
+                                    .iter()
+                                    .find(|c| c.review)
+                            {
+                                let [u, v] = c
+                                    .sites
+                                    .map(|i| crate::simulation::site_label(self, &a.prediction, i));
+                                items = items.push(
+                                    row![
+                                        sub(format!("Check ³J · {u}–{v}")).color(WARN),
+                                        gap(),
+                                        ghost("Karplus…", Msg::Tab(Tab::Review))
+                                    ]
+                                    .align_y(Center),
+                                );
+                            }
                             if a.fit.clustered {
                                 items = items.push(sub("Cluster approximation · mixing between groups omitted. Review J before use.").color(WARN));
                             }
@@ -1435,6 +1454,67 @@ impl Workspace {
             }
             Tab::Review => {
                 if let Some(a) = &d.analysis {
+                    if let Some(m) = self.molecule.as_ref().filter(|m| !m.conformers.is_empty()) {
+                        let mut checks = a.geometry_review(m, &d.spectrum.axes[0]);
+                        if !checks.is_empty() {
+                            checks.sort_by_key(|c| {
+                                (!c.review, c.pairs != 1, c.expected_hz.is_none())
+                            });
+                            items = items
+                                .push(title("Karplus · vicinal ³J"))
+                                .push(sub("Fitted |J| and the 3D estimate in Hz. Geometry can also influence the fit. This checks consistency only."));
+                            for c in checks
+                                .iter()
+                                .filter(|c| c.expected_hz.is_some() && c.pairs == 1)
+                                .take(4)
+                            {
+                                let [u, v] = c
+                                    .sites
+                                    .map(|i| crate::simulation::site_label(self, &a.prediction, i));
+                                let color = if c.review { WARN } else { INK };
+                                items = items
+                                    .push(
+                                        row![
+                                            txt(format!("{u}–{v}"), 14., color).font(MED),
+                                            gap(),
+                                            num(format!(
+                                                "{:.2} vs {:.2} Hz",
+                                                c.fitted_hz.abs(),
+                                                c.expected_hz.unwrap()
+                                            ))
+                                            .color(color)
+                                        ]
+                                        .align_y(Center),
+                                    )
+                                    .push(sub(&c.note).color(if c.review { WARN } else { MUTED }));
+                            }
+                            let shown = checks
+                                .iter()
+                                .filter(|c| c.expected_hz.is_some() && c.pairs == 1)
+                                .count()
+                                .min(4);
+                            if shown == 0 {
+                                items = items.push(sub(
+                                    "No mapped single H–C–C–H pair with usable 3D coordinates.",
+                                ));
+                            }
+                            if checks.len() > shown {
+                                items = items.push(sub(if checks.len() == 1 {
+                                    "Exclusion detail in the analysis report.".into()
+                                } else {
+                                    format!(
+                                        "All {} couplings and exclusions in the analysis report.",
+                                        checks.len()
+                                    )
+                                }));
+                            }
+                            items = items.push(hair());
+                        }
+                    } else if d.spectrum.axes[0].nucleus == "1H"
+                        && !a.fit.system.couplings.is_empty()
+                    {
+                        items = items.push(sub("For a Karplus check, load a 3D MOL with hydrogen positions. A flat drawing leaves the torsion unknown."));
+                    }
                     if let Some(alt) = a.fit.methylene_alternative {
                         let site = |i| crate::simulation::site_label(self, &a.prediction, i);
                         let cell = |v: String| num(v).width(78).align_x(iced::Right);

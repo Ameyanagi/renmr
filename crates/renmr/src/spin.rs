@@ -145,6 +145,12 @@ pub struct Fit {
     /// Relative L2 error within ±20 Hz of supported spin centers. Each
     /// measured point counts once, including any unresolved overlapping lines.
     pub site_error: Option<f64>,
+    /// Per-site ±20 Hz sample ranges on the grid actually fitted. These
+    /// can overlap and preserve the input order on cropped or reversed grids.
+    pub site_windows: Vec<Range<usize>>,
+    /// Signed search limits in coupling order. Equal limits denote fixed J.
+    /// The optimizer's prior can differ from both the start and the drawing.
+    pub coupling_bounds_hz: Vec<[f64; 2]>,
     /// Robust residual loss relative to a blank model plus prior penalties.
     /// Smaller is better. This is neither a probability nor an identity test.
     pub score: f64,
@@ -155,6 +161,24 @@ pub struct Fit {
     pub poor_match: bool,
     pub warnings: Vec<String>,
     pub evaluations: usize,
+}
+
+impl Fit {
+    /// Measure a single resolved doublet from the input samples. The grid
+    /// origin and direction cancel in the absolute separation.
+    pub(crate) fn observed_doublet_hz(&self, i: usize, axis: &crate::Axis) -> Option<f64> {
+        let r = self.site_windows[i].clone();
+        let ppm: Vec<_> = r.clone().map(|k| axis.ppm(k)).collect();
+        let y: Vec<_> = r.map(|k| self.simulated[k] + self.residual[k]).collect();
+        let groups = regions::discover(&ppm, &y, axis.frequency_mhz);
+        let [group] = groups.as_slice() else {
+            return None;
+        };
+        let &[(a, u), (b, v)] = group.peaks.as_slice() else {
+            return None;
+        };
+        (u.max(v) <= 2. * u.min(v)).then_some((a - b).abs() * axis.frequency_mhz)
+    }
 }
 
 // Descriptive warnings shared by comparisons of fit starts and structures.
@@ -1341,24 +1365,34 @@ fn fit_trace(
     // Union of the same windows used in the assignment table, in sample
     // order so the result is independent of axis direction and site order.
     let radius = 20. / trace.grid.hz;
-    let mut centers: Vec<_> = system
-        .spins
+    let window = |s: &Spin| {
+        let center = trace.grid.index(s.ppm);
+        let bound = |v: f64| (v.round() as usize).min(measured.len());
+        bound(center - radius)..bound(center + radius)
+    };
+    let site_windows: Vec<_> = system.spins.iter().map(window).collect();
+    let mut supported: Vec<_> = site_windows
         .iter()
         .zip(&support)
         .filter(|(_, fraction)| **fraction >= 0.4)
-        .map(|(spin, _)| trace.grid.index(spin.ppm))
+        .map(|(range, _)| range)
         .collect();
-    centers.sort_unstable_by(f64::total_cmp);
+    supported.sort_unstable_by_key(|r| r.start);
     let (mut end, mut error, mut power) = (0, 0., 0.);
-    for center in centers {
-        let start = end.max((center - radius).round() as usize);
-        end = ((center + radius).round() as usize).min(measured.len());
-        for i in start..end {
+    for range in supported {
+        for i in end.max(range.start)..range.end {
             error += residual[i].powi(2);
             power += measured[i].powi(2);
         }
+        end = end.max(range.end);
     }
     let site_error = (power > 0.).then(|| (error / power).sqrt());
+    let mut coupling_bounds_hz: Vec<_> = system.couplings.iter().map(|j| [j.hz; 2]).collect();
+    for c in &trace.coordinates {
+        if let Parameter::Coupling(i) = c.parameter {
+            coupling_bounds_hz[i] = [c.center - c.radius, c.center + c.radius];
+        }
+    }
     let satellites: Vec<_> = pairs.iter().cloned().zip(calibrated).collect();
     let local_review = local.then(|| {
         detect::review(
@@ -1387,6 +1421,8 @@ fn fit_trace(
         scale,
         relative_error,
         site_error,
+        site_windows,
+        coupling_bounds_hz,
         score,
         support,
         unexplained_ppm,
