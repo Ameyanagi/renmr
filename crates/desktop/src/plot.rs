@@ -1,5 +1,7 @@
 //! Shared desktop and browser spectrum canvas.
+mod callouts;
 use crate::{NUM_FONT, UI_FONT};
+use callouts::{Caption, Placement};
 use iced::{
     Color, Point, Rectangle, Renderer, Size, Theme, color, mouse,
     time::Instant,
@@ -1167,78 +1169,20 @@ struct TraceGeometry<'a> {
     overlay: Option<(&'a Dataset, Scale<'a>, f64)>,
 }
 
-// Keep close pairs on opposite sides of their midpoint. The leader still
-// ends at the actual ppm, even when the text is inset from a plot edge.
-fn label_center(px: f32, half: f32, width: f32, anchors: &[f32]) -> f32 {
-    let mut left = f32::INFINITY;
-    let mut right = f32::INFINITY;
-    for &other in anchors {
-        if other < px {
-            left = left.min(px - other);
-        } else if other > px {
-            right = right.min(other - px);
-        }
-    }
-    let offset = (half + 1. - 0.5 * left.min(right)).max(0.);
-    (px + if left < right { offset } else { -offset }).clamp(half, (width - half).max(half))
-}
-
-// Keep a short cluster of fitted labels in spectral order. Subtracting
-// the required pitch turns the spacing constraint into simple ordering.
-// Pool adjacent violations to minimize squared horizontal displacement.
-// For dense envelopes bound leader length and let the second row take over.
-fn spread_labels(anchors: &[f32], pitch: f32, width: f32) -> Vec<f32> {
-    let mut order: Vec<_> = (0..anchors.len()).collect();
-    order.sort_by(|&i, &j| anchors[i].total_cmp(&anchors[j]));
-    let mut blocks: Vec<(f32, usize)> = Vec::new();
-    for (position, &i) in order.iter().enumerate() {
-        let mut x = anchors[i] - position as f32 * pitch;
-        let mut count = 1;
-        while let Some(&(prev, n)) = blocks.last() {
-            if prev <= x {
-                break;
+fn callout(frame: &mut Frame, placement: &Placement, ink: Color) {
+    for pair in placement.leader.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a != b {
+            // A long solid vertical guide can be mistaken for a spectral line.
+            let mut stroke = Stroke::default().with_color(ink);
+            if a.y - b.y > 15. {
+                stroke.line_dash.segments = &[3., 3.];
             }
-            blocks.pop();
-            x += (prev - x) * n as f32 / (count + n) as f32;
-            count += n;
+            frame.stroke(&Path::line(a, b), stroke);
         }
-        blocks.push((x, count));
     }
-    let mut result = anchors.to_vec();
-    let mut start = 0;
-    for (x, count) in blocks {
-        let first = (x + start as f32 * pitch)
-            .min(width - (count as f32 - 0.5) * pitch)
-            .max(0.5 * pitch);
-        for (k, &i) in order[start..start + count].iter().enumerate() {
-            let target = first + k as f32 * pitch;
-            if (target - anchors[i]).abs() <= 1.6 * pitch {
-                result[i] = target;
-            }
-        }
-        start += count;
-    }
-    result
-}
-
-fn label_row(
-    mut rect: Rectangle,
-    occupied: &mut Vec<Rectangle>,
-    bounds: Rectangle,
-    step: f32,
-) -> Option<Rectangle> {
-    for _ in 0..2 {
-        if rect.y >= bounds.y
-            && rect.y + rect.height <= bounds.y + bounds.height
-            && rect.width <= bounds.width
-            && !occupied.iter().any(|other| other.intersects(&rect))
-        {
-            occupied.push(rect);
-            return Some(rect);
-        }
-        rect.y += step;
-    }
-    None
+    let r = placement.rect;
+    frame.fill_rectangle(r.position(), r.size(), Color::WHITE);
 }
 
 impl<'a> Plot<'a> {
@@ -1292,6 +1236,9 @@ impl<'a> Plot<'a> {
         let carbon_solvent = crate::work::carbon_solvent(self.data, self.peaks);
         let pad = if self.peaks.is_empty() {
             6.
+        } else if self.peaks.len() + self.groups.len() + self.assignments.len() >= 4 {
+            // A crowded cluster can use two 18 px rows plus the leader band.
+            50.
         } else if self.assignments.is_empty() && carbon_solvent.is_none() {
             36.
         } else {
@@ -1438,11 +1385,10 @@ impl<'a> Plot<'a> {
                 );
             }
         }
-        let mut integral_labels = vec![];
-        regions.sort_by_key(|r| !r.0);
-        let anchors: Vec<_> = regions.iter().map(|r| r.1).collect();
-        let centers = spread_labels(&anchors, 37., frame.width());
-        for ((_, px, area_value, caution), center) in regions.into_iter().zip(centers) {
+        let mut requests = Vec::new();
+        let mut values = Vec::new();
+        regions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.abs().total_cmp(&a.2.abs())));
+        for (_, px, area_value, caution) in regions {
             let value = self.integral_scale.map_or_else(
                 || "—".into(),
                 |scale| crate::work::area_number(area_value * scale, 2),
@@ -1452,26 +1398,23 @@ impl<'a> Plot<'a> {
             } else {
                 value
             };
-            let half = 2. + 3.7 * value.chars().count() as f32;
-            let cx = center.clamp(half, (frame.width() - half).max(half));
-            let Some(rect) = label_row(
-                Rectangle::new(Point::new(cx - half, end + 12.), Size::new(half * 2., 16.)),
-                &mut integral_labels,
-                area,
-                16.,
-            ) else {
-                continue;
-            };
-            if cx != px || rect.y > end + 12. {
-                line(frame, px, end + 6., cx, rect.y, INTEGRAL.scale_alpha(0.75));
-            }
-            frame.fill_rectangle(rect.position(), rect.size(), Color::WHITE);
+            requests.push(Caption {
+                anchor: Point::new(px, end + 6.),
+                half: 2. + 3.7 * value.chars().count() as f32,
+                height: 16.,
+            });
+            values.push((value, if caution { PREVIEW } else { INTEGRAL }));
+        }
+        let room = Size::new(frame.width(), area.y + area.height - end - 6.);
+        for placed in callouts::layout(&requests, room, true, |_, _| end) {
+            let (value, color) = &values[placed.index];
+            callout(frame, &placed, INTEGRAL.scale_alpha(0.75));
             label(
                 frame,
-                cx,
-                rect.center_y(),
-                value,
-                if caution { PREVIEW } else { INTEGRAL },
+                placed.rect.center_x(),
+                placed.rect.center_y(),
+                value.clone(),
+                *color,
             );
         }
         line(frame, area.x, zero, right, zero, RULE);
@@ -1613,7 +1556,7 @@ impl<'a> Plot<'a> {
             let intensity = (high..=low)
                 .map(|i| data[i].re.max(self.simulation.map_or(0., |s| s[i])))
                 .fold(0., f64::max);
-            let rank = (site.is_some(), self.selected == Some(ppm), priority);
+            let rank = (self.selected == Some(ppm), site.is_some(), priority);
             peaks.push((rank, intensity, ppm, px, site.map(str::to_owned)));
         };
         if self.tool != Tool::Pick {
@@ -1633,6 +1576,7 @@ impl<'a> Plot<'a> {
         }
         for &ppm in self.peaks {
             if !overview
+                || self.selected == Some(ppm)
                 || !self
                     .groups
                     .iter()
@@ -1654,9 +1598,11 @@ impl<'a> Plot<'a> {
         // placing text so a displaced label cannot hide its neighbor's anchor.
         let mut anchors: Vec<f32> = Vec::new();
         peaks.retain(|&(rank, _, _, px, _)| {
+            // Overview multiplets can remain distinct even at two pixels.
+            // Keep the wider exclusion for individual lines of a multiplet.
             let separation = match rank.2 {
                 2 => 0.,
-                1 => 4.,
+                1 => 2.,
                 _ => 8.,
             };
             if anchors.iter().any(|other| (other - px).abs() < separation) {
@@ -1665,10 +1611,10 @@ impl<'a> Plot<'a> {
             anchors.push(px);
             true
         });
-        let assigned = peaks.iter().take_while(|p| p.4.is_some()).count();
-        let positions = spread_labels(&anchors[..assigned], 46., frame.width());
-        let mut labels = Vec::new();
-        for (k, (_, intensity, ppm, px, site)) in peaks.into_iter().enumerate() {
+        let mut requests = Vec::new();
+        let mut values = Vec::new();
+        for (_, intensity, ppm, px, site) in &peaks {
+            let (ppm, px) = (*ppm, *px);
             let (tag, color) = if let Some(site) = site.as_deref() {
                 (site, if site.ends_with('?') { MUTED } else { BLUE })
             } else if carbon_solvent.is_some_and(|center| (ppm - center).abs() < 0.02) {
@@ -1683,15 +1629,19 @@ impl<'a> Plot<'a> {
             let ppm = if ppm.abs() < 0.0005 { 0. } else { ppm };
             let value = format!("{ppm:.3}");
             let half = 2. + 3.7 * value.len().max(tag.chars().count()) as f32;
-            let cx = positions.get(k).map_or_else(
-                || label_center(px, half, frame.width(), &anchors),
-                |c| c.clamp(half, (frame.width() - half).max(half)),
-            );
-            // Clear the complete trace under the text, including neighboring
-            // lines clipped by high gain, and reserve both rows as one unit.
-            let mut peak_top = value_y(intensity);
+            requests.push(Caption {
+                anchor: Point::new(px, value_y(*intensity) - 3.),
+                half,
+                height: if tag.is_empty() { 18. } else { 33. },
+            });
+            values.push((tag, value, color));
+        }
+        // Clear the full horizontal footprint of the captions and their
+        // leaders, including neighboring lines clipped by high gain.
+        let trace_top = |left, right| {
+            let mut peak_top = main_end;
             let range = |axis: Scale<'_>| {
-                axis.sample(cx - half).floor() as usize..=axis.sample(cx + half).ceil() as usize
+                axis.sample(left).floor() as usize..=axis.sample(right).ceil() as usize
             };
             for i in range(x) {
                 peak_top = peak_top.min(value_y(data[i].re));
@@ -1710,31 +1660,17 @@ impl<'a> Plot<'a> {
                     peak_top = peak_top.min(value_y(other.data[i].re * factor));
                 }
             }
-            let height = if tag.is_empty() { 18. } else { 33. };
-            let Some(rect) = label_row(
-                Rectangle::new(
-                    Point::new(cx - half, peak_top - 12. - height),
-                    Size::new(half * 2., height),
-                ),
-                &mut labels,
-                Rectangle::new(
-                    Point::new(0., label_top),
-                    Size::new(frame.width(), main_end - label_top),
-                ),
-                -height - 1.,
-            ) else {
-                continue;
-            };
-            // Knock out selection and guide lines behind the caption only.
-            // The full footprint was checked against all traces above.
-            frame.fill_rectangle(rect.position(), rect.size(), Color::WHITE);
-            let baseline = rect.y + height - 9.;
-            line(
+            peak_top
+        };
+        // Guarantee room for the chosen row count even over the tallest point.
+        let room = Size::new(frame.width(), top - label_top);
+        for placed in callouts::layout(&requests, room, false, trace_top) {
+            let (tag, ref value, color) = values[placed.index];
+            let rect = placed.rect;
+            let baseline = rect.y + rect.height - 9.;
+            callout(
                 frame,
-                rect.center_x(),
-                baseline + 9.,
-                px,
-                value_y(intensity) - 3.,
+                &placed,
                 if tag.is_empty() {
                     RULE
                 } else {
@@ -1745,7 +1681,7 @@ impl<'a> Plot<'a> {
                 frame,
                 rect.center_x(),
                 baseline,
-                value,
+                value.clone(),
                 if tag.is_empty() { INK } else { color },
             );
             if !tag.is_empty() {
@@ -1912,50 +1848,6 @@ mod tests {
         assert_eq!(snap(&spectrum, 0.01), 503);
         spectrum.data[503].re = 0.4;
         assert_eq!(snap(&spectrum, 0.04), 503);
-    }
-
-    #[test]
-    fn spread_preserves_stable_site_ids_and_exposes_coincident_centers() {
-        let positions = spread_labels(&[401., 402., 395., 830.], 46., 980.);
-        assert!(positions[2] + 45.9 <= positions[0]);
-        assert!(positions[0] + 45.9 <= positions[1]);
-        assert_eq!(positions[3], 830.);
-        assert_eq!(spread_labels(&[6., 6., 6.], 46., 980.)[..2], [23., 69.]);
-        for (px, cx) in [6., 7., 8., 9., 10., 11.].into_iter().zip(spread_labels(
-            &[6., 7., 8., 9., 10., 11.],
-            46.,
-            980.,
-        )) {
-            assert!((px - cx).abs() <= 1.6 * 46.);
-        }
-    }
-
-    #[test]
-    fn close_assignments_and_integrals_keep_both_values_clear_of_their_neighbor() {
-        // PGMEA 3.460 and 3.360 at a full 8 ppm sweep on a 951 px plot.
-        let pair = [559., 559. + 951. * 0.1 / 8.];
-        for half in [20.5, 16.8] {
-            let [left, right] = pair.map(|px| label_center(px, half, 990., &pair));
-            assert!(left + half < right - half);
-            assert!(left < pair[0] && right > pair[1]);
-            assert!((left + right - pair[0] - pair[1]).abs() < 0.001);
-        }
-        assert_eq!(label_center(824., 20.5, 990., &pair), 824.);
-    }
-
-    #[test]
-    fn crowded_rows_stagger_inside_their_strip_and_preserve_prior_labels() {
-        let strip = Rectangle::new(Point::new(0., 100.), Size::new(400., 32.));
-        for step in [16_f32, -16.] {
-            let mut occupied = Vec::new();
-            let y = if step > 0. { 100. } else { 116. };
-            let rect = Rectangle::new(Point::new(120., y), Size::new(34., 16.));
-            assert_eq!(label_row(rect, &mut occupied, strip, step), Some(rect));
-            let next = label_row(rect, &mut occupied, strip, step).unwrap();
-            assert_eq!(next.y, y + step);
-            assert!(label_row(rect, &mut occupied, strip, step).is_none());
-            assert_eq!(occupied, [rect, next]);
-        }
     }
 
     #[test]
