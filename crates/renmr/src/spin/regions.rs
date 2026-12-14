@@ -20,10 +20,13 @@ pub(super) fn discover(ppm: &[f64], y: &[f64], mhz: f64) -> Vec<Region> {
     if y.len() < 3 {
         return Vec::new();
     }
-    let step = ppm[1] - ppm[0];
+    let step = (ppm[ppm.len() - 1] - ppm[0]) / (ppm.len() - 1) as f64;
     let hz = step.abs() * mhz;
+    // An imported frequency axis can put an exact span of 32 bins just
+    // above 32. Allow 1e-9 of a bin for rounding the axis before taking the ceiling.
+    let bins = |width: f64| ((width / hz - 1e-9).ceil() as usize).clamp(1, y.len());
     // Differences a hertz apart are less sensitive to zero filling and drift.
-    let lag = ((1. / hz).ceil() as usize).clamp(1, y.len() / 2);
+    let lag = bins(1.).min(y.len() / 2);
     let mut diffs: Vec<_> = y
         .iter()
         .zip(&y[lag..])
@@ -31,7 +34,7 @@ pub(super) fn discover(ppm: &[f64], y: &[f64], mhz: f64) -> Vec<Region> {
         .collect();
     let mid = diffs.len() / 2;
     let noise = *diffs.select_nth_unstable_by(mid, f64::total_cmp).1 / 0.954;
-    let radius = ((4. / hz).ceil() as usize).clamp(1, y.len());
+    let radius = bins(4.);
     // A small low-pass filter suppresses bin-to-bin ringing on sharp peaks.
     let mut smoothed = y.to_vec();
     if hz <= 0.25 {

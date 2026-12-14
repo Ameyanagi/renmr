@@ -64,9 +64,7 @@ fn no_solution_without_spectral_evidence() {
     );
 }
 
-#[test]
-fn five_spin_recovery_from_shifted_noisy_trace() {
-    let mol = parse("ClC(Br)CCCl").unwrap();
+fn five_spin_trace() -> (System, Vec<f64>, Vec<f64>) {
     let x: Vec<_> = (0..32001).map(|i| 8. - i as f64 / 4000.).collect();
     let known = System {
         spins: [5.90, 1.64, 2.35, 3.21, 3.78]
@@ -103,8 +101,53 @@ fn five_spin_recovery_from_shifted_noisy_trace() {
         *v += 0.001 * (state as f64 / u32::MAX as f64 - 0.5)
             + 2. / (1. + ((p - 6.8) * 1000.).powi(2));
     }
+    (known, x, y)
+}
+
+#[test]
+fn five_spin_recovery_from_shifted_noisy_trace() {
+    let (known, x, y) = five_spin_trace();
+    check_five_spin_assignment(&known, &x, &y);
+}
+
+#[test]
+fn five_spin_recovery_after_jcamp_round_trip() {
+    use std::fmt::Write;
+
+    let (known, _, y) = five_spin_trace();
+    let mut dx = String::from(
+        "##DATA TYPE=NMR SPECTRUM
+##.OBSERVE FREQUENCY=500
+##.OBSERVE NUCLEUS=^1H
+##NPOINTS=32001
+##FIRSTX=8
+##LASTX=0
+##XUNITS=PPM
+##XFACTOR=0.00025
+##YFACTOR=0.0000001
+##XYDATA=(X++(Y..Y))
+",
+    );
+    for (i, chunk) in y.chunks(8).enumerate() {
+        write!(dx, "{}", 32000 - 8 * i).unwrap();
+        for value in chunk {
+            write!(dx, " {}", (value * 1e7).round() as i32).unwrap();
+        }
+        dx.push('\n');
+    }
+    dx.push_str("##END=\n");
+    let raw = renmr::read(&[("sample.dx", dx.as_bytes())]).unwrap();
+    let data = renmr::process::process(&raw, &Default::default()).unwrap();
+    let axis = &data.axes[0];
+    let x: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
+    let y: Vec<_> = data.data.iter().map(|v| v.re).collect();
+    check_five_spin_assignment(&known, &x, &y);
+}
+
+fn check_five_spin_assignment(known: &System, x: &[f64], y: &[f64]) {
+    let mol = parse("ClC(Br)CCCl").unwrap();
     let renmr::spin::ProtonAssignment::Local(found) =
-        renmr::spin::assign_protons(&mol, &x, &y, 500., || false).unwrap()
+        renmr::spin::assign_protons(&mol, x, y, 500., || false).unwrap()
     else {
         panic!("should find separate methylene resonances")
     };
