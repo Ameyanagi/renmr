@@ -199,6 +199,27 @@ fn moving_a_shared_edge_preserves_total_area_and_invalidates_a_cut_reference() {
 }
 
 #[test]
+fn endpoint_comparison_is_display_only_and_a_cut_through_a_line_warns() {
+    let mut w = demo();
+    send(&mut w, press("i"));
+    send(&mut w, Msg::Clear);
+    send(&mut w, Msg::Plot(Action::Integrate(2.34, 2.22)));
+    send(&mut w, Msg::Units(3));
+    let original = w.docs[0].regions.clone();
+    assert!(!w.compare_integral);
+    send(&mut w, Msg::CompareIntegral);
+    assert!(w.compare_integral);
+    assert_eq!(w.docs[0].regions, original);
+    assert_eq!(w.docs[0].integral_units, Some(3));
+    send(&mut w, Msg::Plot(Action::Split(2.280)));
+    assert!(w.status.contains("Signal at shared edge"), "{}", w.status);
+    send(&mut w, Msg::CompareIntegral);
+    send(&mut w, Msg::Restore);
+    assert_eq!(w.docs[0].regions, original);
+    assert_eq!(w.docs[0].integral_units, Some(3));
+}
+
+#[test]
 fn integral_tab_tracks_signals_until_boundaries_change() {
     let mut w = demo();
     send(&mut w, Msg::Sheet(Sheet::Integrals));

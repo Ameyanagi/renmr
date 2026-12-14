@@ -5,6 +5,8 @@ use crate::{C, Dataset};
 pub struct Quality {
     /// Largest absolute excursion from background / quiet-region noise SD.
     pub snr: f64,
+    /// Robust quiet-window estimate on the unfiltered real spectrum.
+    pub noise_sd: f64,
     /// Largest downward excursion as a percentage of the absolute maximum.
     pub negative_percent: f64,
     /// 80th percentile absolute quiet-window level relative to the absolute maximum.
@@ -116,6 +118,7 @@ pub fn quality(trace: &Dataset) -> Option<Quality> {
     }
     Some(Quality {
         snr,
+        noise_sd: noise,
         negative_percent,
         baseline_percent,
         issues,

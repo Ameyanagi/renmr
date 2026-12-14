@@ -210,6 +210,21 @@ impl Document {
         Some(self.regions.get(i)?.2 * self.integral_scale()?)
     }
 
+    pub(crate) fn cuts_with_signal(&self, i: usize) -> impl Iterator<Item = f64> {
+        let (a, b, _) = self.regions[i];
+        self.regions.iter().filter_map(move |&(x, y, _)| {
+            let cut = if x == b {
+                b
+            } else if y == a {
+                a
+            } else {
+                return None;
+            };
+            let sd = self.quality.as_ref()?.noise_sd;
+            process::signal_at_cut(&self.spectrum, a.max(x), cut, b.min(y), sd).then_some(cut)
+        })
+    }
+
     pub(crate) fn region_at(&self, ppm: f64) -> Option<usize> {
         self.regions
             .iter()
@@ -664,6 +679,12 @@ impl Workspace {
         d.regions = regions;
         d.region_reference = reference;
         d.integral_units = units;
+        if let Some(i) = focus
+            && d.cuts_with_signal(i).next().is_some()
+        {
+            self.status
+                .push_str(" · Signal at shared edge. Review overlap.");
+        }
         self.selected = focus.map(|i| (d.regions[i].0 + d.regions[i].1) * 0.5);
         self.atom = None;
         self.hover = None;

@@ -98,6 +98,8 @@ fn rotate(data: &mut [C], offset: f64, slope: f64) {
 mod phase;
 mod ringing;
 pub use ringing::{RingingCheck, check_ringing};
+mod integral;
+pub use integral::{IntegralReview, integral_review, integrate, signal_at_cut};
 mod picking;
 pub use picking::{PeakDetection, auto_peaks, detect_peaks, peaks_in_range};
 mod plane;
@@ -728,23 +730,6 @@ pub fn peaks_2d(s: &Dataset, relative_threshold: f64) -> Vec<Peak2D> {
     }
     found.sort_unstable_by(|a, b| b.height.abs().total_cmp(&a.height.abs()));
     found
-}
-
-/// Trapezoidal integral in intensity × ppm, clipped to the acquired band.
-pub fn integrate(s: &Dataset, a_ppm: f64, b_ppm: f64) -> f64 {
-    if s.axes.len() != 1 || !s.processed || s.data.len() < 2 {
-        return 0.;
-    }
-    let x = &s.axes[0];
-    let index = |ppm: f64| ((x.ppm(0) - ppm) / x.step_ppm()).clamp(0., (s.data.len() - 1) as f64);
-    let (a, b) = (index(a_ppm.max(b_ppm)), index(a_ppm.min(b_ppm)));
-    let mut area = 0.;
-    for i in a.floor() as usize..b.ceil() as usize {
-        let l = (a - i as f64).max(0.);
-        let r = (b - i as f64).min(1.);
-        area += (r - l) * (s.data[i].re + 0.5 * (l + r) * (s.data[i + 1].re - s.data[i].re));
-    }
-    area * x.step_ppm()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

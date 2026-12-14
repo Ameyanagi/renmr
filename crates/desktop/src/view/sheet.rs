@@ -16,6 +16,7 @@ fn label<'a>(v: &str) -> El<'a> {
 }
 fn mini(d: &Document, p: f64, sheet: Sheet) -> El<'_> {
     let lens: Element<'_, ()> = canvas(Lens {
+        endpoint_line: None,
         highlight: None,
         satellites: None,
         data: &d.spectrum,

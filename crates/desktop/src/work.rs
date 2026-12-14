@@ -832,6 +832,7 @@ pub enum Msg {
     RemoveSatellite(usize),
     ResetModel,
     Parameter(usize, String),
+    CompareIntegral,
     Toggle(usize),
     BaselineMethod(BaselineMethod),
     BaselineAnchors(usize),
@@ -951,6 +952,7 @@ pub struct Workspace {
     pub params: [String; 7],
     pub opts: Options,
     pub hide_labels: bool,
+    pub compare_integral: bool,
     pub hide_residual: bool,
     pub hide_simulation: bool,
     /// Vertical separation of the fitted and measured baselines, in percent of trace height.
@@ -2471,6 +2473,7 @@ impl Workspace {
                 self.hide_residual = !self.hide_residual;
                 self.cache.clear()
             }
+            Msg::CompareIntegral => self.compare_integral = !self.compare_integral,
             Msg::BeforeBaseline | Msg::RemovedBaseline => {
                 let view = if matches!(msg, Msg::BeforeBaseline) {
                     CorrectionView::BeforeBaseline

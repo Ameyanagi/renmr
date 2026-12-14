@@ -443,6 +443,7 @@ impl Workspace {
                             let lens: Element<'_, ()> = canvas(Lens {
                                 data: &d.spectrum,
                                 center: p,
+                                endpoint_line: None,
                                 highlight: None,
                                 span_hz: 9. * r.spacing_hz,
                                 simulation: None,
@@ -470,11 +471,17 @@ impl Workspace {
                     } else if self.sheet == Sheet::Integrals {
                         if let Some(i) = self.focus().and_then(|p| d.region_at(p)) {
                             let (hi, lo, area) = d.regions[i];
+                            let review = if self.compare_integral {
+                                renmr::process::integral_review(&d.spectrum, hi, lo)
+                            } else {
+                                None
+                            };
                             let center = (hi + lo) * 0.5;
                             let axis = &d.spectrum.axes[0];
                             let lens: Element<'_, ()> = canvas(Lens {
                                 data: &d.spectrum,
                                 center,
+                                endpoint_line: review.map(|v| v.heights),
                                 highlight: Some([hi, lo]),
                                 span_hz: ((hi - lo) * 1.16).max(4. * axis.step_ppm())
                                     * axis.frequency_mhz,
@@ -511,6 +518,25 @@ impl Workspace {
                                 .push(lens.map(move |_| Msg::Inspect(center)))
                                 .push(pair(unit, relative))
                                 .push(pair("Area · a.u. × ppm", format!("{area:.4e}")));
+                            for cut in d.cuts_with_signal(i) {
+                                items=items.push(sub(format!("Signal at shared edge ({cut:.4} ppm). Check whether the cut divides a line.")).color(WARN));
+                            }
+                            items = items.push(check(
+                                "Compare endpoint baseline",
+                                self.compare_integral,
+                                Msg::CompareIntegral,
+                                BLUE,
+                            ));
+                            if let Some(v) = review {
+                                items = items.push(pair(
+                                    "Above line · a.u. × ppm",
+                                    format!("{:.4e}", v.above_line),
+                                ));
+                                if v.sign_changed() {
+                                    items = items.push(sub("The area changes sign. Check both edges before using this range.").color(WARN));
+                                }
+                                items = items.push(sub("The brown line joins the endpoints. Peaks or noise there bias this estimate. Calibration uses the original area."));
+                            }
                             if d.picks.below_cutoff([lo, hi]) {
                                 items = items.push(sub("Weak manual line inside. Check noise and baseline before trusting the area.").color(WARN));
                             }
@@ -593,6 +619,7 @@ impl Workspace {
                                 .filter(|_| !self.hide_simulation)
                                 .map(|a| a.fit.simulated.as_slice()),
                             center: if line { group.map_or(p, |g| g.ppm) } else { p },
+                            endpoint_line: None,
                             highlight: line.then_some([p, p]),
                             span_hz: if line {
                                 span.max(group.map_or(0., |g| (g.ppm - p).abs() * freq * 2.5))

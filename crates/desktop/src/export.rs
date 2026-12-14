@@ -583,7 +583,29 @@ fn text_report(
                 .map_or_else(|| "—".into(), |val| format!("{val:.5}"));
             writeln!(out, "{}\t{a:.6}\t{b:.6}\t{v:.8e}\t{value}", i + 1).unwrap();
         }
+        out.push_str("\nEndpoint comparison · signed area above a line joining the two endpoints. Sensitive to peaks and noise at the edges. Used for review only. Calibration uses the original area.\n");
         for (i, &(hi, lo, _)) in d.regions.iter().enumerate() {
+            if let Some(v) = renmr::process::integral_review(&d.spectrum, hi, lo) {
+                writeln!(
+                    out,
+                    "Region {} above endpoint line   {:.8e} intensity × ppm",
+                    i + 1,
+                    v.above_line
+                )
+                .unwrap();
+                if v.sign_changed() {
+                    out.push_str(
+                        "The area changes sign. Check both edges before using this range.\n",
+                    );
+                }
+            }
+            if d.cuts_with_signal(i).any(|cut| cut == lo) {
+                writeln!(
+                    out,
+                    "Signal at shared edge {lo:.6} ppm. Check whether the cut divides a line."
+                )
+                .unwrap();
+            }
             if d.picks.below_cutoff([lo, hi]) {
                 writeln!(out,"Region {} includes a line below the auto cutoff. Check baseline and neighboring tails.", i+1).unwrap();
             }

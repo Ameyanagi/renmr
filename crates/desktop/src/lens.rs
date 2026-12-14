@@ -16,6 +16,7 @@ pub struct Lens<'a> {
     pub center: f64,
     /// Equal endpoints mark an individual line. A span marks an integral.
     pub highlight: Option<[f64; 2]>,
+    pub endpoint_line: Option<[f64; 2]>,
     pub simulation: Option<&'a [f64]>,
     pub satellites: Option<&'a [f64]>,
     pub span_hz: f64,
@@ -269,6 +270,15 @@ impl canvas::Program<()> for Lens<'_> {
             trace(&|i| sample(i, sim[i]), BLUE, 1.15);
         }
         trace(&measured, ink, if self.mini { 1.1 } else { 1.55 });
+        if let (Some([high, low]), Some([a, b])) = (self.highlight, self.endpoint_line) {
+            let amber = color!(0x994400);
+            let left = Point::new(at(high), zero - (a * scale) as f32);
+            let right = Point::new(at(low), zero - (b * scale) as f32);
+            line(&mut frame, left.x, left.y, right.x, right.y, amber);
+            for point in [left, right] {
+                frame.fill(&Path::circle(point, 2.4), amber);
+            }
+        }
         vec![frame.into_geometry()]
     }
 }
@@ -284,6 +294,7 @@ mod tests {
         let lens = Lens {
             data: &data,
             center: 4.123,
+            endpoint_line: None,
             highlight: Some([4.2008, 4.0453]),
             simulation: None,
             satellites: None,
@@ -338,6 +349,7 @@ mod tests {
         let mut lens = Lens {
             data: &data,
             center: 4.2,
+            endpoint_line: None,
             highlight: None,
             simulation: None,
             satellites: None,
@@ -376,6 +388,7 @@ mod tests {
                 data,
                 j,
                 center: 0.,
+                endpoint_line: None,
                 highlight: None,
                 simulation: None,
                 satellites: None,
