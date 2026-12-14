@@ -621,6 +621,7 @@ impl Workspace {
                         let p = g.ppm;
                         let reading = d.area_reading(g, reference);
                         let note = match reading.origin {
+                            "Unexplained" if d.satellite_for(p).is_some() => "s · ¹³C satellite?",
                             "Unexplained" => inspector::pattern(&g.label),
                             s => s,
                         };
@@ -798,6 +799,8 @@ impl Workspace {
                             "Manual · weak"
                         } else if d.picks.manual(p) {
                             "Manual"
+                        } else if d.satellite_for(p).is_some() {
+                            "Auto · ¹³C satellite?"
                         } else {
                             match d.origin(p) {
                                 "Unexplained" => "Auto",

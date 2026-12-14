@@ -684,6 +684,9 @@ fn text_report(
         writeln!(out,"Reference includes {} additional picked line(s) outside the main pattern. Check for overlap before interpreting areas.",g.additional_lines).unwrap();
     }
     if !groups.is_empty() {
+        if !d.picks.satellite_hints.is_empty() {
+            out.push_str("\nPossible satellite pairs are profile matches only. Other singlets can mimic them. Areas unchanged.\n");
+        }
         out.push_str("\nObserved multiplets, first-order estimates\nModel H sums fitted site counts within each integration window, including split pairs. A dash means no reliable comparison.\n");
         writeln!(
             out,
@@ -713,6 +716,19 @@ fn text_report(
                 }
             } else {
                 note.to_owned()
+            };
+            let note = if let Some(h) = d.satellite_for(m.ppm) {
+                let prefix = if note == "—" {
+                    String::new()
+                } else {
+                    format!("{note} · ")
+                };
+                format!(
+                    "{prefix}Possible ¹³C satellite of {:.5} ppm · pair separation {:.3} Hz · midpoint minus parent {:+.3} Hz",
+                    d.groups[h.parent].ppm, h.separation_hz, h.midpoint_offset_hz
+                )
+            } else {
+                note
             };
             let count = reading
                 .model_h

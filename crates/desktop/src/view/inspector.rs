@@ -673,6 +673,32 @@ impl Workspace {
                                     .push(sub("Extra lines in this range. Check for overlap."));
                             }
                         }
+                        if matches!(self.sheet, Sheet::Signals | Sheet::Peaks)
+                            && let Some(hint) = d.picks.satellite_hints.iter().find(|h| {
+                                [h.high, h.low, h.parent]
+                                    .iter()
+                                    .any(|&i| d.groups[i].ppm == p)
+                            })
+                        {
+                            let mut links = row![].spacing(4).align_y(Center);
+                            for (i, label) in [
+                                (hint.high, "High"),
+                                (hint.parent, "Parent"),
+                                (hint.low, "Low"),
+                            ] {
+                                let ppm = d.groups[i].ppm;
+                                if ppm != p {
+                                    links = links.push(ghost(
+                                        format!("{label} {ppm:.4}"),
+                                        Msg::Inspect(ppm),
+                                    ));
+                                }
+                            }
+                            items = items.push(sub("Possible ¹³C satellite pair").color(WARN))
+                                .push(pair("Pair separation",format!("{:.2} Hz",hint.separation_hz)))
+                                .push(links)
+                                .push(sub("Similar shapes and spacing. Other singlets can mimic this pair. Both areas retained."));
+                        }
                         if satellites.is_some() {
                             items = items.push(
                                 row![

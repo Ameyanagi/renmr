@@ -13,7 +13,9 @@ pub use detect::{LocalReview, WeakTrial};
 pub use fragment::{
     FragmentAlternative, FragmentFit, ProtonAssignment, assign_protons, find_fragment,
 };
+mod satellite_review;
 mod satellites;
+pub use satellite_review::{SatelliteHint, check_satellites};
 pub use satellites::{SatellitePair, satellite_trace};
 mod mixture;
 mod quantum;

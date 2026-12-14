@@ -20,6 +20,7 @@ pub(crate) struct Picks {
     automatic: Arc<[Peak]>,
     pub ripples: Arc<[Ripple]>,
     pub page: usize,
+    pub satellite_hints: Vec<spin::SatelliteHint>,
     // Key by acquired point, so re-clicking the same sub-bin apex is idempotent.
     edits: BTreeMap<usize, Option<Peak>>,
     pub total: usize,
@@ -60,6 +61,7 @@ impl Picks {
             automatic: detected.into(),
             ripples: ripples.into(),
             page: 0,
+            satellite_hints: vec![],
             total,
             threshold,
             edits: BTreeMap::new(),
@@ -123,6 +125,16 @@ impl Document {
         self.peaks = lines.iter().map(|p| p.ppm).collect();
         self.adjusted_signals = false;
         self.groups = spin::multiplets_from_peaks(&self.spectrum, &lines);
+        self.picks.satellite_hints = spin::check_satellites(&self.spectrum, &self.groups);
+    }
+
+    /// Exact picked singlet identity only. Proximity to a candidate cannot
+    /// transfer the satellite annotation to a different signal.
+    pub(crate) fn satellite_for(&self, ppm: f64) -> Option<&spin::SatelliteHint> {
+        self.picks
+            .satellite_hints
+            .iter()
+            .find(|h| self.groups[h.high].ppm == ppm || self.groups[h.low].ppm == ppm)
     }
 
     /// One range per signal, with the same picked lines on the same sides
@@ -443,6 +455,7 @@ impl Workspace {
                     d.area_units = d.integral_units.unwrap_or(1);
                 }
             }
+            d.picks.satellite_hints = spin::check_satellites(&d.spectrum, &d.groups);
             d.adjusted_signals = true;
             d.load_signal_ranges();
             self.sheet = Sheet::Signals;
@@ -667,6 +680,60 @@ mod tests {
     use crate::work::{Msg, Sheet, Workspace};
     use renmr::{Axis, C, Dataset};
     use std::f64::consts::{PI, TAU};
+
+    #[test]
+    fn a_satellite_note_requires_both_current_lines_and_stays_out_of_the_fit() {
+        let axis = Axis {
+            points: 4096,
+            nucleus: "1H".into(),
+            frequency_mhz: 500.,
+            width_hz: 512.,
+            center_ppm: 3.,
+            ..Default::default()
+        };
+        let raw = Dataset {
+            data: (0..axis.points)
+                .map(|i| {
+                    let hz = (axis.ppm(i) - 3.) * axis.frequency_mhz;
+                    let line = |x: f64| 1. / (1. + 4. * (hz - x).powi(2));
+                    C::from(line(0.) + 0.0054 * (line(63.) + line(-64.5)))
+                })
+                .collect(),
+            processed: true,
+            axes: vec![axis],
+            ..Default::default()
+        };
+        let mut w = Workspace::default();
+        w.docs.push(
+            Document::new(
+                "Trio".into(),
+                Arc::new(raw),
+                process::Options {
+                    baseline: false,
+                    auto_phase: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        w.select(0);
+        let original = &w.docs[0];
+        assert_eq!(original.peaks.len(), 3);
+        let flank = original.peaks[0];
+        assert!(original.satellite_for(flank).is_some());
+        assert!(original.satellite_for(original.peaks[1]).is_none());
+        let report =
+            |w: &Workspace| String::from_utf8(crate::export::workspace_report(w).1).unwrap();
+        let before = report(&w);
+        assert_eq!(before.matches("Possible ¹³C satellite of").count(), 2);
+        let _ = w.update(Msg::PeakPicking);
+        let _ = w.update(Msg::DeletePeak(flank));
+        assert!(w.docs[0].picks.satellite_hints.is_empty());
+        assert!(!report(&w).contains("Possible ¹³C satellite"));
+        let _ = w.update(Msg::Restore);
+        assert_eq!(report(&w), before);
+        assert!(w.docs[0].analysis.is_none());
+    }
 
     #[test]
     fn trace_picks_and_incomplete_lists_survive_export_and_undo() {

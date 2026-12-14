@@ -24,7 +24,7 @@ pub struct SatellitePair {
     pub isolated_side: i8,
 }
 
-fn carbon_13_abundance() -> f64 {
+pub(super) const fn carbon_13_abundance() -> f64 {
     0.0107
 }
 
