@@ -235,6 +235,26 @@ impl Workspace {
                                         |e| format!("{:.1}%", 100. * e),
                                     ),
                                 ));
+                            if let Some(review) = a.fit.methylene {
+                                use renmr::spin::MethyleneReview;
+                                let (note, color) = match review {
+                                    MethyleneReview::Unresolved => {
+                                        ("CH₂ pooled · check residuals before using J", WARN)
+                                    }
+                                    MethyleneReview::Split {
+                                        local_residual: true,
+                                        ..
+                                    } => ("CH₂ split · extra intensity may bias J", WARN),
+                                    MethyleneReview::Split {
+                                        sensitive_to_singlet: true,
+                                        ..
+                                    } => ("CH₂ split depends on the singlet estimate", WARN),
+                                    MethyleneReview::Split { .. } => {
+                                        ("CH₂ split · assumes ²J < 0 and ³J ≥ 0", MUTED)
+                                    }
+                                };
+                                items = items.push(sub(note).color(color));
+                            }
                             if a.local_error.is_some()
                                 && let Err(note) = &a.checks
                             {

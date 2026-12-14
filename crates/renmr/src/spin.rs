@@ -64,6 +64,19 @@ pub struct Line {
     pub spin: usize,
 }
 
+/// Evidence from testing a saturated CH₃–CH–CH₂ pattern against its pooled fit.
+#[derive(Clone, Copy, Debug)]
+pub enum MethyleneReview {
+    /// A pooled fit left weak support or appreciable unexplained signal here.
+    Unresolved,
+    /// Both proton environments are retained. The signs are assumptions.
+    Split {
+        pooled_error: f64,
+        sensitive_to_singlet: bool,
+        local_residual: bool,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct Fit {
     /// The starting system passed to the optimizer, before any internal restarts.
@@ -79,6 +92,7 @@ pub struct Fit {
     /// External satellite contribution in measured units, empty when disabled.
     pub satellite_signal: Vec<f64>,
     pub local_review: Option<LocalReview>,
+    pub methylene: Option<MethyleneReview>,
     /// Measured minus simulated, including unassigned peaks.
     pub residual: Vec<f64>,
     pub scale: f64,
@@ -817,7 +831,15 @@ pub fn fit_near_with_satellites(
 ) -> Result<Fit> {
     validate(initial, mhz)?;
     let prior = local_prior(initial);
-    let mut fit = fit_trace(&prior, &prior, ppm, measured, mhz, Some(pairs), &cancelled)?;
+    let mut fit = fit_trace(
+        &prior,
+        &prior,
+        ppm,
+        measured,
+        mhz,
+        FitModel::Local(pairs),
+        &cancelled,
+    )?;
     let trial = detect::check_edges(initial, ppm, measured, mhz, pairs, &fit, cancelled)?;
     if let Some(review) = &mut fit.local_review {
         review.weak_trial = trial;
@@ -837,7 +859,21 @@ pub fn fit_from_with_cancel(
     cancelled: impl Fn() -> bool,
 ) -> Result<Fit> {
     validate(system, mhz)?;
-    fit_trace(system, initial, ppm, measured, mhz, None, cancelled)
+    fit_trace(
+        system,
+        initial,
+        ppm,
+        measured,
+        mhz,
+        FitModel::Exact,
+        cancelled,
+    )
+}
+
+enum FitModel<'a> {
+    Split([usize; 2]),
+    Exact,
+    Local(&'a [SatellitePair]),
 }
 
 fn fit_trace(
@@ -846,10 +882,10 @@ fn fit_trace(
     ppm: &[f64],
     measured: &[f64],
     mhz: f64,
-    local_pairs: Option<&[SatellitePair]>,
+    mode: FitModel<'_>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Fit> {
-    let local = local_pairs.is_some();
+    let local = matches!(mode, FitModel::Local(_));
     if !system
         .spins
         .iter()
@@ -897,7 +933,11 @@ fn fit_trace(
     } else {
         std::iter::once(0..ppm.len()).collect()
     };
-    let pairs = local_pairs.unwrap_or_default();
+    let pairs = if let FitModel::Local(pairs) = mode {
+        pairs
+    } else {
+        &[]
+    };
     let (satellite_signal, calibrated) = if pairs.is_empty() {
         (Vec::new(), Vec::new())
     } else {
@@ -963,7 +1003,13 @@ fn fit_trace(
             parameter: Parameter::Coupling(i),
             center: j.hz,
             radius: 3.5 * j.sigma_hz,
-            penalty: penalty / j.sigma_hz.powi(2),
+            // The pooled vicinal estimate is not two independent J measurements.
+            // Leave the split experiment bounded, without pulling J values to the priors.
+            penalty: if matches!(mode, FitModel::Split(pair) if pair.contains(&j.a) || pair.contains(&j.b)) {
+                0.
+            } else {
+                penalty / j.sigma_hz.powi(2)
+            },
         });
     }
     coordinates.push(Coordinate {
@@ -1064,12 +1110,17 @@ fn fit_trace(
         ));
     }
     if finalists.iter().any(|(alternative, other_score)| {
-        (other_score - score).abs() < CLOSE_SCORE
-            && alternative
-                .spins
-                .iter()
-                .zip(&system.spins)
-                .any(|(a, b)| (a.ppm - b.ppm).abs() * mhz > system.linewidth_hz)
+        if (other_score - score).abs() >= CLOSE_SCORE {
+            return false;
+        }
+        let differs = |i: usize, k: usize| {
+            (alternative.spins[i].ppm - system.spins[k].ppm).abs() * mhz > system.linewidth_hz
+        };
+        // Exchanging the two protons of one parent is the same site assignment.
+        let swapped = matches!(mode, FitModel::Split([a,b]) if !differs(a,b) && !differs(b,a));
+        system.spins.iter().enumerate().any(|(i, _)| {
+            differs(i, i) && !matches!(mode,FitModel::Split(pair) if swapped && pair.contains(&i))
+        })
     }) {
         warnings.push("Another fit with different site assignments has a similar score".into());
     }
@@ -1171,6 +1222,7 @@ fn fit_trace(
         initial: initial.clone(),
         lines,
         local_review,
+        methylene: None,
         satellites,
         satellite_signal,
         system,

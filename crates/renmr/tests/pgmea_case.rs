@@ -54,6 +54,15 @@ fn a_split_fit_can_explain_surplus_centers_without_rescoring_the_screen() {
     assert!(before.poor_match && before.evidence[0].missing.is_empty());
     assert!(!before.evidence[0].unexplained.is_empty());
     assert!(fit.relative_error < 0.02);
+    let Some(spin::MethyleneReview::Split { pooled_error, .. }) = fit.methylene else {
+        panic!("Expected an explicit comparison to the pooled fit")
+    };
+    assert!(pooled_error > fit.relative_error + 0.02);
+    assert!(
+        fit.warnings
+            .iter()
+            .any(|s| s.contains("cannot establish the signs"))
+    );
     let after = case::check_after_fit(SOURCE, &[&d], &prediction, &fit).unwrap();
     assert!(!after.poor_match, "{:?}", after.warnings);
     assert_eq!(after.score, before.score);

@@ -4,16 +4,84 @@ use super::{
     Fit, Grid, Hamiltonian, Patch, Prediction, ProtonAssignment, Random, Result, System, evolve,
     regions,
 };
-use crate::spin::{Line, fit_from_with_cancel, limited_resolution};
+use crate::spin::{FitModel, Line, MethyleneReview, fit_trace, limited_resolution, validate};
+
+struct Candidate {
+    prediction: Prediction,
+    fit: Fit,
+    // Lower- and higher-shift protons, their respective vicinal J, then geminal J.
+    signature_hz: [f64; 5],
+    local_residual: bool,
+}
 
 pub(super) fn try_split(
     prior: &Prediction,
-    pooled: &Fit,
+    pooled: &mut Fit,
     ppm: &[f64],
     measured: &[f64],
     mhz: f64,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<ProtonAssignment>> {
+    // A superimposed transition inflates the observed singlet height. Try the
+    // nominal proton count as an independent subtraction. Both candidates
+    // must pass the same checks against the original, unsubtracted data.
+    let first = candidate(prior, pooled, ppm, measured, mhz, true, cancelled)?;
+    let has_singlet = pooled.system.spins.len() > 3;
+    let second = if has_singlet {
+        candidate(prior, pooled, ppm, measured, mhz, false, cancelled)?
+    } else {
+        None
+    };
+    let (mut best, sensitive) = match (first, second) {
+        (None, None) => return Ok(None),
+        (Some(one), None) | (None, Some(one)) => (one, has_singlet),
+        (Some(one), Some(two)) => {
+            let sensitive = one
+                .signature_hz
+                .into_iter()
+                .zip(two.signature_hz)
+                .any(|(x, y)| (x - y).abs() > 0.5 * pooled.system.linewidth_hz);
+            let best = if one.fit.relative_error <= two.fit.relative_error {
+                one
+            } else {
+                two
+            };
+            (best, sensitive)
+        }
+    };
+    // If a different singlet estimate changes the result and appreciable
+    // unexplained intensity remains, extra lines can mimic a split site.
+    if sensitive && best.local_residual {
+        pooled.methylene = Some(MethyleneReview::Unresolved);
+        pooled.warnings.push(format!(
+            "Retained the pooled CH₂. The trial split ({:.1}% residual) depends on singlet intensity and leaves unexplained local peaks. Check for another component.",
+            best.fit.relative_error * 100.
+        ));
+        return Ok(None);
+    }
+    best.fit.methylene = Some(MethyleneReview::Split {
+        pooled_error: pooled.relative_error,
+        sensitive_to_singlet: sensitive,
+        local_residual: best.local_residual,
+    });
+    if sensitive {
+        best.fit.warnings.push("CH₂ evidence depends on the singlet subtraction. Check individual shifts and J values against independent data.".into());
+    }
+    Ok(Some(ProtonAssignment::Whole {
+        prediction: best.prediction,
+        fit: best.fit,
+    }))
+}
+
+fn candidate(
+    prior: &Prediction,
+    pooled: &mut Fit,
+    ppm: &[f64],
+    measured: &[f64],
+    mhz: f64,
+    use_height: bool,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<Candidate>> {
     let sys = &pooled.system;
     let width = sys.linewidth_hz;
     let bin = (ppm[1] - ppm[0]).abs() * mhz;
@@ -75,7 +143,9 @@ pub(super) fn try_split(
         let ratio = height * std::f64::consts::FRAC_PI_2 * width / (pooled.scale * line.intensity);
         if curvature > 0. && offset.abs() <= 0.75 && (0.7..=1.4).contains(&ratio) {
             line.ppm = ppm[apex] + offset * flank as f64 * grid.step;
-            line.intensity *= ratio;
+            if use_height {
+                line.intensity *= ratio;
+            }
         }
     }
     let mut cleaned = vec![0.; ppm.len()];
@@ -91,6 +161,28 @@ pub(super) fn try_split(
     // Locate the CH₂ envelope by its measured first moment. Its second
     // moment gives a scale for the separation even with strong roofing.
     let nearby = window(a0, 120.);
+    // A misplaced pooled doublet can anchor a line on an isolated
+    // singlet. Check for this even if the split search will stop early.
+    let vicinal = usize::from(sys.couplings[0].a != a && sys.couplings[0].b != a);
+    let obscured = isolated.iter().any(|l| {
+        ((l.ppm - a0).abs() * mhz - 0.5 * sys.couplings[vicinal].hz.abs()).abs() < 2. * width
+    });
+    // Half the height of an isolated 1H line is significant even next to
+    // a tall singlet that dominates the whole-trace error.
+    if use_height
+        && (pooled.support[a].min(pooled.support[x]) < 0.7
+            || pooled.residual[nearby.clone()]
+                .iter()
+                .chain(&pooled.residual[window(x0, 26.)])
+                .any(|y| y.abs() * std::f64::consts::PI * width > pooled.scale))
+    {
+        pooled.methylene = Some(MethyleneReview::Unresolved);
+        pooled.warnings.push("Pooled CH₂ or CH has weak support or a large local residual. Check overlap and additional peaks before using its shifts or J values.".into());
+    }
+    if use_height && obscured && pooled.methylene.is_none() {
+        pooled.methylene = Some(MethyleneReview::Unresolved);
+        pooled.warnings.push("A singlet overlaps the pooled CH₂ doublet. The data may not distinguish separate proton shifts. Check J against the methine.".into());
+    }
     let mut peaks = regions::discover(&ppm[nearby.clone()], &cleaned[nearby], mhz)
         .into_iter()
         // A small width error can leave two lobes on one singlet.
@@ -133,12 +225,6 @@ pub(super) fn try_split(
             .sum::<f64>()
             / sum)
             .sqrt();
-    // A misplaced pooled doublet can anchor a line on an isolated
-    // singlet. In that case check the center against the chemical prior.
-    let vicinal = usize::from(sys.couplings[0].a != a && sys.couplings[0].b != a);
-    let obscured = isolated.iter().any(|l| {
-        ((l.ppm - a0).abs() * mhz - 0.5 * sys.couplings[vicinal].hz.abs()).abs() < 2. * width
-    });
     let site = &prior.system.spins[a];
     let nearby = (mid - a0).abs() * mhz <= gap / 2. + 12.;
     if gap > 130. || !(nearby || obscured && (mid - site.ppm).abs() < 2. * site.sigma_ppm) {
@@ -306,19 +392,25 @@ pub(super) fn try_split(
         }
     }
     set(&mut seed, &start);
-    // The pooled vicinal prediction describes an average. Applying it
-    // twice as an individual restraint can drag a hidden transition back
-    // onto the singlet, even with independent evidence at X. Use a broad
-    // marginal scale (about the SD of a uniform 0–14 Hz search) and retain
-    // the discovery bounds on both final couplings.
     let vicinals = [vicinal, 2];
+    // A pooled estimate may be far from either individual vicinal J.
+    // Allow the physical discovery interval even for a geometric prior.
     for i in vicinals {
         let j = &mut prediction.system.couplings[i];
         if j.sigma_hz > 0. {
             j.sigma_hz = j.sigma_hz.max(4.);
         }
     }
-    let mut fit = fit_from_with_cancel(&prediction.system, &seed, ppm, measured, mhz, cancelled)?;
+    validate(&prediction.system, mhz)?;
+    let mut fit = fit_trace(
+        &prediction.system,
+        &seed,
+        ppm,
+        measured,
+        mhz,
+        FitModel::Split([a, b]),
+        cancelled,
+    )?;
     let split = &fit.system;
     // Require resolved inner AB lines even when the shifts differ by more than one linewidth.
     let delta = (split.spins[a].ppm - split.spins[b].ppm).abs() * mhz;
@@ -328,7 +420,7 @@ pub(super) fn try_split(
         || pooled.relative_error - fit.relative_error < 0.02
         || fit.relative_error > pooled.relative_error * 0.75
         || delta.hypot(gem) - gem.abs() < split.linewidth_hz.max(2. * bin)
-        || gem >= 0.
+        || !(-18.0..=-5.0).contains(&gem)
         || vicinals
             .iter()
             .any(|&i| !(0.0..=14.0).contains(&split.couplings[i].hz))
@@ -337,11 +429,16 @@ pub(super) fn try_split(
     }
     // Measure both alternatives on identical points of the original data.
     // A better fit to an overlapping singlet alone cannot justify a split.
+    let mut leftover = false;
     for range in [pair_range, x_range] {
         let mut before = 0.;
         let mut after = 0.;
         let mut signal = 0.;
         for i in range {
+            // Flag local residuals above a quarter of a nominal 1:1:1:1
+            // component, including directly beneath an overlapping singlet.
+            leftover |= fit.residual[i].abs() * std::f64::consts::FRAC_PI_2 * split.linewidth_hz
+                > fit.scale / 16.;
             if isolated
                 .iter()
                 .any(|l| (ppm[i] - l.ppm).abs() * mhz < 2. * width)
@@ -356,6 +453,20 @@ pub(super) fn try_split(
             return Ok(None);
         }
     }
-    fit.warnings.push(format!("Tested separate CH₂ shifts on C{}. Full-trace residual {:.1}% pooled, {:.1}% split. Separate vicinal J values use broad priors. Negative geminal J assumed. Check overlap and correlations.",prediction.atom_ids[a][0],100.*pooled.relative_error,100.*fit.relative_error));
-    Ok(Some(ProtonAssignment::Whole { prediction, fit }))
+    if leftover {
+        fit.warnings.push("Local CH₂ or CH residuals may bias the separate shifts and J values. Check overlap and additional components.".into());
+    }
+    fit.warnings.push(format!("Tested separate CH₂ shifts on C{}. Full-trace residual {:.1}% pooled, {:.1}% split. The CH₂ trial assumes negative geminal and nonnegative vicinal J. Its fit cannot establish the signs. Check overlap and correlations.",prediction.atom_ids[a][0],100.*pooled.relative_error,100.*fit.relative_error));
+    let mut pair = [
+        (split.spins[a].ppm * mhz, split.couplings[vicinal].hz),
+        (split.spins[b].ppm * mhz, split.couplings[2].hz),
+    ];
+    pair.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let [(lo, jlo), (hi, jhi)] = pair;
+    Ok(Some(Candidate {
+        prediction,
+        fit,
+        signature_hz: [lo, hi, jlo, jhi, gem],
+        local_residual: leftover,
+    }))
 }
