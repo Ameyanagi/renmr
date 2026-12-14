@@ -352,3 +352,52 @@ fn reopening_edits_does_not_reset_the_calibrated_area_for_drift_checks() {
     assert!(w.docs[0].area_calibrated());
     assert_eq!(w.docs[0].integral_units, Some(6));
 }
+
+#[test]
+fn redo_tracks_measurements_across_experiments_and_discards_branches() {
+    let mut w = demo();
+    send(&mut w, Msg::PeakPicking);
+    let original = w.docs[0].peaks.clone();
+    let trace = w.docs[0].spectrum.clone();
+    send(&mut w, Msg::ClearPeaks);
+    assert_eq!(w.undo_name(), Some("clear peaks"));
+    send(&mut w, Msg::Plot(Action::Pick(1.295, 1.285, None)));
+    let manual = w.docs[0].peaks.clone();
+    assert_eq!(manual.len(), 1);
+    let picked = w.selected;
+    let undo = || Msg::Shortcut(Key::Character("z".into()), Modifiers::COMMAND);
+    let redo = || {
+        Msg::Shortcut(
+            Key::Character("Z".into()),
+            Modifiers::COMMAND | Modifiers::SHIFT,
+        )
+    };
+    send(&mut w, undo());
+    assert!(w.docs[0].peaks.is_empty());
+    assert_eq!(w.redo_name(), Some("peak picking"));
+    send(&mut w, undo());
+    assert_eq!(w.docs[0].peaks, original);
+    assert_eq!(w.redo_name(), Some("clear peaks"));
+    send(&mut w, redo());
+    send(&mut w, redo());
+    assert_eq!(w.docs[0].peaks, manual);
+    assert_eq!(w.selected, picked);
+    assert_eq!(w.tool, Tool::Pick);
+    assert_eq!(w.redo_name(), None);
+    assert!(std::sync::Arc::ptr_eq(&trace, &w.docs[0].spectrum));
+
+    w.select(1);
+    send(&mut w, undo());
+    assert_eq!(w.active, 0);
+    assert!(w.docs[0].peaks.is_empty());
+    send(&mut w, redo());
+    assert_eq!(w.active, 1);
+    assert_eq!(w.docs[0].peaks, manual);
+    send(&mut w, undo());
+    send(&mut w, Msg::ClearPeaks); // no-op
+    assert_eq!(w.redo_name(), Some("peak picking"));
+    send(&mut w, Msg::AutoPeaks);
+    send(&mut w, redo());
+    assert_eq!(w.docs[0].peaks, original);
+    assert_eq!(w.redo_name(), None);
+}

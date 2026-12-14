@@ -43,6 +43,18 @@ If you remove automatic lines, Peaks and Signals indicate how many listed detect
 
 To practice, run `python3 scripts/sample-measurements.py target/measurements` with NumPy installed. Open `dynamic-range.dx` and zoom near 3.646 ppm. Click the small apex and compare against `dynamic-blank.dx` with identical background. Both include the large 3.48137 ppm line and two satellites. The added line has 0.055% of the family's total area. Use the paired PGMEA examples to see how line broadening and overlap merge transitions. The CSV files provide synthetic truth for checking your results.
 
+### Undo and redo an analysis change
+
+Hover over **Undo** or **Redo** to see the action and experiment. Use **⌘/Ctrl + Z** to undo and **⌘/Ctrl + Shift + Z** to redo. **Ctrl + Y** also redoes an edit. The bottom line names the change you just restored.
+
+[![Undo a peak deletion and inspect the three edited lines. The other automatic detections are listed as omitted.](images/undo-peak.png)](images/undo-peak.png)
+
+Try dragging a shared integral boundary, undoing the drag, then redoing it. The boundary, reference and warnings return together. Zoom, switching experiments and saving a report keep Redo available. A new applied edit or a new simulation start clears the redo branch.
+
+[![Redo restores a boundary on an ethyl acetate quartet, including both edge warnings and the endpoint comparison.](images/redo-boundary.png)](images/redo-boundary.png)
+
+The study shares one history. Undo can return to a different experiment. It holds up to 12 edits, or three if the study includes a 2D matrix. Adding spectra clears this history. Processing previews are temporary. Apply the change first to put it in the history.
+
 ### Compare areas before assigning a proton count
 
 An uncalibrated area ratio can test a proposed model. If a window contains 5 modeled H and the reference contains 3, the expected ratio is 5 ÷ 3 = 1.67. Select that window in **Signals** to compare it with the observed ratio. **5 total** means several sites contribute to one measurement. This comparison leaves calibration unchanged. A missing or unsupported count on either side prevents the test.

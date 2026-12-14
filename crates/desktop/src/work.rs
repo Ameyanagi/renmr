@@ -1,6 +1,8 @@
 mod corrections;
 mod coupled;
 pub use coupled::{Coupled, Splitting};
+mod history;
+use history::Snapshot;
 mod measure;
 pub(crate) use measure::Picks;
 use plot::Tool;
@@ -862,6 +864,7 @@ pub enum Msg {
     FocusPair(f64, f64),
     EditDrawing,
     Restore,
+    Redo,
     Panel,
     Sheet(Sheet),
     Collapse,
@@ -992,21 +995,6 @@ pub enum Sheet {
     Integrals,
 }
 
-struct Snapshot {
-    tool: Tool,
-    selected: Option<f64>,
-    source: String,
-    active: usize,
-    documents: Vec<Document>,
-    draft: crate::simulation::Draft,
-    spin_library: Option<Arc<Vec<u8>>>,
-    results: Option<Rankings>,
-    sheet: Sheet,
-    query: String,
-    choices: Vec<String>,
-    compare: bool,
-}
-
 // A move over the inspector can redraw the lens many times. Retain only
 // its last site and never keep an old fit alive for a cached projection.
 struct SiteTrace {
@@ -1047,6 +1035,7 @@ pub struct Workspace {
     pub choices: Vec<String>,
     pub overlay: Option<usize>,
     snapshots: Vec<Snapshot>,
+    redos: Vec<Snapshot>,
     zooms: Vec<plot::View>,
     pub tab: Tab,
     pub selected: Option<f64>,
@@ -1256,59 +1245,12 @@ impl Workspace {
             platform::pastes().map(Msg::BrowserPaste),
         ])
     }
-    pub fn previous_fit_error(&self) -> Option<f64> {
-        let last = self.snapshots.last()?;
-        let d = self.docs.get(self.active)?;
-        let old = last.documents.get(self.active)?;
-        let a = d.analysis.as_ref()?;
-        let b = old.analysis.as_ref()?;
-        (last.active == self.active
-            && Arc::ptr_eq(&d.spectrum, &old.spectrum)
-            && a.local_error.is_none()
-            && b.local_error.is_none()
-            && a.fit.evaluations != 0
-            && !Arc::ptr_eq(a, b)
-            && (a.fit.relative_error - b.fit.relative_error).abs() >= 0.0005)
-            .then_some(b.fit.relative_error)
-    }
-    pub fn can_restore(&self) -> bool {
-        !self.snapshots.is_empty()
-    }
     pub fn can_back(&self) -> bool {
         !self.zooms.is_empty()
     }
-    fn checkpoint(&mut self) {
-        if self.docs.is_empty() {
-            return;
-        }
-        // Buffers and fitted traces are shared through Arc. Avoid retaining a long
-        // processing history of full 2D matrices in memory.
-        let limit = if self.docs.iter().any(|d| d.spectrum.axes.len() == 2) {
-            3
-        } else {
-            12
-        };
-        if self.snapshots.len() >= limit {
-            self.snapshots.remove(0);
-        }
-        self.snapshots.push(Snapshot {
-            tool: self.tool,
-            selected: self.selected,
-            source: self.source.clone(),
-            active: self.active,
-            documents: self.docs.clone(),
-            draft: self.simulation.clone(),
-            spin_library: self.spin_library.clone(),
-            results: self.results.clone(),
-            sheet: self.sheet,
-            query: self.formula.clone(),
-            choices: self.choices.clone(),
-            compare: self.compare,
-        });
-    }
     pub fn replace_structure(&mut self, source: String) {
         if source != self.source {
-            self.checkpoint();
+            self.checkpoint("structure change");
             self.set_structure(source);
             if matches!(self.tool, Tool::Integrate | Tool::Pick | Tool::Split) {
                 self.tool = Tool::Zoom;
@@ -1784,7 +1726,9 @@ impl Workspace {
                 }
                 let action = match key.as_ref() {
                     Key::Character(k) if mods.command() => match k.to_ascii_lowercase().as_str() {
+                        "z" if mods.shift() => Msg::Redo,
                         "z" => Msg::Restore,
+                        "y" if mods.control() => Msg::Redo,
                         #[cfg(not(target_arch = "wasm32"))]
                         "v" => Msg::Paste,
                         "s" => Msg::Export(true),
@@ -1932,47 +1876,8 @@ impl Workspace {
                     self.cache.clear();
                 }
             }
-            Msg::Restore => {
-                if let Some(s) = self.snapshots.pop() {
-                    self.cancel();
-                    let undo_difference = self.docs.len() > s.documents.len()
-                        && self.docs[self.active].difference.is_some();
-                    let old_scale = self.blank_scale.clone();
-                    self.set_structure(s.source);
-                    self.docs = s.documents;
-                    self.active = s.active;
-                    self.select(s.active);
-                    self.sheet = s.sheet;
-                    self.tool = s.tool;
-                    if matches!(s.tool, Tool::Pick | Tool::Integrate | Tool::Split) {
-                        self.selected = s.selected;
-                        self.atom = if matches!(self.sheet, Sheet::Integrals | Sheet::Ripples) {
-                            None
-                        } else {
-                            s.selected
-                                .and_then(|p| self.linked_site(&self.docs[self.active], p, None))
-                        };
-                    }
-                    self.simulation = s.draft;
-                    self.spin_library = s.spin_library;
-                    if undo_difference {
-                        self.tab = Tab::Process;
-                        self.background = true;
-                        self.blank_scale = old_scale;
-                    }
-                    self.results = s.results;
-                    self.formula = s.query;
-                    self.choices = s.choices;
-                    self.compare = s.compare;
-                    if self.tab != Tab::Process {
-                        self.tab = Tab::Structure;
-                    }
-                    if self.docs[self.active].mixture.is_some() && self.sheet == Sheet::Simulation {
-                        self.tab = Tab::Mixture;
-                    }
-                    self.status = "Previous analysis restored".into();
-                }
-            }
+            Msg::Restore => return self.restore_edit(false),
+            Msg::Redo => return self.restore_edit(true),
             Msg::Hover(p, id) => {
                 self.hover_atom = id;
                 self.hover = p.or_else(|| self.position(id?)).map(|ppm| {
@@ -2318,7 +2223,7 @@ impl Workspace {
                 if !d.groups.iter().any(|g| g.ppm == p && g.area > 0.) {
                     return Task::none();
                 }
-                self.checkpoint();
+                self.checkpoint("signal reference");
                 let d = &mut self.docs[self.active];
                 d.reset_area();
                 d.area_reference = Some(p);
@@ -2329,7 +2234,7 @@ impl Workspace {
                     .get(self.active)
                     .is_some_and(|d| d.area_reference.is_some() || d.area_calibrated())
                 {
-                    self.checkpoint();
+                    self.checkpoint("automatic reference");
                     self.docs[self.active].reset_area();
                 }
             }
@@ -2350,7 +2255,7 @@ impl Workspace {
                 let Some((ppm, area)) = d.area_group().map(|g| (g.ppm, g.area)) else {
                     return Task::none();
                 };
-                self.checkpoint();
+                self.checkpoint("signal calibration");
                 let d = &mut self.docs[self.active];
                 d.area_reference = Some(ppm);
                 d.area_units = n;
@@ -2541,6 +2446,7 @@ impl Workspace {
                 self.cache.clear()
             }
             Msg::EditStart(field, value) => {
+                self.redos.clear();
                 self.simulation.edits.insert(field, value);
                 self.simulation.error = None;
             }
@@ -2611,19 +2517,23 @@ impl Workspace {
             | Msg::AddCoupling(_, _)
             | Msg::ResetModel => {
                 let d = &self.docs[self.active];
-                if let Some(molecule) = &self.molecule
-                    && let Err(e) = self.simulation.change_model(
+                if let Some(molecule) = &self.molecule {
+                    match self.simulation.change_model(
                         molecule,
                         &d.spectrum.axes[0].nucleus,
                         d.analysis.as_deref(),
                         msg,
-                    )
-                {
-                    self.simulation.error = Some(e);
-                    self.simulation.editing = false;
+                    ) {
+                        Ok(()) => self.redos.clear(),
+                        Err(e) => {
+                            self.simulation.error = Some(e);
+                            self.simulation.editing = false;
+                        }
+                    }
                 }
             }
             Msg::ResetStart => {
+                self.redos.clear();
                 self.simulation = Default::default();
                 self.cache.clear();
             }
@@ -2832,12 +2742,7 @@ impl Workspace {
             Msg::DiscardProcessing | Msg::Undo | Msg::Apply(_) => {
                 let d = &self.docs[self.active];
                 let undo = matches!(msg, Msg::Undo);
-                if undo
-                    && self.snapshots.last().is_some_and(|s| {
-                        s.active == self.active
-                            && s.documents[self.active].history.len() + 1 == d.history.len()
-                    })
-                {
+                if undo && self.last_applied_processing() {
                     return self.update(Msg::Restore);
                 }
                 if matches!(msg, Msg::DiscardProcessing)
@@ -2967,7 +2872,7 @@ impl Workspace {
                             .into();
                     return Task::none();
                 }
-                self.checkpoint();
+                self.checkpoint("shift lock");
                 self.simulation
                     .edits
                     .remove(&crate::SimulationField::Shift(i));
@@ -2986,7 +2891,7 @@ impl Workspace {
                 if self.active == i {
                     return Task::none();
                 }
-                self.checkpoint();
+                self.checkpoint("experiment selection");
                 self.docs[i].include = !self.docs[i].include;
                 self.simulation = Default::default();
                 self.sheet = Sheet::Signals;
@@ -3044,7 +2949,7 @@ impl Workspace {
                 match loaded {
                     Err(e) => self.status = e,
                     Ok((source, model)) => {
-                        self.checkpoint();
+                        self.checkpoint("model import");
                         self.set_structure(source);
                         self.docs[self.active].mixture = None;
                         self.component = None;
@@ -3085,7 +2990,7 @@ impl Workspace {
             }
             Msg::Partner(nucleus) => {
                 self.cancel();
-                self.checkpoint();
+                self.checkpoint("coupling partner");
                 let coupled = &mut self.docs[self.active].coupled;
                 if let Some(i) = coupled.excluded.iter().position(|&n| n == nucleus) {
                     coupled.excluded.remove(i);
@@ -3274,7 +3179,7 @@ impl Workspace {
                         self.status = e;
                     }
                     Ok(Work::Coupled(result)) => {
-                        self.checkpoint();
+                        self.checkpoint("heteronuclear fit");
                         self.status = format!(
                             "{} · conditional on the selected partners. Check phase and decoupling.",
                             result.label()
@@ -3291,9 +3196,7 @@ impl Workspace {
                         self.cache.clear();
                     }
                     Ok(Work::Mixture(result, library)) => {
-                        if self.docs[self.active].mixture.is_some() {
-                            self.checkpoint();
-                        }
+                        self.checkpoint("mixture fit");
                         self.spin_library = Some(library);
                         self.component = None;
                         self.closed = false;
@@ -3333,6 +3236,7 @@ impl Workspace {
                             }
                         }
                         self.snapshots.clear();
+                        self.redos.clear();
                         let index = self.docs.len();
                         self.docs.extend(docs);
                         self.select(index);
@@ -3353,7 +3257,7 @@ impl Workspace {
                         self.status = format!("Opened {count} {noun}");
                     }
                     Ok(Work::Difference(d)) => {
-                        self.checkpoint();
+                        self.checkpoint("blank subtraction");
                         let original = self.active;
                         let blank_scale = self.blank_scale.clone();
                         self.docs.push(*d);
@@ -3365,7 +3269,7 @@ impl Workspace {
                             "Spectrum updated · difference in black, original overlaid".into();
                     }
                     Ok(Work::Process(mut d, undo)) => {
-                        self.checkpoint();
+                        self.checkpoint("processing change");
                         let old = &mut self.docs[self.active];
                         if d.spectrum
                             .axes
@@ -3476,7 +3380,7 @@ impl Workspace {
                         return iced::widget::operation::focus("results-list");
                     }
                     Ok(Work::Fit(a)) => {
-                        self.checkpoint();
+                        self.checkpoint("spin fit");
                         self.hide_simulation = false;
                         self.hide_residual = false;
                         self.simulation = Default::default();
@@ -3638,6 +3542,14 @@ mod tests {
         let _ = w.update(Msg::Restore);
         assert!(w.docs[0].analysis.is_none());
         assert_eq!(w.simulation.edits[&Linewidth], "8.5");
+        let _ = w.update(Msg::Redo);
+        assert_eq!(w.docs[0].analysis.as_ref().unwrap().local_error, Some(0.01));
+        assert!(w.simulation.edits.is_empty());
+        let _ = w.update(Msg::Restore);
+        let _ = w.update(Msg::EditStart(Linewidth, "1.3".into()));
+        let _ = w.update(Msg::Redo);
+        assert_eq!(w.simulation.edits[&Linewidth], "1.3");
+        assert!(w.docs[0].analysis.is_none());
     }
 
     #[test]
@@ -4031,6 +3943,11 @@ mod tests {
         let _ = w.update(Msg::Restore);
         assert!(w.docs[0].mixture.is_some());
         assert_eq!(w.docs[0].area_reference, Some(p));
+        let _ = w.update(Msg::Redo);
+        assert!(w.docs[0].mixture.is_none());
+        assert!((w.docs[0].area_reference.unwrap() - p - 0.05).abs() < 0.001);
+        let _ = w.update(Msg::Restore);
+        assert!(w.docs[0].mixture.is_some());
         let mut new = w.docs[0].clone();
         new.groups.clear();
         let _ = w.update(Msg::Finished(

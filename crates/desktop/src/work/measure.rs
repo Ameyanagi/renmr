@@ -288,7 +288,7 @@ impl Workspace {
             self.status = format!("Peak list full · {MAX_LINES} lines");
             return;
         }
-        self.checkpoint();
+        self.checkpoint("ripple selection");
         let d = &mut self.docs[self.active];
         if keep {
             d.picks.edits.insert(r.peak.index, Some(r.peak));
@@ -459,7 +459,12 @@ impl Workspace {
             }
             _ => unreachable!(),
         };
-        self.checkpoint();
+        self.checkpoint(match msg {
+            Msg::DeletePeak(_) => "peak deletion",
+            Msg::AutoPeaks => "automatic peak reset",
+            Msg::ClearPeaks => "clear peaks",
+            _ => "peak picking",
+        });
         let d = &mut self.docs[self.active];
         if d.adjusted_signals {
             self.status.push_str(" · peak edit reset signal bounds");
@@ -497,7 +502,7 @@ impl Workspace {
                 self.status = "Each signal needs one range with all its original lines.".into();
                 return Task::none();
             };
-            self.checkpoint();
+            self.checkpoint("link to Signals");
             let d = &mut self.docs[self.active];
             d.reset_area();
             for (g, i) in d.groups.iter_mut().zip(indices) {
@@ -534,7 +539,7 @@ impl Workspace {
             {
                 return Task::none();
             }
-            self.checkpoint();
+            self.checkpoint("automatic integral reset");
             let d = &mut self.docs[self.active];
             let recompute = d.adjusted_signals && !d.custom_ranges;
             if recompute {
@@ -568,6 +573,15 @@ impl Workspace {
         let mut focus = None;
         let axis = &d.spectrum.axes[0];
         let interval = |hi, lo| (hi, lo, process::integrate(&d.spectrum, hi, lo));
+        let edit = match &msg {
+            Msg::Plot(Action::Resize(..)) => "integral boundary change",
+            Msg::Plot(Action::Split(..)) => "integral split",
+            Msg::RemoveRegion(_) => "integral deletion",
+            Msg::RegionReference(_) => "integral reference",
+            Msg::Units(_) => "integral calibration",
+            Msg::Clear => "clear integrals",
+            _ => "new integral",
+        };
         self.status = match msg {
             Msg::Plot(action @ (Action::Integrate(a, b) | Action::Resize(_, a, b))) => {
                 let (hi, lo) = (
@@ -709,7 +723,7 @@ impl Workspace {
             }
             _ => return Task::none(),
         };
-        self.checkpoint();
+        self.checkpoint(edit);
         let d = &mut self.docs[self.active];
         d.custom_ranges = custom;
         d.integral_basis = if units.is_some() {

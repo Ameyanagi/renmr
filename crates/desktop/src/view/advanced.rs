@@ -1166,6 +1166,7 @@ impl Workspace {
                     ("Paste structure", "V"),
                     ("Fit 1D structure", "Enter"),
                     ("Undo analysis change", "Z"),
+                    ("Redo analysis change", "Shift+Z"),
                     ("Toggle inspector", "B"),
                     ("Save analysis report", "S"),
                 ] {
