@@ -17,6 +17,7 @@ pub(crate) struct Ripple {
 pub(crate) struct Picks {
     automatic: Arc<[Peak]>,
     pub ripples: Arc<[Ripple]>,
+    pub ringing: process::RingingStatus,
     pub page: usize,
     edits: BTreeMap<usize, Peak>,
     pub total: usize,
@@ -35,7 +36,8 @@ impl Picks {
         // Run on all detections before applying the display limit. A short
         // acquisition can generate hundreds of lobes around one intense line.
         let mut matched = vec![false; detected.len()];
-        let ripples: Vec<_> = process::check_ringing(raw, s, &detected)
+        let (ringing, candidates) = process::review_ringing(raw, s, &detected);
+        let ripples: Vec<_> = candidates
             .into_iter()
             .map(|r| {
                 matched[r.peak_idx] = true;
@@ -56,6 +58,7 @@ impl Picks {
             percent: if max > 0. { 100. / max } else { 0. },
             automatic: detected.into(),
             ripples: ripples.into(),
+            ringing,
             page: 0,
             total,
             threshold,

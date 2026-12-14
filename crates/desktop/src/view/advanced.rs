@@ -236,7 +236,9 @@ impl Workspace {
                         ),
                     ].spacing(5);
                     if q.issues.is_empty() {
-                        checks = checks.push(sub("Checks clear. Verify weak signals visually."));
+                        checks = checks.push(sub(
+                            "No flags in these checks. Verify weak signals visually.",
+                        ));
                     }
                     for issue in &q.issues {
                         checks = checks.push(warning(issue));

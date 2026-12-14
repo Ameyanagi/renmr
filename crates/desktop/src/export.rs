@@ -454,7 +454,7 @@ fn text_report(
             out,
             "\nSignal checks   {}",
             if q.issues.is_empty() {
-                "Checks clear. Verify weak signals visually."
+                "No flags in these checks. Verify weak signals visually."
             } else {
                 "Review signal"
             }
@@ -465,6 +465,15 @@ fn text_report(
             q.negative_percent, q.baseline_percent).unwrap();
         for issue in &q.issues {
             writeln!(out, "- {issue}").unwrap();
+        }
+        use renmr::process::RingingStatus;
+        match d.picks.ringing {
+            RingingStatus::CoherentWings { supporting_windows: [left, right], .. } => {
+                writeln!(out, "Ripple review   Coherent oscillation in {left} and {right} windows on opposite sides. No individual detections classified.").unwrap();
+            }
+            RingingStatus::Unavailable => out.push_str("Ripple review   Unavailable. Check FID length, quadrature and zero fill (2× or greater).\n"),
+            RingingStatus::NoTail => out.push_str("Ripple review   No substantial coherent FID tail detected.\n"),
+            RingingStatus::Localized | RingingStatus::Inconclusive => {}
         }
         warnings.retain(|w| !q.issues.contains(w));
     }

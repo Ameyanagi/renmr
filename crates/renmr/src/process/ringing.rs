@@ -3,6 +3,30 @@ use super::{Peak, filter_delay, phase, quality};
 use crate::{C, Dataset};
 use std::f64::consts::TAU;
 
+/// Result of reviewing truncation on a whole complex 1D spectrum.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum RingingStatus {
+    /// Missing or incompatible inputs, insufficient samples or no quadrature.
+    #[default]
+    Unavailable,
+    /// No coherent signal was detected at the end of acquisition.
+    NoTail,
+    /// The FID tail contains signal, but the spectrum lacks clear evidence.
+    Inconclusive,
+    /// One or more extrema have individually supported parent assignments.
+    Localized,
+    /// A common endpoint oscillation is visible on both sides of a strong
+    /// signal. Component count and individual lobe identities are unknown.
+    CoherentWings {
+        /// Expected oscillation spacing from the retained acquisition time.
+        spacing_hz: f64,
+        /// Strongest supplied extremum on the displayed axis.
+        center_ppm: f64,
+        /// Supporting windows at lower and higher sample indices, respectively.
+        supporting_windows: [usize; 2],
+    },
+}
+
 /// Evidence that an extremum is a sidelobe of a stronger, truncated line.
 #[derive(Clone, Copy, Debug)]
 pub struct RingingCheck {
@@ -95,18 +119,28 @@ impl Window {
     }
 }
 
-/// Screen for truncation sidelobes without changing the data or picks.
-/// Return only suspected lobes, ordered by index in `peaks`. The spectrum
-/// must be the complex FFT of `raw`, retaining the whole frequency grid,
-/// with at least two samples per oscillation (2× zero filling or more).
-/// Inconclusive checks return no flags. A genuine weak component can overlap
-/// a lobe, so keep the original trace and picks available for inspection.
+/// Return only individually suspected sidelobes in supplied peak order.
+/// An empty list can mean the check was inconclusive. Use [`review_ringing`]
+/// to distinguish spectrum-wide evidence from a lack of tail signal.
 pub fn check_ringing(raw: &Dataset, spectrum: &Dataset, peaks: &[Peak]) -> Vec<RingingCheck> {
+    review_ringing(raw, spectrum, peaks).1
+}
+
+/// Review truncation without changing the spectrum or its picks. Supply the
+/// whole complex FFT of `raw` at 2× zero fill or more and peaks measured on
+/// that axis. Only [`RingingStatus::Localized`] yields individual flags.
+/// A real weak component may coincide with a lobe even outside the first
+/// acquisition-resolution interval. Keep every pick available for inspection.
+pub fn review_ringing(
+    raw: &Dataset,
+    spectrum: &Dataset,
+    peaks: &[Peak],
+) -> (RingingStatus, Vec<RingingCheck>) {
     let ([a], [b]) = (raw.axes.as_slice(), spectrum.axes.as_slice()) else {
-        return vec![];
+        return (RingingStatus::Unavailable, vec![]);
     };
     let Ok(delay) = filter_delay(a) else {
-        return vec![];
+        return (RingingStatus::Unavailable, vec![]);
     };
     if raw.processed
         || !spectrum.processed
@@ -115,14 +149,23 @@ pub fn check_ringing(raw: &Dataset, spectrum: &Dataset, peaks: &[Peak]) -> Vec<R
         || a.width_hz != b.width_hz
         || a.nucleus != b.nucleus
         || a.frequency_mhz != b.frequency_mhz
-        || peaks.len() < 2
+        || a.points - delay < quality::MIN_TAIL_POINTS
         || b.points < 2 * a.points
         || !b.points.is_multiple_of(a.points)
-        || !quality::truncated(&raw.data[delay..])
         || spectrum.data.iter().all(|z| z.im == 0.)
     {
-        return vec![];
+        return (RingingStatus::Unavailable, vec![]);
     }
+    if !quality::truncated(&raw.data[delay..]) {
+        return (RingingStatus::NoTail, vec![]);
+    }
+    let Some(strongest) = peaks
+        .iter()
+        .filter(|p| p.index < b.points)
+        .max_by(|p, q| p.height.abs().total_cmp(&q.height.abs()))
+    else {
+        return (RingingStatus::Inconclusive, vec![]);
+    };
     let n = (a.points - delay) as f64;
     let spacing_hz = a.width_hz / n;
     let w = Window::new(n / b.points as f64);
@@ -177,7 +220,7 @@ pub fn check_ringing(raw: &Dataset, spectrum: &Dataset, peaks: &[Peak]) -> Vec<R
     // endpoint coefficient in these units is n A(T)/(2π). A positive line
     // broadening only makes this lower bound on the raw signal smaller.
     let tail = &raw.data[a.points - (raw.data.len() - delay).div_ceil(8).min(1024)..];
-    parents.retain(|&(_, center, _, amp)| {
+    let tail_supports = |center: f64, amp: C| {
         let sign = if a.conjugate { 1. } else { -1. };
         let step = C::from_polar(1., sign * TAU * (center / n - 0.5));
         let mut rot = C::ONE;
@@ -187,7 +230,8 @@ pub fn check_ringing(raw: &Dataset, spectrum: &Dataset, peaks: &[Peak]) -> Vec<R
             rot *= step;
         }
         sum.norm() / tail.len() as f64 > 0.25 * TAU * amp.norm() / n
-    });
+    };
+    parents.retain(|&(_, center, _, amp)| tail_supports(center, amp));
     let mut flags = vec![];
     for (peak_idx, p) in peaks.iter().enumerate() {
         let here = p.index as f64 * w.step;
@@ -242,9 +286,72 @@ pub fn check_ringing(raw: &Dataset, spectrum: &Dataset, peaks: &[Peak]) -> Vec<R
                 });
             }
         }
-        if let Some(r) = best {
+        // A close weak line can share the first sidelobe. Protect the
+        // entire 1/T interval around the best parent without reassigning
+        // the same extremum to a more distant, less plausible parent.
+        if let Some(r) = best
+            && (p.ppm - peaks[r.parent_idx].ppm).abs() * a.frequency_mhz >= spacing_hz
+        {
             flags.push(r);
         }
     }
-    flags
+    if !flags.is_empty() {
+        return (RingingStatus::Localized, flags);
+    }
+
+    // A cluster can defeat the single-pole fit. Far from its center,
+    // multiplying by i·distance leaves a common complex endpoint coefficient
+    // to first order. Probe disjoint three-period windows directly, even
+    // when picker smoothing at 2× leaves just the strongest extremum.
+    let mut wings = Vec::with_capacity(24);
+    for side in [-1, 1] {
+        for j in 0..12 {
+            let offset = 3 * w.radius + j * w.terms.len();
+            let Some(index) = strongest.index.checked_add_signed(side * offset as isize) else {
+                break;
+            };
+            if index >= b.points {
+                break;
+            }
+            let d = (index as f64 - strongest.index as f64) * w.step;
+            let Some((amp, error)) = w.measure(spectrum, index, C::new(0., d)) else {
+                continue;
+            };
+            if error < 0.20
+                && error * amp.norm() / d.abs() < noise
+                && threshold * d.abs() <= 3. * amp.norm()
+            {
+                wings.push((side, amp * C::from_polar(1., TAU * d)));
+            }
+        }
+    }
+    if wings.len() < 6 {
+        return (RingingStatus::Inconclusive, flags);
+    }
+    // Reject an isolated train or a pair of unrelated oscillations. Align
+    // phase at the same center before comparing the two complex amplitudes.
+    let median = |component: fn(C) -> f64| {
+        let mut values = wings
+            .iter()
+            .map(|&(_, amp)| component(amp))
+            .collect::<Vec<_>>();
+        *values
+            .select_nth_unstable_by(wings.len() / 2, f64::total_cmp)
+            .1
+    };
+    let common = C::new(median(|z| z.re), median(|z| z.im));
+    wings.retain(|&(_, amp)| (amp - common).norm() < 0.55 * common.norm());
+    let supporting_windows = [-1, 1].map(|side| wings.iter().filter(|w| w.0 == side).count());
+    let status = if supporting_windows.iter().all(|&count| count >= 3)
+        && tail_supports(strongest.index as f64 * w.step, common)
+    {
+        RingingStatus::CoherentWings {
+            spacing_hz,
+            center_ppm: strongest.ppm,
+            supporting_windows,
+        }
+    } else {
+        RingingStatus::Inconclusive
+    };
+    (status, flags)
 }

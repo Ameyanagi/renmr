@@ -688,8 +688,13 @@ impl Workspace {
             }
             foot = foot.push(gap());
             if let Some(q) = &d.quality {
-                let (mark, label, color) = if q.issues.is_empty() {
-                    (Icon::Check, "Checks clear", MUTED)
+                let (mark, label, color) = if matches!(
+                    d.picks.ringing,
+                    renmr::process::RingingStatus::CoherentWings { .. }
+                ) {
+                    (Icon::Warning, "Check ripples", WARN)
+                } else if q.issues.is_empty() {
+                    (Icon::Check, "Signal checks", MUTED)
                 } else {
                     (Icon::Warning, "Review signal", WARN)
                 };

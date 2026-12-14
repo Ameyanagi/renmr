@@ -51,10 +51,28 @@ impl Document {
         }
     }
     fn new(name: String, raw: Arc<Dataset>, settings: Options) -> Result<Self> {
-        let (spectrum, estimated_phase) = process::process_with_phase(&raw, &settings)?;
+        let (mut spectrum, estimated_phase) = process::process_with_phase(&raw, &settings)?;
+        let picks = Picks::new(&raw, &spectrum);
+        // Refine the tail warning before quality assessment. The inspector
+        // and exported report then share the same evidence and wording.
+        if let Some(note) = spectrum
+            .warnings
+            .iter_mut()
+            .find(|s| s.starts_with("FID tail"))
+        {
+            use process::RingingStatus::*;
+            match picks.ringing {
+                CoherentWings { spacing_hz, center_ppm, .. } => {
+                    *note = format!("FID tail · possible ripples near {center_ppm:.3} ppm ({spacing_hz:.2} Hz spacing). Cannot separate ripples from real peaks. Inspect before integrating.");
+                }
+                Inconclusive => *note = "FID tail contains signal. Ripple check inconclusive. Inspect weak lines before integrating.".into(),
+                Localized => *note = "FID tail contains signal. Inspect possible sidelobes in Ripples and keep any overlapping peaks.".into(),
+                NoTail | Unavailable => {}
+            }
+        }
         let spectrum = Arc::new(spectrum);
         let mut doc = Self {
-            picks: Picks::new(&raw, &spectrum),
+            picks,
             groups: Vec::new(),
             name,
             mixture: None,

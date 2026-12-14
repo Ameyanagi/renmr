@@ -97,7 +97,7 @@ fn rotate(data: &mut [C], offset: f64, slope: f64) {
 
 mod phase;
 mod ringing;
-pub use ringing::{RingingCheck, check_ringing};
+pub use ringing::{RingingCheck, RingingStatus, check_ringing, review_ringing};
 mod picking;
 pub use picking::{PeakDetection, auto_peaks, detect_peaks, peaks_in_range};
 mod plane;

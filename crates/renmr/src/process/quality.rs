@@ -13,12 +13,14 @@ pub struct Quality {
     pub issues: Vec<String>,
 }
 
+pub(super) const MIN_TAIL_POINTS: usize = 512;
+
 /// Restrict the check to the unfiltered part of the FID. A coherent oscillation
 /// near the end of acquisition can be weak compared with the initial signal
 /// and still produce visible termination ripples. Compare the strongest tail
 /// Fourier bin against the median power and the early time-domain RMS.
 pub(super) fn truncated(fid: &[C]) -> bool {
-    if fid.len() < 512 {
+    if fid.len() < MIN_TAIL_POINTS {
         return false;
     }
     let n = (fid.len() / 8).min(1024);

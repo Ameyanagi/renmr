@@ -1,5 +1,13 @@
 //! cargo run --release --locked -p renmr --example ringing_challenge -- 52871 32
-//! Supply optional raw 1D FID paths after the seed and trial count. Measured
+//! Supply optional raw 1D FID paths after the seed, trial count and any
+//! `--paired-comb` flag. The flag runs each comb at 2×, 4× and 8×, then
+//! repeats each fill with only the central line and the same noise.
+//! In both cases `neighbor_windows` counts positive maxima near the six
+//! nominal neighbors. A single truncated line can fill all six windows.
+//! A proximity match protects a pick but cannot establish recovery.
+//!
+//! Only a localized review attributes individual extrema. Coherent wings
+//! warrant inspecting the spectrum without assigning specific lobes. Measured
 //! spectra have no component truth. Only the synthetic cases score errors.
 //! Known phase isolates truncation detection from phase estimation. Count a
 //! candidate within 0.28/T of a component of matching sign as protected,
@@ -7,7 +15,7 @@
 //! are reported separately. Extras can include noise and unresolved shoulders.
 use renmr::{
     Axis, C, Dataset, Result, open,
-    process::{Options, auto_peaks, check_ringing, process},
+    process::{Options, Peak, RingingStatus, auto_peaks, process, review_ringing},
 };
 use std::{
     env,
@@ -34,8 +42,15 @@ fn evaluate(
     let s = process(raw, settings)?;
     let picked = auto_peaks(&s);
     let start = Instant::now();
-    let flags = check_ringing(raw, &s, &picked);
+    let (status, flags) = review_ringing(raw, &s, &picked);
     let ms = start.elapsed().as_secs_f64() * 1000.;
+    let review = match status {
+        RingingStatus::Unavailable => "unavailable",
+        RingingStatus::NoTail => "no_tail",
+        RingingStatus::Inconclusive => "inconclusive",
+        RingingStatus::Localized => "localized",
+        RingingStatus::CoherentWings { .. } => "coherent_wings",
+    };
     let a = &raw.axes[0];
     let n = (a.points - a.delay.round() as usize) as f64;
     let z = settings.zero_fill;
@@ -48,10 +63,8 @@ fn evaluate(
     if let Some(lines) = truth {
         let mut assigned = vec![false; picked.len()];
         let mut missed = 0;
+        let freq = |p: &Peak| (s.axes[0].center_ppm - p.ppm) * a.frequency_mhz / a.width_hz;
         for &(x, h, _) in lines {
-            let freq = |p: &renmr::process::Peak| {
-                (s.axes[0].center_ppm - p.ppm) * a.frequency_mhz / a.width_hz
-            };
             let idx = picked
                 .iter()
                 .enumerate()
@@ -68,13 +81,27 @@ fn evaluate(
         let bad = flags.iter().filter(|r| assigned[r.peak_idx]).count();
         let wrong_parent = flags.iter().filter(|r| !assigned[r.parent_idx]).count();
         let extras = picked.len() + missed - lines.len();
+        let neighbors = if matches!(name, "comb" | "central-only") {
+            let center = lines[lines.len() / 2].0;
+            (-3..=3)
+                .filter(|&k| {
+                    k != 0
+                        && picked.iter().any(|p| {
+                            p.height > 0. && ((freq(p) - center) * n - k as f64).abs() < 0.28
+                        })
+                })
+                .count()
+                .to_string()
+        } else {
+            "-".into()
+        };
         println!(
-            "\t{}\t{missed}\t{bad}\t{extras}\t{}\t{wrong_parent}",
+            "\t{}\t{missed}\t{bad}\t{extras}\t{}\t{wrong_parent}\t{review}\t{neighbors}",
             lines.len(),
             flags.len() - bad
         );
     } else {
-        println!("\t-\t-\t-\t-\t-\t-");
+        println!("\t-\t-\t-\t-\t-\t-\t{review}\t-");
     }
     Ok(())
 }
@@ -90,8 +117,10 @@ fn main() -> Result<()> {
         .next()
         .map_or(Ok(32), |v| v.parse())
         .map_err(|_| "Expected count")?;
+    let mut args = args.peekable();
+    let paired_comb = args.next_if(|s| s == "--paired-comb").is_some();
     println!(
-        "case\ttrial\tnucleus\tzf\tpicks\tflags\tms\ttrue\tmissing\tfalse_flags\textras\textras_flagged\tparent_unmatched"
+        "case\ttrial\tnucleus\tzf\tpicks\tflags\tms\ttrue\tmissing\tfalse_flags\textras\textras_flagged\tparent_unmatched\treview\tneighbor_windows"
     );
     for case in [
         "short", "signed", "near", "on-lobe", "comb", "noise", "long",
@@ -163,27 +192,32 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
             let conjugate = trial % 4 == 0;
-            let mut data = vec![C::ZERO; points];
-            for &(freq, h, w) in &lines {
-                let decay = PI * w / width_hz;
-                let dt = start as f64 - delay;
-                let step = C::from_polar((-decay).exp(), TAU * freq);
-                let mut z = C::from_polar(
-                    h * (-decay * dt).exp(),
-                    TAU * freq * dt - (options.phase0 + options.phase1 * freq).to_radians(),
-                );
-                for v in &mut data[start..] {
-                    *v += z;
-                    z *= step;
+            let acquire = |lines: &[(f64, f64, f64)], rng: &mut Random| {
+                let mut data = vec![C::ZERO; points];
+                for &(freq, h, w) in lines {
+                    let decay = PI * w / width_hz;
+                    let dt = start as f64 - delay;
+                    let step = C::from_polar((-decay).exp(), TAU * freq);
+                    let mut z = C::from_polar(
+                        h * (-decay * dt).exp(),
+                        TAU * freq * dt - (options.phase0 + options.phase1 * freq).to_radians(),
+                    );
+                    for v in &mut data[start..] {
+                        *v += z;
+                        z *= step;
+                    }
                 }
-            }
-            let sigma = 0.002 * 30_f64.powf(rng.draw());
-            for z in &mut data[start..] {
-                *z += C::from_polar(sigma * (-2. * rng.draw().ln()).sqrt(), TAU * rng.draw());
-                if conjugate {
-                    *z = z.conj();
+                let sigma = 0.002 * 30_f64.powf(rng.draw());
+                for z in &mut data[start..] {
+                    *z += C::from_polar(sigma * (-2. * rng.draw().ln()).sqrt(), TAU * rng.draw());
+                    if conjugate {
+                        *z = z.conj();
+                    }
                 }
-            }
+                data
+            };
+            let mut same_noise = Random(rng.0);
+            let data = acquire(&lines, &mut rng);
             let raw = Dataset {
                 data,
                 axes: vec![Axis {
@@ -198,7 +232,25 @@ fn main() -> Result<()> {
                 mixed_sign: Some(signed),
                 ..Default::default()
             };
-            evaluate(case, trial, &raw, &options, Some(&lines))?;
+            if paired_comb && case == "comb" {
+                let center = &lines[3..4];
+                let control = Dataset {
+                    data: acquire(center, &mut same_noise),
+                    axes: raw.axes.clone(),
+                    mixed_sign: raw.mixed_sign,
+                    ..Default::default()
+                };
+                for zero_fill in [2, 4, 8] {
+                    let settings = Options {
+                        zero_fill,
+                        ..options.clone()
+                    };
+                    evaluate(case, trial, &raw, &settings, Some(&lines))?;
+                    evaluate("central-only", trial, &control, &settings, Some(center))?;
+                }
+            } else {
+                evaluate(case, trial, &raw, &options, Some(&lines))?;
+            }
         }
     }
     for path in args {
