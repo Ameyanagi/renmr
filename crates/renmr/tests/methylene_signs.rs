@@ -7,6 +7,9 @@ const SMILES: &str = "CC(COC)OC(=O)C";
 const FIELD: f64 = 400.;
 
 fn spectrum(js: [f64; 4]) -> (Vec<f64>, Vec<f64>) {
+    phased(js, 0.)
+}
+fn phased(js: [f64; 4], degrees: f64) -> (Vec<f64>, Vec<f64>) {
     let mut model = structure::parse(SMILES).unwrap().predict("1H").unwrap();
     let mut truth = model.system.clone();
     model.split_proton_pair(2, &mut truth).unwrap();
@@ -23,6 +26,20 @@ fn spectrum(js: [f64; 4]) -> (Vec<f64>, Vec<f64>) {
     truth.linewidth_hz = 1.5;
     let ppm: Vec<_> = (0..=32000).map(|i| 8. - i as f64 / 4000.).collect();
     let mut y = spin::simulate(&truth, &ppm, FIELD).unwrap();
+    if degrees != 0. {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let lines = spin::lines(&truth, FIELD).unwrap();
+        for (&p, v) in ppm.iter().zip(&mut y) {
+            let dispersion = lines
+                .iter()
+                .map(|line| {
+                    let x = (p - line.ppm) * FIELD;
+                    line.intensity * x / (std::f64::consts::PI * (x * x + 0.75 * 0.75))
+                })
+                .sum::<f64>();
+            *v = cos * *v + sin * dispersion;
+        }
+    }
     let mut seed = 73129_u32;
     for yi in &mut y {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -104,4 +121,34 @@ fn unrelated_intensity_error_blocks_inference_about_relative_signs() {
         fit.methylene
     );
     assert!(!sign_warning(&fit));
+}
+
+#[test]
+fn phase_is_a_diagnostic_nuisance_and_does_not_replace_the_fit() {
+    for (degrees, j, expected) in [
+        (2., 3.8, spin::RelativeSigns::NoPreference),
+        (-2., -3.8, spin::RelativeSigns::Sensitive),
+    ] {
+        let (ppm, y) = phased([6.3, j, 6.8, -11.1], degrees);
+        let fit = assign((ppm, y.clone()));
+        let Some(MethyleneReview::Split {
+            relative_signs,
+            diagnostic_dispersion_deg: Some(estimate),
+            ..
+        }) = fit.methylene
+        else {
+            panic!("Expected split")
+        };
+        assert!((degrees - estimate).abs() < 0.25, "{degrees} vs {estimate}");
+        assert_eq!(relative_signs, expected, "{:?}", fit.warnings);
+        assert!(fit.warnings.iter().any(|w| w.contains("common dispersion")));
+        assert!(fit.system.couplings[1].hz > 0.);
+        assert!(
+            fit.simulated
+                .iter()
+                .zip(&fit.residual)
+                .zip(y)
+                .all(|((&m, &r), v)| (m + r - v).abs() < 1e-12)
+        );
+    }
 }

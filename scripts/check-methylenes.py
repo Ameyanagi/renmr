@@ -28,7 +28,7 @@ GRAPHS = [
 ]
 
 
-def trial(rng, index, directory, binary, signs=False, keep=None):
+def trial(rng, index, directory, binary, signs=False, keep=None, phase=0.0):
     field = (300, 400, 500, 600)[index % 4]
     smiles, parents = GRAPHS[index % 3]
     me, ch, mid, ac = rng.uniform([1.1, 4.85, 3.34, 1.95], [1.34, 5.2, 3.57, 2.18])
@@ -60,7 +60,18 @@ def trial(rng, index, directory, binary, signs=False, keep=None):
         if case == "impurity":
             for _ in range(4):
                 lines.append(("extra", mid * field + rng.uniform(-25, 25), rng.uniform(0.05, 0.4)))
-        synthesis["export"](directory, "test", field, width, lines, noise)
+        background = noise
+        if phase:
+            # Positive angle adds dispersion on the high-ppm side. Use the
+            # same noise samples for all four sign combinations.
+            dispersion = np.zeros_like(X)
+            for _, hz, area in lines:
+                x = X * field - hz
+                dispersion += area * x / (np.pi * (x * x + (width / 2) ** 2))
+            angle = np.deg2rad(phase)
+            background = (noise + np.sin(angle) * dispersion
+                          + (np.cos(angle) - 1) * synthesis["profile"](field, width, lines))
+        synthesis["export"](directory, "test", field, width, lines, background)
         truth_file = directory / "test.truth.csv"
         if keep:
             line_truth = truth_file.read_bytes()
@@ -71,6 +82,7 @@ def trial(rng, index, directory, binary, signs=False, keep=None):
             name.with_suffix(".dx").write_bytes((directory / "test.dx").read_bytes())
             name.with_suffix(".truth.csv").write_bytes(line_truth)
             expected = {"smiles": smiles, "frequency_mhz": field, "width_hz": width,
+                        "injected_phase_deg": phase,
                         "shifts_ppm": dict(zip(("methyl", "CH", "a", "b", "methoxy", "acetyl"),
                                                (me, ch, a, b, ome, ac))),
                         "j_hz": {"methyl-CH": jm, "CH-a": ax, "CH-b": bx, "a-b": gem}}
@@ -93,7 +105,8 @@ def trial(rng, index, directory, binary, signs=False, keep=None):
             else:
                 dj = max(abs(fitted[k] - v) for k, v in truth.items())
         yield (index, case, smiles, field, sep, width, int(split), fit["full_error"], df, dj,
-               (fit.get("methylene") or {}).get("relative_sign_check", ""))
+               (fit.get("methylene") or {}).get("relative_sign_check", ""),
+               (fit.get("methylene") or {}).get("diagnostic_dispersion_deg"))
 
 
 def main():
@@ -103,9 +116,13 @@ def main():
     parser.add_argument("--seed", type=int, default=29472061)
     parser.add_argument("--signs", action="store_true",
                         help="pair each split with three changes of J sign, score |J| only")
+    parser.add_argument("--phase", type=float, default=0.0, metavar="DEG",
+                        help="add uniform dispersion to each test spectrum in degrees")
     parser.add_argument("--keep", type=Path,
                         help="save JCAMP inputs and post-fit truth/results in a new directory")
     args = parser.parse_args()
+    if not np.isfinite(args.phase):
+        parser.error("phase must be finite")
     if args.count < 1:
         parser.error("count must be positive")
     if args.keep:
@@ -114,10 +131,10 @@ def main():
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("index", "case", "smiles", "field_mhz", "gap_hz", "width_hz", "split",
                      "residual", "max_shift_error_hz", "max_abs_j_error_hz" if args.signs else "max_j_error_hz",
-                     "relative_sign_check"))
+                     "relative_sign_check", "diagnostic_dispersion_deg"))
     with TemporaryDirectory() as tmp:
         for i in range(args.count):
-            writer.writerows(trial(rng, i, Path(tmp), args.binary.resolve(), args.signs, args.keep))
+            writer.writerows(trial(rng, i, Path(tmp), args.binary.resolve(), args.signs, args.keep, args.phase))
             sys.stdout.flush()
 
 

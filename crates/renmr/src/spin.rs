@@ -89,6 +89,9 @@ pub enum MethyleneReview {
         sensitive_to_singlet: bool,
         local_residual: bool,
         relative_signs: RelativeSigns,
+        /// Optional dispersion angle used only on a copy for the sign check.
+        /// Positive dispersion here is on the high-ppm side of a line.
+        diagnostic_dispersion_deg: Option<f64>,
     },
 }
 

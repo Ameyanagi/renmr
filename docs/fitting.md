@@ -73,6 +73,18 @@ After a supported split, ReNMR keeps the methyl–CH sign positive and locally r
 - **Check phase and overlap** means every trial left substantial residual in at least one region. The test cannot attribute that residual to a sign change. Noise is estimated from the median absolute residual about zero, divided by 0.6745. A bad baseline or correlated noise can compromise that estimate.
 - The check skips unstable singlet removal, excess local intensity and insufficient window coverage. A skipped or inconclusive comparison leaves the same sign assumptions in place.
 
+#### When phase and sign compete
+
+Residual dispersion on a large singlet can make every sign trial fail. If that happens, the check estimates one dispersion coefficient on control peaks outside the ±22 Hz CH and CH₂ windows. Projecting out the line-center derivative limits confusion with a small shift. The check requires residual RMS above 1.5 noise SD, a projection above five times its estimated noise and a dispersion magnitude at most 5°. These are screening thresholds.
+
+The eight profiles are then compared on a copy. A sign alert still requires the original improvement tests. A phase-only explanation also requires a satisfactory profile with the assumed signs and every J within one quarter linewidth of the displayed value. The phase link opens **Process**. With a complex trace, preview a phase adjustment before reprocessing. For a real-only import, reload the complex spectrum or original FID to make that comparison. The angle in the sign test describes dispersion with positive values on the high-ppm side. It is separate from the phase setting.
+
+[![A 2° phase perturbation on synthetic PGMEA produces a link to phase review and a separate warning for a competing sign pattern.](images/phase-and-sign.png)](images/phase-and-sign.png)
+
+In this example a vicinal coupling was also reversed. A small full-trace residual alone cannot confirm its magnitude. The spectrum, assignments and fitted J values stay unchanged during the check. First-order phase, contaminants, line-shape differences and correlated baseline errors can still confound it.
+
+To regenerate paired sign trials with uniform dispersion, append `--phase 2` to the `check-methylenes.py --signs` command above. Compare with the same seed and `--phase 0`.
+
 In this isotropic homonuclear model, reversing every J and flipping all spin projections takes the Hamiltonian to its negative. The reversed transitions have the same frequencies and intensities. A comparison can therefore probe some **relative** signs, while absolute signs require independent evidence. [Bax and Freeman (1981)](https://doi.org/10.1016/0022-2364(81)90113-X) discuss relative signs and describe a separate 2D experiment.
 
 An explicitly bonded Ru atom can supply ligand connectivity in ReShiki, V2000 or bracketed SMILES. Ru contributes no predicted shifts or couplings. Inspect hydrogen counts when coordination is drawn differently from ordinary single bonds. When a single supported ligand network is present, ReNMR searches it directly and excludes uncoupled parent sites. The search does not model Ru–H signals or simulate the full metal complex.

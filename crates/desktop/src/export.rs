@@ -898,6 +898,7 @@ fn text_report(
             sensitive_to_singlet,
             local_residual,
             relative_signs,
+            diagnostic_dispersion_deg,
         }) = fit.methylene
         {
             writeln!(
@@ -916,7 +917,11 @@ fn text_report(
                 RelativeSigns::PoorProfiles => "Relative signs · excess residual in all eight trials. Check phase, overlap and line shape.\n",
                 RelativeSigns::Skipped => "Relative signs · skipped because the split or the comparison regions were insufficient.\n",
             });
+            if let Some(angle) = diagnostic_dispersion_deg {
+                writeln!(out,"Diagnostic only · {angle:+.2}° common dispersion estimated outside CH and CH₂. The spectrum and accepted fit are unchanged. Verify phase before interpreting J.").unwrap();
+            }
             if sensitive_to_singlet
+                || diagnostic_dispersion_deg.is_some()
                 || local_residual
                 || matches!(
                     relative_signs,

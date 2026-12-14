@@ -61,8 +61,8 @@ pub(super) fn try_split(
         ));
         return Ok(None);
     }
-    let relative_signs = if sensitive || best.local_residual {
-        RelativeSigns::Skipped
+    let (relative_signs, diagnostic_dispersion_deg) = if sensitive || best.local_residual {
+        (RelativeSigns::Skipped, None)
     } else {
         check_signs(&best.fit, ppm, measured, mhz, cancelled)?
     };
@@ -71,7 +71,11 @@ pub(super) fn try_split(
         sensitive_to_singlet: sensitive,
         local_residual: best.local_residual,
         relative_signs,
+        diagnostic_dispersion_deg,
     });
+    if let Some(degrees) = diagnostic_dispersion_deg {
+        best.fit.warnings.push(format!("Relative J sign review used a common dispersion estimate ({degrees:+.2}°) in the diagnostic only. The fit is unchanged. Check phase before reporting J."));
+    }
     match relative_signs {
         RelativeSigns::Sensitive => best.fit.warnings.push("A different relative J sign pattern reduces the combined CH₂ and CH residual. Review J magnitudes. Absolute signs remain ambiguous.".into()),
         RelativeSigns::PoorProfiles => best.fit.warnings.push("All eight relative J sign trials leave excess residual. Check phase, overlap and line shape before using these couplings.".into()),
@@ -492,8 +496,8 @@ fn check_signs(
     measured: &[f64],
     mhz: f64,
     cancelled: &impl Fn() -> bool,
-) -> Result<RelativeSigns> {
-    use crate::spin::{Coordinate, LOCAL_WINDOW_HZ, Parameter, Trace, local_windows, loss};
+) -> Result<(RelativeSigns, Option<f64>)> {
+    use crate::spin::{LOCAL_WINDOW_HZ, Trace, local_windows, loss};
     let sys = &fit.system;
     let width = sys.linewidth_hz;
     let gem = &sys.couplings[3];
@@ -504,10 +508,10 @@ fn check_signs(
     let methyl = 1 - ax;
     // Keep the joint refinement within twelve free coordinates.
     if sys.couplings[methyl].hz <= 0. || sys.couplings[methyl].hz > 14. || sys.spins.len() > 7 {
-        return Ok(RelativeSigns::Skipped);
+        return Ok((RelativeSigns::Skipped, None));
     }
     let Ok(windows) = local_windows(sys, ppm, mhz) else {
-        return Ok(RelativeSigns::Skipped);
+        return Ok((RelativeSigns::Skipped, None));
     };
     let peak = measured.iter().copied().fold(0.0, f64::max);
     // Residual MAD about zero on the original trace. Bound the noise
@@ -534,7 +538,7 @@ fn check_signs(
         bands[band].push(i);
     }
     if bands.iter().any(|band| band.len() < 8) {
-        return Ok(RelativeSigns::Skipped);
+        return Ok((RelativeSigns::Skipped, None));
     }
     let data: Vec<_> = measured.iter().map(|y| y / peak).collect();
     let blank = windows
@@ -556,6 +560,85 @@ fn check_signs(
         model: vec![0.; ppm.len()],
         evaluations: 0,
     };
+    let (original, _) = profiles(&mut trace, &bands, ax, noise, cancelled)?;
+    if original != RelativeSigns::PoorProfiles {
+        return Ok((original, None));
+    }
+
+    // Rescue only all-poor profiles. Fit one small dispersion coefficient to
+    // the methyl and isolated controls, excluding the two coupling regions.
+    // A center shift is also odd about a line. Project out the translation
+    // derivative before estimating phase so a misplaced line cannot set it.
+    let half = 0.5 * width;
+    let components = |i: usize, delta: f64| {
+        let mut dispersion = 0.;
+        let mut translation = 0.;
+        for line in &fit.lines {
+            let x = (ppm[i] - line.ppm) * mhz + delta;
+            let inverse = 1. / (x * x + half * half);
+            let d = line.intensity * x * inverse * fit.scale / (peak * std::f64::consts::PI);
+            dispersion += d;
+            translation += 2. * half * half * d * inverse;
+        }
+        (dispersion, translation)
+    };
+    let (mut dd, mut dg, mut gg, mut dr, mut gr, mut rr, mut count) = (0., 0., 0., 0., 0., 0., 0.);
+    for &i in &bands[2] {
+        if [a, b, x]
+            .iter()
+            .any(|&k| (ppm[i] - sys.spins[k].ppm).abs() * mhz <= LOCAL_WINDOW_HZ)
+        {
+            continue;
+        }
+        let (d, g) = components(i, 0.);
+        let r = fit.residual[i] / peak;
+        dd += d * d;
+        dg += d * g;
+        gg += g * g;
+        dr += d * r;
+        gr += g * r;
+        rr += r * r;
+        count += 1.;
+    }
+    if gg <= 0. || rr <= count * (1.5 * noise).powi(2) {
+        return Ok((original, None));
+    }
+    let power = dd - dg * dg / gg;
+    let projection = dr - dg * gr / gg;
+    if power <= 0. || projection.abs() <= 5. * noise * power.sqrt() {
+        return Ok((original, None));
+    }
+    let tangent = projection / power;
+    let degrees = tangent.atan().to_degrees();
+    if degrees.abs() > 5. {
+        return Ok((original, None));
+    }
+    // A small phase term shifts an absorption-only Lorentzian center by
+    // approximately halfwidth × tan(phase). Evaluate the nuisance shape
+    // about the unshifted centers. Change only the local diagnostic copy.
+    for i in trace.windows.iter().cloned().flatten() {
+        trace.data[i] -= tangent * components(i, half * tangent).0;
+    }
+    let (adjusted, stable) = profiles(&mut trace, &bands, ax, noise, cancelled)?;
+    if adjusted == RelativeSigns::Sensitive || adjusted == RelativeSigns::NoPreference && stable {
+        return Ok((adjusted, Some(degrees)));
+    }
+    Ok((original, None))
+}
+
+fn profiles(
+    trace: &mut crate::spin::Trace<'_>,
+    bands: &[Vec<usize>; 3],
+    ax: usize,
+    noise: f64,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(RelativeSigns, bool)> {
+    use crate::spin::{Coordinate, Parameter};
+    let sys = trace.prior;
+    let width = sys.linewidth_hz;
+    let mhz = trace.mhz;
+    let methyl = 1 - ax;
+    let mut stable = false;
     // Fix the methyl edge positive. Reversing all four signs gives the same
     // absorption spectrum. Every relative pattern, including the original,
     // gets the same free parameters, bounds, samples, and local starting point.
@@ -585,6 +668,14 @@ fn check_signs(
                 break;
             }
         }
+        if mask == 0 {
+            // A phase-only explanation must preserve reported J magnitudes.
+            stable = trial
+                .couplings
+                .iter()
+                .zip(&sys.couplings)
+                .all(|(j, k)| (j.hz - k.hz).abs() <= 0.25 * width);
+        }
         let (_, scale) = trace.evaluate(&trial)?;
         trace.coordinates.clear();
         *errors = bands.each_ref().map(|band| {
@@ -605,10 +696,13 @@ fn check_signs(
         let combined = alt[0] + alt[1];
         plausible(alt) && 1.5 * combined < base && base - combined > 1.
     }) {
-        Ok(RelativeSigns::Sensitive)
+        Ok((RelativeSigns::Sensitive, false))
     } else if profile.iter().any(plausible) {
-        Ok(RelativeSigns::NoPreference)
+        Ok((
+            RelativeSigns::NoPreference,
+            stable && plausible(&profile[0]),
+        ))
     } else {
-        Ok(RelativeSigns::PoorProfiles)
+        Ok((RelativeSigns::PoorProfiles, false))
     }
 }
