@@ -652,7 +652,7 @@ fn text_report(
     }
     if d.adjusted_signals {
         out.push_str(
-            "Signals use manually edited bounds. Original picked-line membership was preserved.\n",
+            "Signals include edited or retained bounds. Check area ratios against the stated ranges.\n",
         );
     }
     if d.custom_ranges && !d.regions.is_empty() {
