@@ -306,10 +306,11 @@ impl Workspace {
                                         )
                                         .font(MED),
                                         gap(),
-                                        sub(format!(
-                                            "{} Hz width",
-                                            format_args!("{:.2}", a.fit.system.linewidth_hz)
-                                        ))
+                                        sub(if a.fit.group_widths.is_some() {
+                                            "Group widths".into()
+                                        } else {
+                                            format!("{:.2} Hz width", a.fit.system.linewidth_hz)
+                                        })
                                     ]
                                     .align_y(Center),
                                 )
@@ -1055,13 +1056,19 @@ impl Workspace {
                                 .spacing(14),
                             );
                         }
-                        if fitted_site.is_some()
-                            && let Some(error) = d.local_error(p)
+                        if let Some((i, _)) = &fitted
+                            && let Some(a) = &d.analysis
                         {
                             items = items.push(pair(
                                 "Total-fit residual · ±20 Hz",
-                                format!("{:.1}%", 100. * error),
+                                d.site_residual(&a.fit, *i),
                             ));
+                            if a.fit.group_widths.is_some() && a.fit.support[*i] >= 0.4 {
+                                items = items.push(pair(
+                                    "Group FWHM",
+                                    format!("{:.3} Hz", a.fit.width_hz(*i)),
+                                ));
+                            }
                         }
                         if let Some(review) = d
                             .analysis

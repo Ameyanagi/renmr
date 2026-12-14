@@ -394,6 +394,15 @@ impl Document {
         (power > 0.)
             .then(|| (fit.residual[range].iter().map(|x| x * x).sum::<f64>() / power).sqrt())
     }
+    /// A relative error against a noise-only window can be arbitrarily large.
+    pub(crate) fn site_residual(&self, fit: &spin::Fit, site: usize) -> String {
+        if fit.support[site] < 0.4 {
+            return "Low support".into();
+        }
+        self.local_error(fit.system.spins[site].ppm)
+            .map_or_else(|| "—".into(), |e| format!("{:.1}%", 100. * e))
+    }
+
     /// Explain the evidence that limits this magnitude. The accepted fit
     /// stays unchanged, including signs chosen by its starting topology.
     pub(crate) fn coupling_caution(&self, index: usize) -> Option<&'static str> {
@@ -403,6 +412,13 @@ impl Document {
             return Some("cluster approximation");
         }
         let edge = &a.fit.system.couplings[index];
+        if a.fit
+            .group_widths
+            .as_ref()
+            .is_some_and(|w| w.limited[edge.a] || w.limited[edge.b])
+        {
+            return Some("width limit");
+        }
         let note = match a.fit.methylene {
             Some(Split {
                 relative_signs: RelativeSigns::Sensitive,
@@ -550,6 +566,26 @@ impl Document {
             || self.origin(g.ppm) != "Unexplained"
         {
             return Err("Check reference purity and edges");
+        }
+        if let Some(w) = &a.fit.group_widths {
+            let [lo, hi] = g.interval_ppm;
+            if a.fit
+                .system
+                .spins
+                .iter()
+                .enumerate()
+                .any(|(i, s)| w.limited[i] && (lo..=hi).contains(&s.ppm))
+            {
+                return Err("Reference width reached a limit");
+            }
+            // A closer local line shape cannot resolve an independent area discrepancy.
+            if self
+                .groups
+                .iter()
+                .any(|m| self.area_reading(m, Some(g)).discrepancy)
+            {
+                return Err("Review the area mismatch before using a model count");
+            }
         }
         let error = self.local_error(g.ppm).ok_or("Check the reference fit")?;
         if error > 0.15 {
@@ -827,7 +863,7 @@ impl Document {
                 a.lines
                     .iter()
                     .filter(|l| {
-                        (l.ppm - p).abs() * mhz < a.fit.system.linewidth_hz.max(2.)
+                        (l.ppm - p).abs() * mhz < a.fit.width_hz(l.spin).max(2.)
                             && a.fit.support[l.spin] >= 0.4
                     })
                     .min_by(|a, b| (a.ppm - p).abs().total_cmp(&(b.ppm - p).abs()))
@@ -1103,6 +1139,7 @@ pub enum Msg {
     Fit,
     FitNear,
     FitFull,
+    FitShared,
     PickModel,
     ModelFile(Result<Files>),
     Cancel,
@@ -3205,7 +3242,8 @@ impl Workspace {
                 }
             }
             Msg::FitCoupled => return self.fit_splitting(),
-            Msg::Fit | Msg::FitNear | Msg::FitFull => {
+            Msg::Fit | Msg::FitNear | Msg::FitFull | Msg::FitShared => {
+                let shared = matches!(msg, Msg::FitShared);
                 if matches!(msg, Msg::Fit)
                     && (self.docs[self.active].coupling_channel() || self.sheet == Sheet::Couplings)
                 {
@@ -3267,7 +3305,14 @@ impl Workspace {
                     let a = &s.axes[0];
                     let model = draft.model(&m, &a.nucleus, prior.as_deref())?;
                     let mut prediction = model.prediction;
-                    let initial = model.start;
+                    let replay = prior
+                        .as_ref()
+                        .filter(|a| shared && a.fit.group_widths.is_some());
+                    let initial = if let Some(a) = replay {
+                        a.fit.initial.clone()
+                    } else {
+                        model.start
+                    };
                     let mut fit_prior = prediction.system.clone();
                     if !local
                         && prior.as_ref().is_some_and(|a| a.local_error.is_some())
@@ -3306,14 +3351,33 @@ impl Workspace {
                         if !model.satellites.is_empty() {
                             return Err("External satellite pairs require Fit near starts.".into());
                         }
-                        spin::refine_assignment_with_cancel(
-                            &fit_prior,
-                            &initial,
-                            &ppm,
-                            &y,
-                            a.frequency_mhz,
-                            || stop.load(Ordering::Relaxed),
-                        )?
+                        if let Some(previous) = replay {
+                            previous.fit.refit_common_width(
+                                &fit_prior,
+                                &ppm,
+                                &y,
+                                a.frequency_mhz,
+                                || stop.load(Ordering::Relaxed),
+                            )?
+                        } else if a.nucleus == "1H" {
+                            spin::refine_assignment_with_cancel(
+                                &fit_prior,
+                                &initial,
+                                &ppm,
+                                &y,
+                                a.frequency_mhz,
+                                || stop.load(Ordering::Relaxed),
+                            )?
+                        } else {
+                            spin::fit_from_with_cancel(
+                                &fit_prior,
+                                &initial,
+                                &ppm,
+                                &y,
+                                a.frequency_mhz,
+                                || stop.load(Ordering::Relaxed),
+                            )?
+                        }
                     };
                     let local_error = if local {
                         Some(

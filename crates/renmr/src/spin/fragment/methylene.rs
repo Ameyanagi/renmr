@@ -561,6 +561,7 @@ fn check_signs(
         blank,
         peaks: vec![],
         model: vec![0.; ppm.len()],
+        width_factors: vec![],
         evaluations: 0,
     };
     let (original, _, alternative) = profiles(&mut trace, &bands, ax, noise, cancelled)?;

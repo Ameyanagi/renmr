@@ -239,6 +239,16 @@ impl Workspace {
                         }
                     ),
                     Ripples => "Possible truncation · trace unchanged".into(),
+                    Assignments
+                        if fitted.is_some_and(|a| {
+                            a.fit
+                                .group_widths
+                                .as_ref()
+                                .is_some_and(|g| g.limited.contains(&true))
+                        }) =>
+                    {
+                        "* Width limit · residual ±20 Hz".into()
+                    }
                     Assignments if fitted.is_some() => "Local residual · ±20 Hz".into(),
                     Assignments => "Select a site to locate its prediction".into(),
                     Residual => "Height relative to measured maximum".into(),
@@ -914,8 +924,12 @@ impl Workspace {
                     head = vec!["Site", if proton { "nH" } else { "Nuclei" }, prior];
 
                     pinned = fitted.is_some();
+                    let widths = fitted.is_some_and(|a| a.fit.group_widths.is_some());
                     if pinned {
-                        head.extend(["Fit (ppm)", "Local residual"])
+                        head.extend(["Fit (ppm)", "Local residual"]);
+                        if widths {
+                            head.push("FWHM (Hz)");
+                        }
                     }
                     if let Some(a) = model {
                         for i in crate::simulation::site_order(a) {
@@ -933,13 +947,24 @@ impl Workspace {
                                 cell(s.count.to_string()),
                                 cell(shift(s.ppm))
                             ];
-                            if fitted.is_some() {
-                                content = content.push(cell(shift(p))).push(cell(
-                                    d.local_error(p).map_or_else(
-                                        || "–".to_string(),
-                                        |e| format!("{:.1}%", 100. * e),
-                                    ),
-                                ))
+                            if let Some(result) = fitted {
+                                let fit = &result.fit;
+                                content = content
+                                    .push(cell(shift(p)))
+                                    .push(cell(d.site_residual(fit, i)));
+                                if widths {
+                                    content = content.push(cell(if fit.support[i] < 0.4 {
+                                        "—".to_string()
+                                    } else {
+                                        let at_bound =
+                                            fit.group_widths.as_ref().is_some_and(|w| w.limited[i]);
+                                        format!(
+                                            "{:.2}{}",
+                                            fit.width_hz(i),
+                                            if at_bound { " *" } else { "" }
+                                        )
+                                    }));
+                                }
                             }
                             record(p, Some(id), content, spin.map(|s| (i, s.pinned)));
                         }

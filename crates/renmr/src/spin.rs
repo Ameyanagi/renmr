@@ -1,6 +1,7 @@
 //! Isotropic, liquid-state spin-½ spectra and whole-trace or local refinement.
-//! Frequencies are positive offsets in Hz from 0 ppm. A single, common
-//! Lorentzian full width at half maximum is fitted to an absorptive trace.
+//! Frequencies are positive offsets in Hz from 0 ppm. A common Lorentzian
+//! width is fitted first. Full proton assignment can also resolve distinct
+//! effective widths across separated groups with one shared area scale.
 
 use crate::Result;
 use std::ops::Range;
@@ -8,7 +9,9 @@ use std::ops::Range;
 mod detect;
 mod fragment;
 pub mod heteronuclear;
+mod linewidth;
 mod placement;
+pub use linewidth::GroupWidths;
 mod regions;
 mod splittings;
 pub use detect::{LocalReview, WeakTrial};
@@ -119,8 +122,10 @@ pub struct Fit {
     pub initial: System,
     /// Final transitions from the actual fit engine, excluding external satellites.
     pub lines: Vec<Line>,
-    /// Some couplings use static neighbour projections in an oversized component.
+    /// Static boundary splittings were required for an oversized component.
     pub clustered: bool,
+    /// Present only if distinct effective widths improved the common-width fit.
+    pub group_widths: Option<GroupWidths>,
     pub system: System,
     /// Combined spin-system trace and any external satellite contributions.
     pub simulated: Vec<f64>,
@@ -347,11 +352,16 @@ impl Grid {
     }
 
     fn render(&self, lines: &[Line], linewidth: f64, y: &mut [f64]) {
-        let half = 0.5 * linewidth / self.hz;
-        // Truncate distant Lorentzian tails below 0.025% of line height.
-        let radius = (64.0 * half).ceil() as usize;
+        self.render_profile(lines, linewidth, &[], y);
+    }
+
+    fn render_profile(&self, lines: &[Line], base: f64, factors: &[f64], y: &mut [f64]) {
         y.fill(0.0);
         for line in lines {
+            let linewidth = base * factors.get(line.spin).copied().unwrap_or(1.);
+            let half = 0.5 * linewidth / self.hz;
+            // Truncate distant Lorentzian tails below 0.025% of line height.
+            let radius = (64.0 * half).ceil() as usize;
             let x = self.index(line.ppm);
             // Include exactly the samples within the symmetric tail cutoff,
             // regardless of whether shifts run high-to-low or low-to-high.
@@ -480,6 +490,7 @@ struct Trace<'a> {
     blank: f64,
     peaks: Vec<usize>,
     model: Vec<f64>,
+    width_factors: Vec<f64>,
     evaluations: usize,
 }
 
@@ -589,10 +600,45 @@ impl Trace<'_> {
     }
 
     fn evaluate(&mut self, system: &System) -> Result<(f64, f64)> {
-        self.evaluations += 1;
         let sticks = self.quantum.lines(system, self.mhz)?;
-        self.grid
-            .render(&sticks, system.linewidth_hz, &mut self.model);
+        Ok(self.evaluate_lines(system, &sticks))
+    }
+
+    fn line_support(
+        &self,
+        lines: &[Line],
+        scale: f64,
+        observed: impl Fn(usize) -> f64,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let mut support = vec![0.0; self.prior.spins.len()];
+        let mut totals = vec![0.0; support.len()];
+        for l in lines {
+            totals[l.spin] += l.intensity;
+            let x = self.grid.index(l.ppm).round();
+            if x >= 0.0 && x < self.model.len() as f64 {
+                let i = x as usize;
+                let signal = scale * self.model[i];
+                if signal > 0. {
+                    support[l.spin] += l.intensity * (observed(i) / signal).clamp(0.0, 1.0);
+                }
+            }
+        }
+        for (value, &total) in support.iter_mut().zip(&totals) {
+            if total > 0. {
+                *value /= total;
+            }
+        }
+        (support, totals)
+    }
+
+    fn evaluate_lines(&mut self, system: &System, sticks: &[Line]) -> (f64, f64) {
+        self.evaluations += 1;
+        self.grid.render_profile(
+            sticks,
+            system.linewidth_hz,
+            &self.width_factors,
+            &mut self.model,
+        );
         // Eliminate a single common nonnegative amplitude by iteratively
         // reweighted projection. Relative site integrals remain constrained.
         let mut scale = 0.0;
@@ -625,7 +671,15 @@ impl Trace<'_> {
             .iter()
             .map(|c| c.penalty * (c.parameter.value(system) - c.center).powi(2))
             .sum();
-        Ok((error + penalty, scale))
+        let broadening = self
+            .width_factors
+            .iter()
+            .map(|w| w.ln().powi(2))
+            .sum::<f64>();
+        (
+            error + penalty + 0.012 * broadening / system.spins.len() as f64,
+            scale,
+        )
     }
 
     fn refine(
@@ -928,7 +982,7 @@ pub fn refine_assignment_with_cancel(
         ppm,
         measured,
         mhz,
-        FitModel::Assignment,
+        FitModel::Assignment { common_only: false },
         cancelled,
     )
 }
@@ -936,7 +990,7 @@ pub fn refine_assignment_with_cancel(
 enum FitModel<'a> {
     Split([usize; 2]),
     Exact,
-    Assignment,
+    Assignment { common_only: bool },
     Local(&'a [SatellitePair]),
 }
 
@@ -1090,7 +1144,7 @@ fn fit_trace(
     let mut trace = Trace {
         prior: system,
         coordinates,
-        quantum: if matches!(mode, FitModel::Assignment) {
+        quantum: if matches!(mode, FitModel::Assignment { .. }) {
             Hamiltonian::for_assignment(&start, mhz)?
         } else {
             Hamiltonian::new(system, true)?
@@ -1102,6 +1156,7 @@ fn fit_trace(
         peaks,
         blank,
         model: vec![0.0; ppm.len()],
+        width_factors: Vec::new(),
         evaluations: 0,
     };
     let mut starts = vec![start.clone()];
@@ -1123,7 +1178,7 @@ fn fit_trace(
             starts.push(trace.seed(reverse, 2. * system.linewidth_hz, &cancelled)?);
         }
     }
-    let volume_search = matches!(mode, FitModel::Assignment)
+    let volume_search = matches!(mode, FitModel::Assignment { .. })
         && !edited
         && system.spins.len() >= 3
         && !trace.peaks.is_empty();
@@ -1160,6 +1215,8 @@ fn fit_trace(
     }
     finalists.sort_by(|a, b| b.1.total_cmp(&a.1));
     let (mut system, shared_score) = finalists.pop().unwrap();
+    // Resolve competing assignments before adding width parameters. Otherwise a
+    // broad line can absorb the residual that motivates a better placement.
     if volume_search
         && let Some((swapped, cost)) = trace.exchange(&system, shared_score, &cancelled)?
     {
@@ -1168,6 +1225,11 @@ fn fit_trace(
         finalists.push((system, shared_score));
         system = trial;
     }
+    let group_widths = if matches!(mode, FitModel::Assignment { common_only: false }) {
+        trace.test_widths(&mut system, &cancelled)?
+    } else {
+        None
+    };
     let (score, unit_scale) = trace.evaluate(&system)?;
     let scale = unit_scale * max;
     let mut simulated: Vec<_> = trace.model.iter().map(|&x| scale * x).collect();
@@ -1182,23 +1244,20 @@ fn fit_trace(
     let relative_error = (residual.iter().map(|x| x * x).sum::<f64>()
         / measured.iter().map(|x| x * x).sum::<f64>())
     .sqrt();
-    let mut support = vec![0.0; system.spins.len()];
-    let mut totals = vec![0.0; support.len()];
     let lines = trace.quantum.lines(&system, mhz)?;
-    for l in &lines {
-        totals[l.spin] += l.intensity;
-        let x = trace.grid.index(l.ppm).round();
-        if x >= 0.0 && x < ppm.len() as f64 {
-            let i = x as usize;
-            let signal = scale * trace.model[i];
-            if signal > 0. {
-                support[l.spin] += l.intensity * (clean(i) / signal).clamp(0.0, 1.0);
-            }
-        }
-    }
+    let (support, totals) = trace.line_support(&lines, scale, clean);
     let approximation = trace.quantum.warning(&system, mhz);
     let clustered = approximation.is_some();
     let mut warnings: Vec<_> = approximation.into_iter().collect();
+    if let Some(widths) = &group_widths {
+        warnings.push(format!(
+            "Effective widths by group. One area scale. With a common {:.2} Hz width the full residual was {:.1}%. Check overlap and unresolved couplings before interpreting linewidths.",
+            widths.shared_hz, 100. * widths.shared_error
+        ));
+        if widths.limited.contains(&true) {
+            warnings.push("A group reached the width search limit. Check for missing splittings or unresolved lines before interpreting its FWHM.".into());
+        }
+    }
     if local {
         warnings.push(format!(
             "Local fit within ±{LOCAL_WINDOW_HZ} Hz of starting shifts. Signed J priors preserve the supplied signs."
@@ -1220,7 +1279,7 @@ fn fit_trace(
         warnings.push("Another fit with different site assignments has a similar score".into());
     }
     let mut missing = 0;
-    for (i, (value, total)) in support.iter_mut().zip(totals).enumerate() {
+    for (i, (value, total)) in support.iter().zip(totals).enumerate() {
         if total == 0.0 {
             warnings.push(format!(
                 "Site {} has no separately resolved transitions",
@@ -1228,7 +1287,6 @@ fn fit_trace(
             ));
             continue;
         }
-        *value /= total;
         if *value < 0.4 {
             warnings.push(format!(
                 "Weak or missing signal for site {} near {:.3} ppm",
@@ -1314,6 +1372,7 @@ fn fit_trace(
         )
     });
     Ok(Fit {
+        group_widths,
         initial: initial.clone(),
         lines,
         clustered,

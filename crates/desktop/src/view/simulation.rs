@@ -380,6 +380,8 @@ impl Workspace {
         } else if d.analysis.is_some() {
             if d.analysis.as_ref().is_some_and(|a| a.local_error.is_some()) {
                 sub("Local fit · ±22 Hz. Use Fit near starts to refine again.")
+            } else if fitted.is_some_and(|a| a.fit.group_widths.is_some()) {
+                sub("Group widths in Assignments. Edit the shared start here.")
             } else {
                 sub("Edit the next start. The plot and arrows show the last completed fit.")
             }
@@ -391,7 +393,11 @@ impl Workspace {
             row![
                 sub(fitted.map_or_else(
                     || "FWHM".into(),
-                    |a| format!("{:.3} → {:.3}", a.initial.linewidth_hz, system.linewidth_hz)
+                    |a| if a.fit.group_widths.is_some() {
+                        format!("{:.3} → groups", a.initial.linewidth_hz)
+                    } else {
+                        format!("{:.3} → {:.3}", a.initial.linewidth_hz, system.linewidth_hz)
+                    }
                 ))
                 .font(NUM_FONT),
                 gap(),
@@ -420,7 +426,11 @@ impl Workspace {
             .align_y(Center),
         ];
         if d.spectrum.axes[0].nucleus == "1H" {
-            if fitted.is_some()
+            if fitted.is_some_and(|a| a.fit.group_widths.is_some())
+                && self.simulation.edits.is_empty()
+            {
+                controls=controls.push(hint(ghost("Refit with one width",Msg::FitShared),"Replay the original starts with a shared FWHM. Undo restores the group widths."));
+            } else if fitted.is_some()
                 && self.simulation.model.is_none()
                 && self.simulation.edits.is_empty()
                 && !system.spins.iter().any(|s| s.pinned)

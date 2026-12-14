@@ -12,13 +12,15 @@ cargo run --locked --release -p renmr --example pgmea > PGMEA-proton.dx
 
 ## Does the fit optimize linewidth?
 
-**Yes.** Look for **FWHM · Start → fit** in **Simulation**. Full width at half maximum (FWHM) is the width in Hz of a single transition measured halfway up its peak. ReNMR optimizes one shared Lorentzian width for the whole spin system alongside free shifts and couplings. A quartet's total span includes the coupling and is much wider than the linewidth.
+**Yes.** Look for **FWHM · Start → fit** in **Simulation**. Full width at half maximum (FWHM) is the width in Hz of a single transition measured halfway up its peak. ReNMR first optimizes one shared Lorentzian width alongside free shifts and couplings. In whole-structure ¹H assignment, it can then refine effective widths for separated groups. A quartet's total span includes the coupling and is much wider than the linewidth.
 
 | Setting | What it changes |
 | --- | --- |
 | Process → Line broadening | Weights the measured FID before the Fourier transform. Changing this can broaden every peak. |
 | Simulation → FWHM | Supplies a starting width. The optimizer can move it during fitting. |
 | Simulation → Fit mixture | Fits a separate width for each reference component. Site spacings and J values within a reference stay fixed. |
+
+If **Group widths** appears, inspect **Assignments → FWHM (Hz)** for the widths that actually draw the trace. The number beside the starting width is the fitted base, which individual groups can scale. An asterisk marks a constraint. In **Simulation**, choose **Refit with one width** to compare the original starts with a common fitted width. Undo restores the prior result. See the [recorded triplet example](linewidth-study.md) for both fits.
 
 Compare models on the **same processed trace**. The fitted width includes effects of processing, instrument and sample. It cannot by itself measure relaxation or identify the compound.
 

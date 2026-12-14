@@ -107,3 +107,48 @@ fn overlapping_pgmea_projections_preserve_area_first_moment_and_fit_scale() {
     assert!(f.site_projection(6, &ppm, 400.).is_err());
     assert!(f.site_projection(0, &[1., 2., 4.], 400.).is_err());
 }
+
+#[test]
+fn projection_replays_cluster_partition_and_transition_widths() {
+    use crate::spin::{Grid, refine_assignment_with_cancel};
+    let ab = system(&[(0.9, 1), (1.1, 1)], &[(0, 1, 6.)]);
+    let network = system(
+        &[
+            (0.994, 1),
+            (1.006, 1),
+            (1.15, 4),
+            (1.31, 4),
+            (1.46, 4),
+            (1.59, 4),
+        ],
+        &[(0, 1, 8.), (1, 2, 6.), (2, 3, 7.), (3, 4, 6.), (4, 5, 7.)],
+    );
+    let ppm: Vec<_> = (0..=4096).map(|k| 0.8 + k as f64 / 4096.).collect();
+    let grid = Grid::new(&ppm, 500.).unwrap();
+    for (s, widths) in [(ab, vec![0.8, 1.9]), (network, vec![])] {
+        let h = Hamiltonian::for_assignment(&s, 500.).unwrap();
+        let mut y = vec![0.; ppm.len()];
+        grid.render_profile(&h.lines(&s, 500.).unwrap(), 1., &widths, &mut y);
+        let mut initial = s.clone();
+        // A free-form starting guess never overrides a pinned shift when
+        // constructing the fixed partition, even if this changes the clusters.
+        initial.spins[0].ppm = 1.57;
+        let f = refine_assignment_with_cancel(&s, &initial, &ppm, &y, 500., || false).unwrap();
+        assert_eq!(f.clustered, widths.is_empty());
+        assert_eq!(f.group_widths.is_some(), !widths.is_empty());
+        let mut sum = vec![0.; ppm.len()];
+        for i in 0..s.spins.len() {
+            for (v, x) in sum
+                .iter_mut()
+                .zip(f.site_projection(i, &ppm, 500.).unwrap())
+            {
+                *v += x;
+            }
+        }
+        assert!(
+            sum.iter()
+                .zip(&f.simulated)
+                .all(|(x, y)| (x - y).abs() < 1e-10)
+        );
+    }
+}

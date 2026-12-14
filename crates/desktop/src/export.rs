@@ -982,6 +982,8 @@ fn text_report(
         out.push_str("Model   Isotropic spin-½ Hamiltonian with full scalar coupling, including second-order effects.\n");
         if let Some(error) = a.local_error {
             writeln!(out,"Fit   Local refinement with a shared Lorentzian linewidth. Residual within ±22 Hz of initial shifts {:.2}% (overlaps counted once). Whole-trace residual includes unmodeled signals. No identity test.",100.*error).unwrap();
+        } else if let Some(widths) = &fit.group_widths {
+            writeln!(out, "Fit   Effective Lorentzian width by group, one area scale. Common-width fit {:.3} Hz, residual {:.2}%.", widths.shared_hz, widths.shared_error*100.).unwrap();
         } else {
             out.push_str(
                 "Fit   Multistart whole-trace optimization with a shared Lorentzian linewidth.\n",
@@ -992,8 +994,8 @@ fn text_report(
         }
         writeln!(out, "Initial linewidth {:.4} Hz", a.initial.linewidth_hz).unwrap();
         out.push_str("Loss is dimensionless robust error relative to a blank model plus prior penalties. Lower values favor a fit on the same data.\n");
-        writeln!(out,"Fit loss {:.5}   Full-trace residual {:.2}%   Linewidth {:.3} Hz   Scale {:.6e}   {} evaluations",
-            fit.score,fit.relative_error*100.,fit.system.linewidth_hz,fit.scale,fit.evaluations).unwrap();
+        writeln!(out,"Fit loss {:.5}   Full-trace residual {:.2}%   {} {:.3} Hz   Scale {:.6e}   {} evaluations",
+            fit.score,fit.relative_error*100.,if fit.group_widths.is_some() {"Base width"} else {"Linewidth"},fit.system.linewidth_hz,fit.scale,fit.evaluations).unwrap();
         if let Some(e) = fit.site_error {
             writeln!(out, "Residual in fitted windows (±20 Hz from supported sites, overlaps counted once) {:.2}%",e*100.).unwrap();
         }
@@ -1027,7 +1029,12 @@ fn text_report(
                 if pair.refine_hz == 0. { "none (fixed)" } else if pair.isolated_side > 0 { "higher ppm" } else { "lower ppm" }).unwrap();
         }
         out.push_str("Local residual compares the total fit to the measured trace within ±20 Hz of a site. Overlap can contribute.\n");
-        out.push_str("\nSite\tAtom IDs (parent first)\tCount\tPrior (ppm)\tStart (ppm)\tσ (ppm)\tFit (ppm)\tObserved intensity\tLocal residual\tPinned\n");
+        let width_header = if fit.group_widths.is_some() {
+            "\tModel FWHM (Hz)"
+        } else {
+            ""
+        };
+        writeln!(out,"\nSite\tAtom IDs (parent first)\tCount\tPrior (ppm)\tStart (ppm)\tσ (ppm)\tFit (ppm)\tObserved intensity\tLocal residual\tPinned{width_header}").unwrap();
         let site = |i: usize| {
             format!(
                 "{}{}",
@@ -1042,7 +1049,7 @@ fn text_report(
                 .collect::<Vec<_>>()
                 .join(",");
             let prior = &pred.system.spins[i];
-            writeln!(
+            write!(
                 out,
                 "{}\t{ids}\t{}\t{:.5}\t{:.5}\t{:.4}\t{:.5}\t{:.1}%\t{}\t{}",
                 if s.axes[0].nucleus == "1H" {
@@ -1060,11 +1067,20 @@ fn text_report(
                 prior.sigma_ppm,
                 spin.ppm,
                 fit.support[i] * 100.,
-                d.local_error(spin.ppm)
-                    .map_or_else(|| "—".into(), |e| format!("{:.1}%", 100. * e)),
+                d.site_residual(fit, i),
                 spin.pinned
             )
             .unwrap();
+            if let Some(w) = &fit.group_widths {
+                write!(
+                    out,
+                    "\t{:.3}{}",
+                    w.hz[i],
+                    if w.limited[i] { " (limit)" } else { "" }
+                )
+                .unwrap();
+            }
+            out.push('\n');
         }
         if let Some(renmr::spin::MethyleneReview::Split {
             pooled_error,

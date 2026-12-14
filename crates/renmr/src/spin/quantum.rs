@@ -39,6 +39,7 @@ impl super::Fit {
     /// fitted trace excluding external satellites. Mixed transitions can have
     /// negative contributions. Interpret degenerate transitions in aggregate.
     /// Clustered fits use their original local quantum approximation.
+    /// Each projected transition retains the width used by the total fit.
     pub fn site_projection(&self, site: usize, ppm: &[f64], mhz: f64) -> Result<Vec<f64>> {
         super::validate(&self.system, mhz)?;
         if site >= self.system.spins.len() {
@@ -54,7 +55,13 @@ impl super::Fit {
         };
         let sticks = h.collect_lines(&self.system, mhz, Some(site))?;
         let mut y = vec![0.; ppm.len()];
-        grid.render(&sticks, self.system.linewidth_hz, &mut y);
+        if let Some(w) = &self.group_widths {
+            // The kernel looks up each transition's dominant spin, even when
+            // a different site's detection operator is being projected.
+            grid.render_profile(&sticks, 1., &w.hz, &mut y);
+        } else {
+            grid.render(&sticks, self.system.linewidth_hz, &mut y);
+        }
         for point in &mut y {
             *point *= self.scale;
         }
