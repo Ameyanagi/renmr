@@ -54,10 +54,10 @@ fn keyboard_shortcuts_obey_experiment_dimension() {
     let mut w = demo();
     let key = |s: &str| Msg::Shortcut(Key::Character(s.into()), Modifiers::empty());
     let _ = w.update(key("i"));
-    assert!(w.integrate);
+    assert_eq!(w.tool, plot::Tool::Integrate);
     let _ = w.update(Msg::Switch(2));
     let _ = w.update(key("i"));
-    assert!(!w.integrate);
+    assert_ne!(w.tool, plot::Tool::Integrate);
     let _ = w.update(Msg::Step(1));
     let p = &w.docs[2].cross[1];
     assert_eq!(

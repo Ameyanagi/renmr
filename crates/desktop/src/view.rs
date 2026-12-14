@@ -1,4 +1,5 @@
 //! The measured trace stays in place as the chemist changes tools.
+use crate::plot::Tool;
 use crate::{
     NUM_FONT, UI_FONT,
     icons::{Icon, IconArt},
@@ -527,8 +528,7 @@ impl Workspace {
                     }
                 }
                 if phase_mode
-                    && !self.pan
-                    && !self.integrate
+                    && self.tool == Tool::Zoom
                     && traces.is_none()
                     && preview.is_none()
                     && w > 585.
@@ -604,6 +604,8 @@ impl Workspace {
                     })
                     .collect(),
                 peaks: if self.hide_labels { &[] } else { &d.peaks },
+                auto_cutoff: d.picks.threshold,
+                peak_percent: d.picks.percent,
                 regions: &d.regions,
                 integral_scale: d.integral_scale(),
                 selected: self.focus(),
@@ -616,8 +618,7 @@ impl Workspace {
                 indirect_selected: self.indirect_selected,
                 cache: &self.cache,
                 view: d.view,
-                integrate: self.integrate,
-                pan: self.pan,
+                tool: self.tool,
             };
             let recording = self.tab == Tab::Process && !self.closed && !d.raw.processed;
             let sheet_height = if self.sheet_hidden && !recording {
@@ -656,9 +657,11 @@ impl Workspace {
                     .push(divider(Fill))
                     .push(self.inspector(d, side, size.height, &shared))
             }
-            let mode = if self.integrate {
-                "Drag across a signal to integrate   ·   Esc to finish"
-            } else if self.pan {
+            let mode = if self.tool == Tool::Pick {
+                "Click a peak   ·   Drag at a threshold   ·   Delete removes   ·   Esc to finish"
+            } else if self.tool == Tool::Integrate {
+                "Drag across a signal   ·   Esc to finish"
+            } else if self.tool == Tool::Pan {
                 "Drag to pan   ·   Esc to zoom"
             } else if phase_mode {
                 "Vertical drag    ·    Left = zero order    ·    Right = first order    ·    Alt / Option for fine control"
@@ -853,7 +856,7 @@ impl Workspace {
                     Icon::Zoom,
                     if short { "" } else { "Zoom" },
                     Msg::Zoom,
-                    !self.pan && !self.integrate
+                    self.tool == Tool::Zoom
                 ),
                 "Drag to zoom   Z"
             ),
@@ -862,20 +865,31 @@ impl Workspace {
                     Icon::Hand,
                     if short { "" } else { "Pan" },
                     Msg::Pan,
-                    self.pan
+                    self.tool == Tool::Pan
                 ),
                 "Drag to pan   H"
             )
         ]
         .spacing(3)
         .align_y(Center);
-        if one && (d.spectrum.axes[0].nucleus != "13C" || self.integrate) {
+        if one {
+            r = r.push(hint(
+                tool(
+                    Icon::Peak,
+                    if short { "" } else { "Pick" },
+                    Msg::PeakPicking,
+                    self.tool == Tool::Pick,
+                ),
+                "Click an apex or drag a threshold across peaks   P or K",
+            ));
+        }
+        if one && (d.spectrum.axes[0].nucleus != "13C" || self.tool == Tool::Integrate) {
             r = r.push(hint(
                 tool(
                     Icon::Integral,
                     if short { "" } else { "Integrate" },
                     Msg::Integration,
-                    self.integrate,
+                    self.tool == Tool::Integrate,
                 ),
                 if d.spectrum.axes[0].nucleus == "13C" {
                     "Integrate · routine ¹³C areas may be nonquantitative   I"
@@ -927,7 +941,7 @@ impl Workspace {
             r = r.push(hint(
                 tool(
                     Icon::Label,
-                    if short { "" } else { "Labels" },
+                    if w < 1010. { "" } else { "Labels" },
                     Msg::ShowPeaks,
                     !self.hide_labels,
                 ),

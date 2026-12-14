@@ -244,7 +244,7 @@ impl Workspace {
                     body = body.push(checks).push(hair());
                 }
                 if !two && axis.nucleus == "13C" {
-                    body=body.push(tool(Icon::Integral,"Integrate carbon spectrum",Msg::Integration,self.integrate)).push(sub("Routine ¹³C areas may be nonquantitative. Check relaxation and decoupling conditions."));
+                    body=body.push(tool(Icon::Integral,"Integrate carbon spectrum",Msg::Integration,self.tool==Tool::Integrate)).push(sub("Routine ¹³C areas may be nonquantitative. Check relaxation and decoupling conditions."));
                 }
                 let o = &self.opts;
                 let raw = !d.raw.processed;
@@ -1095,7 +1095,8 @@ impl Workspace {
                         },
                         "J",
                     ),
-                    ("Peaks", "P or K"),
+                    ("Pick lines · click or drag a threshold", "P or K"),
+                    ("Remove selected peak", "Delete"),
                     ("Structure", "A"),
                     ("Processing", "B"),
                     ("Reference", "R"),

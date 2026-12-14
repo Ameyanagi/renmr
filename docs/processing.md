@@ -26,6 +26,15 @@ Start with the complex acquisition whenever possible. ReNMR corrects supported d
 * A weak pair flanking a much stronger ¹³C peak can reflect satellites, ringing or a second species. ReNMR retains the lines and labels them **Weak flank pair**. The automatic HSQC link excludes a flank only when the stronger line also falls in that search window. Two ordinary neighbors continue to share a window. The heuristic requires each offset to be 3–50 Hz when that member is screened, a relative offset ratio of 0.8–1.25, comparable flank heights within a factor of two and a parent at least 60 times higher.
 * The teaching example uses the 2.280 ppm singlet as a 3 H reference because the ethyl triplet can overlap a second component. Verify the reference and peak boundaries before interpreting relative integrals. Additional lines, relaxation and baseline shape can all bias the result.
 
+### Edit the 1D peak list
+
+1. Press **P** or choose **Pick**. Zoom first to separate nearby lines. A click snaps to the nearest qualifying extremum within four screen pixels. The click threshold is the automatic cutoff constrained to 3–10% of the strongest local extremum. Zoom in to isolate a much weaker neighbor. Its position is interpolated. **Height (%)** is the signed sample value relative to the largest absolute sample on the entire trace.
+2. To add several lines, drag across a range at the minimum height. Start above zero for positive peaks or below zero for negative peaks such as a DEPT methylene. Check the signed threshold while dragging. Weak manual peaks can fall below the automatic cutoff. Inspect the local noise and baseline.
+3. Select a row and press **Delete** or **Backspace** to remove that line. **Clear peaks** empties the list. **Reset to auto** replaces manual picks with the original automatic list. Use **Undo** to reverse an edit or reset. **Esc** returns to zoom.
+4. Check **Signals** again. A line position can differ from its multiplet center. Adding or removing a peak can change grouping and the integration reference. The spectrum, custom integrals and fitted spin model stay intact. The study report distinguishes manual and automatic picks.
+
+To practice, run `python3 scripts/sample-measurements.py target/measurements` with NumPy installed. Open `dynamic-range.dx` and zoom near 3.646 ppm. Click the small apex and compare against `dynamic-blank.dx` with identical background. Both include the large 3.48137 ppm line and two satellites. The added line has 0.055% of the family's total area. Use the paired PGMEA examples to see how line broadening and overlap merge transitions. The CSV files provide synthetic truth for checking your results.
+
 ### Check for truncation ripples
 
 A recording can end while a strong line is still oscillating. Its [truncation sidelobes](https://pmc.ncbi.nlm.nih.gov/articles/PMC5776146/) can look like regularly spaced weak peaks. In **Process**, inspect the end of the FID. Compare **2×** and **4×** zero fill to see how the sampled line shape changes. A denser frequency grid adds no acquisition time. The 1D controls also offer 1× and 8×.

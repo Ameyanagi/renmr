@@ -1,3 +1,4 @@
+use super::sheet::shift;
 use super::*;
 use iced::widget::column;
 
@@ -442,7 +443,7 @@ impl Workspace {
                             let lens: Element<'_, ()> = canvas(Lens {
                                 data: &d.spectrum,
                                 center: p,
-
+                                highlight: None,
                                 span_hz: 9. * r.spacing_hz,
                                 simulation: None,
                                 satellites: None,
@@ -467,7 +468,14 @@ impl Workspace {
                                 .push(sub("Choose a possible ripple to inspect the local trace."));
                         }
                     } else if let Some(p) = self.focus() {
-                        let group = d.group(p);
+                        let line = self.sheet == Sheet::Peaks && d.peaks.contains(&p);
+                        let group = if line {
+                            d.groups
+                                .iter()
+                                .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&p))
+                        } else {
+                            d.group(p)
+                        };
                         let fitted_site = d.analysis.as_ref().and_then(|a| {
                             a.fit
                                 .system
@@ -505,8 +513,13 @@ impl Workspace {
                                 .as_ref()
                                 .filter(|_| !self.hide_simulation)
                                 .map(|a| a.fit.simulated.as_slice()),
-                            center: p,
-                            span_hz: span,
+                            center: if line { group.map_or(p, |g| g.ppm) } else { p },
+                            highlight: line.then_some([p, p]),
+                            span_hz: if line {
+                                span.max(group.map_or(0., |g| (g.ppm - p).abs() * freq * 2.5))
+                            } else {
+                                span
+                            },
                             j,
                             mini: false,
                             residual: None,
@@ -514,7 +527,9 @@ impl Workspace {
                         .height((height * 0.18).clamp(111., 166.))
                         .width(Fill)
                         .into();
-                        let label = if self.focused_atom().is_some()
+                        let label = if line {
+                            "Peak line"
+                        } else if self.focused_atom().is_some()
                             && d.analysis.is_none()
                             && self.linked_site(d, p, None).is_none()
                         {
@@ -537,7 +552,14 @@ impl Workspace {
                             .push(
                                 row![
                                     txt(
-                                        format!("{:.3}", if p.abs() < 0.0005 { 0. } else { p }),
+                                        if line {
+                                            format!(
+                                                "{:.5}",
+                                                if p.abs() < 0.000005 { 0. } else { p }
+                                            )
+                                        } else {
+                                            shift(p)
+                                        },
                                         22.,
                                         INK
                                     )
@@ -545,7 +567,15 @@ impl Workspace {
                                     sub("ppm"),
                                     gap(),
                                     txt(
-                                        if let Some(site) = &fitted_site {
+                                        if line {
+                                            if d.origin(p) != "Unexplained" {
+                                                d.origin(p).to_owned()
+                                            } else if d.picks.manual(p) {
+                                                "Manual".into()
+                                            } else {
+                                                "Auto".into()
+                                            }
+                                        } else if let Some(site) = &fitted_site {
                                             format!("Model · {site}")
                                         } else if d.origin(p) != "Unexplained" {
                                             d.origin(p).to_owned()
@@ -560,6 +590,25 @@ impl Workspace {
                                 .align_y(Center),
                             )
                             .push(lens.map(move |_| Msg::Inspect(p)));
+                        if line
+                            && d.picks.manual(p)
+                            && d.picks
+                                .lines()
+                                .iter()
+                                .any(|l| l.ppm == p && l.height.abs() < d.picks.threshold)
+                        {
+                            items = items.push(sub("Below the automatic cutoff. Check the local noise and baseline.").color(WARN));
+                        }
+                        if line && let Some(g) = group {
+                            items = items.push(pair(
+                                &format!("{} center", pattern(&g.label)),
+                                format!("{} ppm", shift(g.ppm)),
+                            ));
+                            if g.additional_lines > 0 {
+                                items = items
+                                    .push(sub("Extra lines in this range. Check for overlap."));
+                            }
+                        }
                         if satellites.is_some() {
                             items = items.push(
                                 row![

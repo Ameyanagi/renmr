@@ -574,19 +574,34 @@ fn text_report(
         }
     }
     if d.spectrum.axes.len() == 1 {
-        writeln!(out, "\nPicked lines in ppm, descending shift\n{} automatic detections (limit 500), {} displayed · minimum filtered excursion {:.4e}\nShift (ppm)\tHeight (a.u.)", d.picks.total, d.peaks.len(), d.picks.threshold).unwrap();
+        writeln!(out,"\nPicked lines in ppm, descending shift\n{} automatic detections (limit 500), {} current peaks · minimum auto excursion {:.4e}\nShift (ppm)\tSample (a.u.)\tHeight (% of largest absolute sample)\tSource",d.picks.total,d.peaks.len(),d.picks.threshold).unwrap();
         for line in d.picks.lines() {
-            writeln!(out, "{:.6}\t{:.7e}", line.ppm, line.height).unwrap();
+            writeln!(
+                out,
+                "{:.6}\t{:.7e}\t{:.4}\t{}",
+                line.ppm,
+                d.spectrum.data[line.index].re,
+                d.spectrum.data[line.index].re * d.picks.percent,
+                if d.picks.manual(line.ppm) {
+                    "Manual"
+                } else {
+                    "Auto"
+                }
+            )
+            .unwrap();
+        }
+        if d.picks.edited() {
+            out.push_str("Signals use edited picks. The spin fit and structure screen use the underlying spectrum independently.\n");
         }
     }
     if let Some(first) = d.picks.ripples.first() {
-        writeln!(out,"\nPossible truncation ripples · {} detections reviewed separately, 1/T = {:.5} Hz\nA real line can overlap a ripple. Kept lines return to Peaks. The trace is unchanged.\nMismatch is residual complex RMS / modeled ripple RMS.\nPosition (ppm)\tHeight (a.u.)\tParent (ppm)\tMismatch (%)\tPeak list",d.picks.ripples.len(),first.spacing_hz).unwrap();
+        writeln!(out,"\nPossible truncation ripples · {} detections reviewed separately, 1/T = {:.5} Hz\nA real line can overlap a ripple. Kept lines return to Peaks. The trace is unchanged.\nMismatch is residual complex RMS / modeled ripple RMS.\nPosition (ppm)\tSample (a.u.)\tParent (ppm)\tMismatch (%)\tPeak list",d.picks.ripples.len(),first.spacing_hz).unwrap();
         for r in d.picks.ripples.iter() {
             writeln!(
                 out,
                 "{:.6}\t{:.7e}\t{:.6}\t{:.3}\t{}",
                 r.peak.ppm,
-                r.peak.height,
+                d.spectrum.data[r.peak.index].re,
                 r.parent,
                 100. * r.residual_fraction,
                 if d.picks.kept(r.peak) {

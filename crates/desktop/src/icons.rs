@@ -13,6 +13,8 @@ pub enum Icon {
     Upload,
     Zoom,
     Hand,
+    Peak,
+    Remove,
     Integral,
     Expand,
     Undo,
@@ -130,6 +132,15 @@ impl<M> canvas::Program<M> for IconArt {
                 (3.5, 8.8),
                 (5., 10.),
             ]),
+            Peak => {
+                lines(&[(1., 15.), (5., 15.), (9., 6.), (13., 15.), (17., 15.)]);
+                lines(&[(5., 2.), (13., 2.)]);
+                lines(&[(9., 2.), (9., 4.)]);
+            }
+            Remove => {
+                lines(&[(4., 4.), (14., 14.)]);
+                lines(&[(4., 14.), (14., 4.)]);
+            }
             Integral => {
                 lines(&[
                     (1., 13.),

@@ -1,5 +1,7 @@
-//! Keep probable truncation lobes available for inspection and manual restoration.
-use super::{Document, Workspace, process, spin};
+//! Editable measurements live on the applied spectrum. Editing a line list
+//! regroups Signals but never changes the trace, spin fit or custom integrals.
+use super::{Document, Msg, Sheet, Tab, Task, Workspace, plot, process, spin};
+use plot::{Action, Tool};
 use process::Peak;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -18,7 +20,8 @@ pub(crate) struct Picks {
     automatic: Arc<[Peak]>,
     pub ripples: Arc<[Ripple]>,
     pub page: usize,
-    edits: BTreeMap<usize, Peak>,
+    // Key by acquired point, so re-clicking the same sub-bin apex is idempotent.
+    edits: BTreeMap<usize, Option<Peak>>,
     pub total: usize,
     pub threshold: f64,
     /// Conversion from raw height to percent of the maximum absolute sample.
@@ -63,13 +66,20 @@ impl Picks {
         }
     }
     pub fn kept(&self, p: Peak) -> bool {
-        self.edits.contains_key(&p.index)
+        self.edits.get(&p.index).is_some_and(Option::is_some)
+    }
+    pub fn edited(&self) -> bool {
+        !self.edits.is_empty()
+    }
+    pub fn manual(&self, ppm: f64) -> bool {
+        self.edits.values().flatten().any(|p| p.ppm == ppm)
     }
     pub fn lines(&self) -> Vec<Peak> {
         let mut lines: Vec<_> = self
             .automatic
             .iter()
-            .chain(self.edits.values())
+            .filter(|p| !self.edits.contains_key(&p.index))
+            .chain(self.edits.values().flatten())
             .copied()
             .collect();
         lines.sort_unstable_by_key(|p| p.index);
@@ -98,7 +108,7 @@ impl Workspace {
         self.checkpoint();
         let d = &mut self.docs[self.active];
         if keep {
-            d.picks.edits.insert(r.peak.index, r.peak);
+            d.picks.edits.insert(r.peak.index, Some(r.peak));
         } else {
             d.picks.edits.remove(&r.peak.index);
         }
@@ -122,6 +132,161 @@ impl Workspace {
         self.atom = None;
         self.hover = None;
         self.cache.clear();
+    }
+
+    pub(super) fn measuring(&mut self, tool: Tool) {
+        if self.docs[self.active].spectrum.axes.len() != 1 {
+            return;
+        }
+        let enabled = self.tool != tool;
+        self.tool = if enabled { tool } else { Tool::Zoom };
+        if enabled {
+            if self.tab == Tab::Process && self.phase_preview.is_some() {
+                self.status = "Apply or discard the phase preview before measuring.".into();
+                self.tool = Tool::Zoom;
+                return;
+            }
+            if matches!(self.tab, Tab::Process | Tab::Mixture) {
+                self.tab = Tab::Structure;
+            }
+            self.sheet = if tool == Tool::Pick {
+                self.hide_labels = false;
+                Sheet::Peaks
+            } else {
+                Sheet::Integrals
+            };
+            self.sheet_hidden = false;
+            self.hover = None;
+        }
+        self.status.clear();
+        self.cache.clear();
+    }
+
+    pub(super) fn edit_peaks(&mut self, msg: Msg) -> Task<Msg> {
+        let d = &self.docs[self.active];
+        if d.spectrum.axes.len() != 1 {
+            return Task::none();
+        }
+        let reference = (d.area_calibrated() || d.area_reference.is_some())
+            .then(|| d.area_group().cloned())
+            .flatten();
+        let mut picks = d.picks.clone();
+        let mut selected = None;
+        self.status = match msg {
+            Msg::Plot(Action::Pick(a, b, cutoff)) => {
+                let mut lines = match cutoff {
+                    Some(height) => process::peaks_in_range(&d.spectrum, a, b, height),
+                    None => plot::nearest_peak(&d.spectrum, a, b, picks.threshold)
+                        .into_iter()
+                        .collect(),
+                };
+                let Some(apex) = lines.first() else {
+                    self.status = if cutoff.is_some() {
+                        "No peaks reached that height. Drag closer to the baseline.".into()
+                    } else {
+                        "No local maximum nearby. Zoom in or drag across the signal.".into()
+                    };
+                    return Task::none();
+                };
+                // The weak-line estimator may place the apex a fraction
+                // of a bin from a raw click. The sample index identifies it.
+                let current = picks.lines();
+                let existing = current
+                    .iter()
+                    .find(|p| p.index == apex.index)
+                    .map(|p| p.ppm);
+                lines.retain(|p| current.binary_search_by_key(&p.index, |q| q.index).is_err());
+                if lines.is_empty() {
+                    self.status =
+                        "Already picked · select a row and press Delete to remove it".into();
+                    self.hover = None;
+                    self.selected = existing;
+                    self.atom = existing.and_then(|p| self.linked_site(d, p, None));
+                    self.cache.clear();
+                    return self.reveal_row();
+                }
+                if lines.len() + d.peaks.len() > MAX_LINES {
+                    self.status = format!(
+                        "More than {MAX_LINES} peaks. Raise the threshold or narrow the range."
+                    );
+                    return Task::none();
+                }
+                selected = Some(lines[0].ppm);
+                let mut message = if lines.len() == 1 {
+                    let p = lines[0];
+                    format!(
+                        "Picked {:.5} ppm{}",
+                        p.ppm,
+                        if p.height.abs() < picks.threshold {
+                            " · below auto threshold, check noise"
+                        } else {
+                            ""
+                        }
+                    )
+                } else {
+                    format!("Added {} peaks", lines.len())
+                };
+                if let Some(level) = cutoff {
+                    message.push_str(&format!(
+                        " · threshold {:+.3}% of max",
+                        level * picks.percent
+                    ));
+                }
+                picks
+                    .edits
+                    .extend(lines.into_iter().map(|p| (p.index, Some(p))));
+                message
+            }
+            Msg::DeletePeak(ppm) => {
+                let Some(p) = picks.lines().into_iter().find(|p| p.ppm == ppm) else {
+                    return Task::none();
+                };
+                if picks.automatic.iter().any(|x| x.index == p.index) {
+                    picks.edits.insert(p.index, None);
+                } else {
+                    picks.edits.remove(&p.index);
+                }
+                format!("Removed {:.5} ppm · Undo restores it", ppm)
+            }
+            Msg::AutoPeaks => {
+                if !picks.edited() {
+                    return Task::none();
+                }
+                picks.edits.clear();
+                "Automatic peaks and signals restored · Undo recovers edits".into()
+            }
+            Msg::ClearPeaks => {
+                if d.peaks.is_empty() {
+                    return Task::none();
+                }
+                picks.edits = picks.automatic.iter().map(|p| (p.index, None)).collect();
+                "Peak list cleared · click an apex or drag at a threshold".into()
+            }
+            _ => unreachable!(),
+        };
+        self.checkpoint();
+        let d = &mut self.docs[self.active];
+        d.picks = picks;
+        d.regroup();
+        if let Some(g) = reference {
+            if d.groups
+                .iter()
+                .any(|x| x.ppm == g.ppm && x.interval_ppm == g.interval_ppm && x.area > 0.)
+            {
+                d.area_reference = Some(g.ppm);
+            } else {
+                d.reset_area();
+                self.status
+                    .push_str(" · signal reference changed, back to area ratios");
+            }
+        }
+        self.sheet = Sheet::Peaks;
+        self.sheet_hidden = false;
+        self.selected = selected;
+        self.hover = None;
+        self.atom = selected.and_then(|p| self.linked_site(&self.docs[self.active], p, None));
+        self.cache.clear();
+        self.reveal_row()
     }
 }
 

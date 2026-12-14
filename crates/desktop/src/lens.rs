@@ -14,6 +14,8 @@ const MUTED: Color = color!(0x536075);
 pub struct Lens<'a> {
     pub data: &'a Dataset,
     pub center: f64,
+    /// Equal endpoints mark an individual line. A span marks an integral.
+    pub highlight: Option<[f64; 2]>,
     pub simulation: Option<&'a [f64]>,
     pub satellites: Option<&'a [f64]>,
     pub span_hz: f64,
@@ -110,6 +112,37 @@ impl canvas::Program<()> for Lens<'_> {
         let mut top = if self.mini { 2. } else { 8. };
         if !self.mini {
             frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::WHITE);
+            if let Some([high, low]) = self.highlight {
+                let left = at(high).clamp(side, side + width);
+                let right = at(low).clamp(side, side + width);
+                if high > low {
+                    let green = color!(0x137669);
+                    frame.fill_rectangle(
+                        Point::new(left, top),
+                        iced::Size::new(right - left, bounds.height - bottom - top),
+                        green.scale_alpha(0.075),
+                    );
+                    for x in [left, right] {
+                        line(
+                            &mut frame,
+                            x,
+                            top,
+                            x,
+                            bounds.height - bottom,
+                            green.scale_alpha(0.6),
+                        );
+                    }
+                } else {
+                    line(
+                        &mut frame,
+                        left,
+                        top,
+                        left,
+                        bounds.height - bottom,
+                        BLUE.scale_alpha(0.4),
+                    );
+                }
+            }
             if let Some((lines, j)) = self.bracket(first, last) {
                 let a = at(lines[0]);
                 let b = at(lines[lines.len() - 1]);
@@ -239,6 +272,7 @@ mod tests {
         let mut lens = Lens {
             data: &data,
             center: 4.2,
+            highlight: None,
             simulation: None,
             satellites: None,
             span_hz: 40.,
@@ -276,6 +310,7 @@ mod tests {
                 data,
                 j,
                 center: 0.,
+                highlight: None,
                 simulation: None,
                 satellites: None,
                 span_hz: 40.,

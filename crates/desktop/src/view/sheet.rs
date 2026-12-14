@@ -5,7 +5,7 @@ pub(super) fn table_height(height: f32) -> f32 {
     (height * 0.32).clamp(172., 272.)
 }
 
-fn shift(p: f64) -> String {
+pub(super) fn shift(p: f64) -> String {
     format!("{:.3}", if p.abs() < 0.0005 { 0. } else { p })
 }
 fn cell<'a>(v: impl Into<String>) -> El<'a> {
@@ -16,6 +16,7 @@ fn label<'a>(v: &str) -> El<'a> {
 }
 fn mini(d: &Document, p: f64, residual: bool) -> El<'_> {
     let lens: Element<'_, ()> = canvas(Lens {
+        highlight: None,
         satellites: None,
         data: &d.spectrum,
         center: p,
@@ -50,6 +51,8 @@ impl Workspace {
         use Sheet::*;
         let one = d.spectrum.axes.len() == 1;
         let fitted = d.analysis.as_ref();
+        let proton = one && d.spectrum.axes[0].nucleus == "1H";
+        let peak_list = one && (self.sheet == Peaks || self.sheet == Signals && !proton);
         let predictions = if one && fitted.is_none() {
             self.molecule
                 .as_ref()
@@ -60,7 +63,11 @@ impl Workspace {
         let model = fitted.map(|a| &a.prediction).or(predictions.as_ref());
         let mut tabs = row![].spacing(4).align_y(Center);
         let mut tab = |s, name: &str| {
-            let on = self.sheet == s;
+            let on = if peak_list {
+                s == Peaks
+            } else {
+                self.sheet == s
+            };
             let t = button(txt(name, 13., if on { BLUE } else { MUTED }).font(MED))
                 .padding([10, 8])
                 .on_press(Msg::Sheet(s))
@@ -76,20 +83,14 @@ impl Workspace {
                 .width(Length::Shrink),
             );
         };
-        tab(
-            Signals,
-            if !one {
-                "Cross-peaks"
-            } else if d.groups.is_empty() {
-                "Peaks"
-            } else {
-                "Signals"
-            },
-        );
+        if !one {
+            tab(Signals, "Cross-peaks");
+        }
         if one {
-            if !d.groups.is_empty() {
-                tab(Peaks, "Peaks")
+            if proton {
+                tab(Signals, "Signals");
             }
+            tab(Peaks, "Peaks");
             if !d.picks.ripples.is_empty() {
                 tab(Ripples, &format!("Ripples ({})", d.picks.ripples.len()));
             }
@@ -180,21 +181,16 @@ impl Workspace {
             }
         } else if !self.sheet_hidden && w > if fitted.is_some() { 880. } else { 780. } {
             tabs = tabs.push(sub(match self.sheet {
-                Signals | Peaks => {
-                    if d.peaks.len() < d.picks.total {
-                        format!(
-                            "{} of {} lines · strongest retained",
-                            d.peaks.len(),
-                            d.picks.total
-                        )
+                Signals | Peaks => format!(
+                    "{} {} · {}",
+                    d.peaks.len(),
+                    if d.peaks.len() == 1 { "line" } else { "lines" },
+                    if d.picks.edited() {
+                        "edited"
                     } else {
-                        format!(
-                            "{} {} · ≥6σ and ≥0.1%",
-                            d.peaks.len(),
-                            if d.peaks.len() == 1 { "line" } else { "lines" }
-                        )
+                        "automatic"
                     }
-                }
+                ),
                 Ripples => "Possible truncation · trace unchanged".into(),
                 Assignments if fitted.is_some() => "Local residual · ±20 Hz".into(),
                 Assignments => "Select a site to locate its prediction".into(),
@@ -226,11 +222,52 @@ impl Workspace {
             return sheet.into();
         }
         let sheet_height = table_height(height);
+        if peak_list {
+            let mut controls = row![tool(
+                Icon::Peak,
+                if self.tool == Tool::Pick {
+                    "Picking"
+                } else {
+                    "Pick peaks"
+                },
+                Msg::PeakPicking,
+                self.tool == Tool::Pick
+            ),]
+            .align_y(Center)
+            .spacing(5)
+            .padding([0, 12]);
+            if d.picks.edited() {
+                controls = controls.push(hint(
+                    tool(Icon::Auto, "Reset to auto", Msg::AutoPeaks, false),
+                    "Replace manual picks and signal ranges. Undo restores edits.",
+                ));
+            }
+            if w > 610. {
+                let instruction = if d.picks.total > 500 {
+                    format!("Auto limit · 500 of {} peaks", d.picks.total)
+                } else if self.tool == Tool::Pick {
+                    "Click a line or drag above (+) or below (−) zero".into()
+                } else {
+                    format!(
+                        "Auto · ≥6σ and ≥0.1% · cutoff {:.3}% of max",
+                        d.picks.percent * d.picks.threshold
+                    )
+                };
+                controls = controls.push(sub(instruction));
+            }
+            if !d.peaks.is_empty() {
+                controls = controls.push(gap()).push(hint(
+                    ghost("Clear peaks", Msg::ClearPeaks),
+                    "Clear peaks and grouped signals. Retain integrals and fits.",
+                ));
+            }
+            sheet = sheet.push(controls);
+        }
         let mut rows: Vec<El> = Vec::new();
         let mut head: Vec<&str>;
         let mut waveform = one;
         let mut pinned = false;
-        let mut right_from = 0;
+        let right_from = 1;
         let mut record =
             |p: f64, id: Option<u64>, content: Row<'a, Msg>, lock: Option<(usize, bool)>| {
                 let msg = if self.sheet == Residual {
@@ -283,6 +320,12 @@ impl Workspace {
                         controls = controls.push(Space::new().width(32))
                     }
                 }
+                if peak_list {
+                    controls = controls.push(hint(
+                        tool(Icon::Remove, "", Msg::DeletePeak(p), false),
+                        "Remove this peak",
+                    ));
+                }
                 controls = controls.push(hint(
                     tool(Icon::Focus, "", Msg::Inspect(p), false),
                     "Zoom to signal",
@@ -301,7 +344,7 @@ impl Workspace {
                 head.push("Opposite (%)");
                 head[3] = "Apex (%)";
             }
-            right_from = 1;
+
             let max = d.cross.first().map_or(1., |c| c.height.abs());
             for (index, c) in d.cross.iter().enumerate() {
                 if index == d.secondary_start {
@@ -392,7 +435,6 @@ impl Workspace {
         } else {
             match self.sheet {
                 Ripples => {
-                    right_from = 1;
                     waveform = false;
                     head = vec!["Line (ppm)", "Height (%)", "Parent (ppm)", "Mismatch (%)"];
                     let p = &d.picks;
@@ -422,7 +464,10 @@ impl Workspace {
                         let body = button(
                             row![
                                 label(&format!("{x:.5}")),
-                                cell(format!("{:+.3}", r.peak.height * p.percent)),
+                                cell(format!(
+                                    "{:+.3}",
+                                    d.spectrum.data[r.peak.index].re * p.percent
+                                )),
                                 cell(format!("{:.5}", r.parent)),
                                 cell(format!("{:.1}", 100. * r.residual_fraction)),
                             ]
@@ -461,8 +506,7 @@ impl Workspace {
                         .width(Fill)
                         .into();
                 }
-                Signals if !d.groups.is_empty() => {
-                    right_from = 1;
+                Signals if proton => {
                     let reference = d.area_group();
                     if let Some(g) = reference {
                         let automatic = d.area_reference.is_none() && !d.area_calibrated();
@@ -563,9 +607,11 @@ impl Workspace {
                         record(p, None, content, None);
                     }
                 }
-                Signals | Peaks if d.spectrum.axes[0].nucleus == "13C" => {
+                Signals | Peaks
+                    if self.tool != Tool::Pick && d.spectrum.axes[0].nucleus == "13C" =>
+                {
                     head = vec!["Observation", "Shift (ppm)", "Height (%)"];
-                    right_from = 1;
+
                     let solvent = d.carbon_solvent();
                     for &p in &d.peaks {
                         let note = if d.weak_flank_parent(p).is_some() {
@@ -618,7 +664,7 @@ impl Workspace {
                         sheet = sheet.push(container(txt(note, 12., WARN)).padding([4, 20]));
                     }
                     head = vec!["Source", "Position (ppm)", "HSQC · ¹³C (ppm)", "Height (%)"];
-                    right_from = 1;
+
                     let max = d
                         .spectrum
                         .data
@@ -693,15 +739,18 @@ impl Workspace {
                     }
                 }
                 Signals | Peaks => {
-                    head = vec!["Source", "Position (ppm)", "Offset (Hz)", "Height (a.u.)"];
-                    right_from = 1;
+                    head = vec!["Source", "Line (ppm)", "Hz from 0 ppm", "Height (%)"];
+
                     let axis = &d.spectrum.axes[0];
-                    for &p in &d.peaks {
-                        let i = (((axis.ppm(0) - p) / axis.step_ppm()).round() as usize)
-                            .min(axis.points - 1);
-                        let source = match d.origin(p) {
-                            "Unexplained" => "Measured",
-                            s => s,
+                    for peak in d.picks.lines() {
+                        let p = peak.ppm;
+                        let source = if d.picks.manual(p) {
+                            "Manual"
+                        } else {
+                            match d.origin(p) {
+                                "Unexplained" => "Auto",
+                                s => s,
+                            }
                         };
                         record(
                             p,
@@ -709,9 +758,12 @@ impl Workspace {
                             row![
                                 mini(d, p, false),
                                 label(source),
-                                cell(shift(p)),
+                                cell(format!("{p:.5}")),
                                 cell(format!("{:.2}", p * axis.frequency_mhz)),
-                                cell(format!("{:.2e}", d.spectrum.data[i].re))
+                                cell(format!(
+                                    "{:.3}",
+                                    d.spectrum.data[peak.index].re * d.picks.percent
+                                ))
                             ],
                             None,
                         );
@@ -725,7 +777,7 @@ impl Workspace {
                         "Pred. (ppm)"
                     };
                     head = vec!["Site", if proton { "nH" } else { "Nuclei" }, prior];
-                    right_from = 1;
+
                     pinned = fitted.is_some();
                     if pinned {
                         head.extend(["Fit (ppm)", "Local residual"])
@@ -814,12 +866,15 @@ impl Workspace {
                 Right
             }));
         }
-        let pad =
-            if self.sheet == Ripples || pinned || self.sheet == Signals && !d.groups.is_empty() {
-                64.
-            } else {
-                32.
-            };
+        let pad = if peak_list
+            || self.sheet == Ripples
+            || pinned
+            || self.sheet == Signals && !d.groups.is_empty()
+        {
+            64.
+        } else {
+            32.
+        };
         sheet = sheet.push(
             container(headers)
                 .padding(Padding::new(5.).left(20.).right(23. + pad))
@@ -831,7 +886,13 @@ impl Workspace {
                 container(sub(if self.sheet == Integrals {
                     "Choose Integrate (I), then drag across a signal."
                 } else {
-                    "No signals in this list."
+                    if peak_list {
+                        "Choose Pick peaks, then click a line or drag at the minimum height."
+                    } else if self.sheet == Signals {
+                        "No grouped signals. Pick positive lines or reset to auto on Peaks."
+                    } else {
+                        "No signals in this list."
+                    }
                 }))
                 .padding(14)
                 .into(),

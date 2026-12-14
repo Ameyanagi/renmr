@@ -1,6 +1,7 @@
 mod corrections;
 mod measure;
 pub(crate) use measure::Picks;
+use plot::Tool;
 
 use super::{platform, plot};
 use iced::{Subscription, Task};
@@ -755,6 +756,10 @@ pub enum Msg {
     Gain(f32),
     Integration,
     Clear,
+    PeakPicking,
+    ClearPeaks,
+    AutoPeaks,
+    DeletePeak(f64),
     UndoRegion,
     Units(usize),
     UndoReference,
@@ -838,6 +843,8 @@ pub enum Sheet {
 }
 
 struct Snapshot {
+    tool: Tool,
+    selected: Option<f64>,
     source: String,
     active: usize,
     documents: Vec<Document>,
@@ -867,7 +874,7 @@ pub struct Workspace {
     pub sheet: Sheet,
     pub sheet_hidden: bool,
     pub closed: bool,
-    pub pan: bool,
+    pub tool: Tool,
     pub hover: Option<(f64, Option<u64>)>,
     pub hover_atom: Option<u64>,
     pub menu: Option<Menu>,
@@ -893,7 +900,6 @@ pub struct Workspace {
     pub results: Option<Rankings>,
     pub params: [String; 7],
     pub opts: Options,
-    pub integrate: bool,
     pub hide_labels: bool,
     pub hide_residual: bool,
     pub hide_simulation: bool,
@@ -1123,6 +1129,8 @@ impl Workspace {
             self.snapshots.remove(0);
         }
         self.snapshots.push(Snapshot {
+            tool: self.tool,
+            selected: self.selected,
             source: self.source.clone(),
             active: self.active,
             documents: self.docs.clone(),
@@ -1419,7 +1427,6 @@ impl Workspace {
         self.reference.clear();
         self.solvent_filter = self.docs[i].spectrum.solvent.clone();
         self.library_hits = None;
-        self.pan = false;
         self.zooms.clear();
         self.last_zoom = None;
         self.overlay = None;
@@ -1452,7 +1459,7 @@ impl Workspace {
         self.atom = self
             .selected
             .and_then(|p| self.linked_site(d, p, self.indirect_selected));
-        self.integrate = false;
+        self.tool = Tool::Zoom;
         self.cache.clear();
     }
     fn cancel(&mut self) {
@@ -1500,7 +1507,11 @@ impl Workspace {
                 Sheet::Signals | Sheet::Peaks => d
                     .peaks
                     .iter()
-                    .filter(|&&p| d.origin(p) != "Possible CDCl₃" || Some(p) == d.carbon_solvent())
+                    .filter(|&&p| {
+                        self.tool == Tool::Pick
+                            || d.origin(p) != "Possible CDCl₃"
+                            || Some(p) == d.carbon_solvent()
+                    })
                     .position(|&p| Some(p) == self.selected),
                 Sheet::Assignments => self.selected.and_then(|p| d.spin_at(p)),
                 Sheet::Ripples => d
@@ -1568,6 +1579,15 @@ impl Workspace {
                         _ => return Task::none(),
                     },
                     Key::Named(Named::Enter) if mods.command() => Msg::Fit,
+                    Key::Named(Named::Delete | Named::Backspace) if !mods.command() => {
+                        let Some(ppm) = self.selected else {
+                            return Task::none();
+                        };
+                        match self.tool {
+                            Tool::Pick => Msg::DeletePeak(ppm),
+                            _ => return Task::none(),
+                        }
+                    }
                     Key::Named(Named::ArrowDown) => Msg::Step(1),
                     Key::Named(Named::ArrowUp) => Msg::Step(-1),
                     Key::Character(k) if !mods.alt() => match k.to_ascii_lowercase().as_str() {
@@ -1575,7 +1595,7 @@ impl Workspace {
                         "h" => Msg::Pan,
                         "i" => Msg::Integration,
                         "f" => Msg::Plot(plot::Action::View(Default::default())),
-                        "p" | "k" => Msg::Sheet(Sheet::Peaks),
+                        "p" | "k" => Msg::PeakPicking,
                         "j" => Msg::Sheet(Sheet::Signals),
                         "a" => Msg::Tab(Tab::Structure),
                         "b" => Msg::Tab(Tab::Process),
@@ -1598,7 +1618,7 @@ impl Workspace {
                 if self.busy.is_some() {
                     return self.update(Msg::Cancel);
                 }
-                if self.pan || self.integrate {
+                if self.tool != Tool::Zoom {
                     return self.update(Msg::Zoom);
                 }
                 self.tab = Tab::Structure;
@@ -1614,11 +1634,17 @@ impl Workspace {
                 if self.docs[self.active].spectrum.axes.len() == 2 {
                     return Task::none();
                 }
-                let sheet = if sheet == Sheet::Peaks && self.docs[self.active].groups.is_empty() {
-                    Sheet::Signals
+                let d = &self.docs[self.active];
+                let sheet = if sheet == Sheet::Signals && d.spectrum.axes[0].nucleus != "1H" {
+                    Sheet::Peaks
                 } else {
                     sheet
                 };
+                if (self.tool == Tool::Pick && sheet != Sheet::Peaks)
+                    || (self.tool == Tool::Integrate && sheet != Sheet::Integrals)
+                {
+                    self.tool = Tool::Zoom;
+                }
                 if sheet == Sheet::Simulation && self.docs[self.active].mixture.is_some() {
                     self.tab = Tab::Mixture;
                     self.phase_preview = None;
@@ -1646,13 +1672,14 @@ impl Workspace {
                 };
                 self.cache.clear();
             }
-            Msg::Zoom => {
-                self.integrate = false;
-                self.pan = false;
-            }
-            Msg::Pan => {
-                self.integrate = false;
-                self.pan = true;
+            Msg::Zoom | Msg::Pan => {
+                self.tool = if matches!(msg, Msg::Zoom) {
+                    Tool::Zoom
+                } else {
+                    Tool::Pan
+                };
+                self.status.clear();
+                self.cache.clear();
             }
             Msg::BackView => {
                 self.last_zoom = None;
@@ -1672,6 +1699,16 @@ impl Workspace {
                     self.active = s.active;
                     self.select(s.active);
                     self.sheet = s.sheet;
+                    self.tool = s.tool;
+                    if matches!(s.tool, Tool::Pick | Tool::Integrate) {
+                        self.selected = s.selected;
+                        self.atom = if matches!(self.sheet, Sheet::Integrals | Sheet::Ripples) {
+                            None
+                        } else {
+                            s.selected
+                                .and_then(|p| self.linked_site(&self.docs[self.active], p, None))
+                        };
+                    }
                     self.simulation = s.draft;
                     self.spin_library = s.spin_library;
                     if undo_difference {
@@ -1697,7 +1734,11 @@ impl Workspace {
                 self.hover = p.or_else(|| self.position(id?)).map(|ppm| {
                     (
                         ppm,
-                        id.or_else(|| self.linked_site(&self.docs[self.active], ppm, None)),
+                        if matches!(self.sheet, Sheet::Integrals | Sheet::Ripples) {
+                            None
+                        } else {
+                            id.or_else(|| self.linked_site(&self.docs[self.active], ppm, None))
+                        },
                     )
                 });
                 self.cache.clear();
@@ -1758,7 +1799,9 @@ impl Workspace {
                         .iter()
                         .copied()
                         .filter(|&p| {
-                            d.origin(p) != "Possible CDCl₃" || Some(p) == d.carbon_solvent()
+                            self.tool == Tool::Pick
+                                || d.origin(p) != "Possible CDCl₃"
+                                || Some(p) == d.carbon_solvent()
                         })
                         .collect(),
                 };
@@ -2147,9 +2190,8 @@ impl Workspace {
                 return self.reveal_row();
             }
             Msg::Tab(t) => {
-                if t == Tab::Process && self.docs[self.active].can_phase_1d {
-                    self.integrate = false;
-                    self.pan = false;
+                if t == Tab::Process {
+                    self.tool = Tool::Zoom;
                 }
                 if t == Tab::Edit {
                     self.draft =
@@ -2173,6 +2215,10 @@ impl Workspace {
                 let _ = self.update(Msg::Plot(a));
                 return self.reveal_row();
             }
+            Msg::Plot(plot::Action::Pick(..))
+            | Msg::ClearPeaks
+            | Msg::AutoPeaks
+            | Msg::DeletePeak(_) => return self.edit_peaks(msg),
             Msg::Plot(a) => {
                 if matches!(a, plot::Action::Integrate(..)) {
                     self.checkpoint();
@@ -2203,6 +2249,7 @@ impl Workspace {
                             self.linked_site(&self.docs[self.active], p, None)
                         };
                     }
+                    plot::Action::Pick(..) => unreachable!(),
                     plot::Action::Integrate(a, b) => {
                         let v = process::integrate(&d.spectrum, a, b);
                         d.regions.push((a, b, v));
@@ -2220,13 +2267,8 @@ impl Workspace {
                 v.gain = (v.gain * f).clamp(0.05, 200.);
                 self.cache.clear()
             }
-            Msg::Integration => {
-                if self.docs[self.active].spectrum.axes.len() == 2 {
-                    return Task::none();
-                }
-                self.pan = false;
-                self.integrate = !self.integrate;
-            }
+            Msg::Integration => self.measuring(Tool::Integrate),
+            Msg::PeakPicking => self.measuring(Tool::Pick),
             Msg::Units(n) => {
                 self.checkpoint();
                 self.docs[self.active].integral_units = n;
@@ -2755,6 +2797,7 @@ impl Workspace {
                         self.component = None;
                         self.simulation.model = Some(model);
                         self.tab = Tab::Structure;
+                        self.tool = Tool::Zoom;
                         self.closed = false;
                         self.sheet_hidden = false;
                         self.sheet = Sheet::Simulation;
@@ -3112,6 +3155,7 @@ impl Workspace {
                         };
                         self.sheet_hidden = false;
                         self.tab = Tab::Structure;
+                        self.tool = Tool::Zoom;
                         self.closed = false;
                         self.status = if a.fragment==Some(FragmentStatus::Ambiguous){
                             "Ambiguous fragment. Another assignment fits similarly. Check independent correlations."
@@ -3312,7 +3356,7 @@ mod tests {
         let original = w.docs[0].spectrum.clone();
         let _ = w.update(Msg::Pan);
         let _ = w.update(Msg::Tab(Tab::Process));
-        assert!(!w.pan);
+        assert_ne!(w.tool, Tool::Pan);
         let _ = w.update(Msg::Plot(plot::Action::Pivot(7.5)));
         let _ = w.update(Msg::Parameter(0, "12.25".into()));
         let pivot = w.phase_preview.as_ref().unwrap()[64];
