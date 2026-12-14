@@ -1015,7 +1015,9 @@ impl Workspace {
         ));
         if w > 460. {
             let tms = d.spectrum.assumed_tms_ppm.is_some();
-            let auto = tms || d.carbon_solvent().is_some();
+            let proposal = d.marker.as_ref().filter(|_| d.settings.shift_ppm == 0.);
+            let solvent = d.settings.shift_ppm == 0. && d.carbon_solvent().is_some();
+            let auto = tms || proposal.is_some() || solvent;
             r = r.push(sep()).push(hint(
                 button(
                     row![
@@ -1023,8 +1025,17 @@ impl Workspace {
                         txt(
                             if tms {
                                 "Assumed TMS"
-                            } else if auto {
+                            } else if let Some(m) = proposal {
+                                match m.standard {
+                                    "DSS candidate" => "Check DSS",
+                                    "TMS candidate" => "Check TMS",
+                                    "CDCl₃" => "Check CDCl₃",
+                                    _ => "Check reference",
+                                }
+                            } else if solvent {
                                 "Check CDCl₃"
+                            } else if d.settings.shift_ppm != 0. {
+                                "Referenced"
                             } else {
                                 "Reference"
                             },

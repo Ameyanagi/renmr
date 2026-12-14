@@ -718,34 +718,50 @@ impl Workspace {
             }
             Tab::Reference => {
                 let supported = !two && matches!(axis.nucleus.as_str(), "1H" | "13C");
-                if supported {
-                    body = body.push(sub("Solvent for peak lookup")).push(
-                        entry("e.g. CDCl3", &self.solvent_filter).on_input(Msg::SolventFilter),
-                    );
-                    for a in renmr::reference::anchors(
-                        &self.solvent_filter,
-                        &axis.nucleus,
-                        axis.frequency_mhz,
-                        &d.peaks,
-                    ) {
-                        body = body
-                            .push(sub(format!(
-                                "{} {} at {:.4} ppm · check identity before applying {:+.4} ppm.",
-                                if a.from_metadata {
-                                    "Possible"
-                                } else {
-                                    "Pattern suggests"
-                                },
-                                a.solvent,
-                                a.observed,
-                                a.target - a.observed
-                            )))
-                            .push(tool(
-                                Icon::Target,
-                                &format!("Use {} · {:.2} ppm", a.solvent, a.target),
-                                Msg::SolventReference(a.observed, a.target),
-                                false,
-                            ));
+                if let Some(m) = &d.marker {
+                    let applied = d.settings.shift_ppm != 0.;
+                    body = body
+                        .push(title(format!(
+                            "{} · {}",
+                            m.standard,
+                            if applied {
+                                "offset applied"
+                            } else {
+                                "proposal only"
+                            }
+                        )))
+                        .push(detail(
+                            if applied {
+                                "Original line"
+                            } else {
+                                "Observed line"
+                            },
+                            format!("{:.5} ppm", m.observed),
+                        ))
+                        .push(detail("Target", format!("{:.5} ppm", m.target)))
+                        .push(detail(
+                            if applied {
+                                "Applied offset"
+                            } else {
+                                "Proposed offset"
+                            },
+                            format!("{:+.5} ppm", m.target - m.observed),
+                        ))
+                        .push(sub(&m.evidence))
+                        .push(warning(m.reason));
+                    if !applied {
+                        let staged = self.selected == Some(m.observed)
+                            && self.reference.parse().ok() == Some(m.target);
+                        body = body.push(tool(
+                            Icon::Target,
+                            if staged {
+                                "Selected · confirm below"
+                            } else {
+                                "Select for review"
+                            },
+                            Msg::SolventReference(m.observed, m.target),
+                            staged,
+                        ));
                     }
                     body = body.push(hair());
                 }
@@ -781,6 +797,15 @@ impl Workspace {
                         .trim()
                         .parse::<f64>()
                         .is_ok_and(f64::is_finite);
+                if ready
+                    && (d.analysis.is_some()
+                        || d.mixture.is_some()
+                        || d.custom_ranges
+                        || d.adjusted_signals
+                        || d.picks.edited())
+                {
+                    body = body.push(warning("Referencing clears fits, edited picks and custom ranges. Undo restores the analysis."));
+                }
                 if let Some(ppm) = self.selected {
                     body = body.push(detail("Selected position", format!("{ppm:.4} ppm")));
                 }
@@ -800,12 +825,7 @@ impl Workspace {
                             .on_press_maybe(ready.then_some(Msg::SetReference)),
                     );
                 if !d.history.is_empty() {
-                    body = body.push(tool(
-                        Icon::Undo,
-                        "Undo last processing change",
-                        Msg::Undo,
-                        false,
-                    ));
+                    body = body.push(tool(Icon::Undo, "Undo last change", Msg::Undo, false));
                 }
                 if !two
                     && axis.nucleus == "1H"
@@ -817,15 +837,35 @@ impl Workspace {
                 if two {
                     body = body.push(ghost("Adjust both axes in Process", Msg::Tab(Tab::Process)));
                 }
-                if d.analysis.is_some()
-                    || d.mixture.is_some()
-                    || d.custom_ranges && !d.regions.is_empty()
-                {
-                    body = body.push(sub(
-                        "Changing the reference clears the current fit and integrals.",
-                    ));
-                }
                 if supported {
+                    body = body.push(hair()).push(sub("Solvent for peak lookup")).push(
+                        entry("e.g. CDCl3", &self.solvent_filter).on_input(Msg::SolventFilter),
+                    );
+                    for a in renmr::reference::anchors(
+                        &self.solvent_filter,
+                        &axis.nucleus,
+                        axis.frequency_mhz,
+                        &d.peaks,
+                    ) {
+                        body = body
+                            .push(sub(format!(
+                                "{} {} at {:.4} ppm · check identity before applying {:+.4} ppm.",
+                                if a.from_metadata {
+                                    "Possible"
+                                } else {
+                                    "Pattern suggests"
+                                },
+                                a.solvent,
+                                a.observed,
+                                a.target - a.observed
+                            )))
+                            .push(tool(
+                                Icon::Target,
+                                &format!("Use {} · {:.2} ppm", a.solvent, a.target),
+                                Msg::SolventReference(a.observed, a.target),
+                                false,
+                            ));
+                    }
                     let tolerance = crate::work::reference_tolerance(&axis.nucleus);
                     body = body.push(hair()).push(title("Local references"))
                         .push(ghost("Open reference file…", Msg::PickReferenceFile))

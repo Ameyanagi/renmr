@@ -650,6 +650,15 @@ fn text_report(
         )
         .unwrap();
     }
+    if let Some(m) = &d.marker {
+        let state = if d.settings.shift_ppm == 0. {
+            "proposal only, unapplied"
+        } else {
+            "selected, identity unverified"
+        };
+        writeln!(out, "Reference evidence · {} ({state})   Original {:.6} ppm to {:.6} ppm   Offset {:+.6} ppm", m.standard, m.observed, m.target, m.target - m.observed).unwrap();
+        writeln!(out, "  {} {}", m.evidence, m.reason).unwrap();
+    }
     if d.adjusted_signals {
         out.push_str(
             "Signals include edited or retained bounds. Check area ratios against the stated ranges.\n",
@@ -1662,6 +1671,7 @@ mod tests {
             coupled: Default::default(),
             estimated_phase: None,
             review_broadening_hz: None,
+            marker: None,
             history: vec![],
             picks: Default::default(),
             peaks: vec![],
