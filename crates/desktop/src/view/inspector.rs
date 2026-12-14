@@ -266,6 +266,14 @@ impl Workspace {
                                     }
                                 };
                                 items = items.push(sub(note).color(color));
+                                if a.fit.methylene_alternative.is_some() {
+                                    items = items.push(tool(
+                                        Icon::Right,
+                                        "Compare coupling magnitudes",
+                                        Msg::Tab(Tab::Review),
+                                        true,
+                                    ));
+                                }
                                 if let MethyleneReview::Split {
                                     diagnostic_dispersion_deg: Some(angle),
                                     ..
@@ -1232,6 +1240,31 @@ impl Workspace {
             }
             Tab::Review => {
                 if let Some(a) = &d.analysis {
+                    if let Some(alt) = a.fit.methylene_alternative {
+                        let site = |i| crate::simulation::site_label(self, &a.prediction, i);
+                        let cell = |v: String| num(v).width(78).align_x(iced::Right);
+                        items=items.push(title("Compare |J| · Hz"))
+                            .push(sub("Four opposite-sign trials agree on magnitudes. The two vicinal J signs differ in each trial."))
+                            .push(row![sub("Pair").width(Fill),sub("Current").width(78).align_x(iced::Right),sub("Trial").width(78).align_x(iced::Right)].align_y(Center))
+                            .push(hair());
+                        for (edge, value) in a.fit.system.couplings.iter().zip(alt.magnitude_hz) {
+                            items = items.push(
+                                row![
+                                    txt(format!("{}–{}", site(edge.a), site(edge.b)), 13., INK)
+                                        .width(Fill),
+                                    cell(format!("{:.2}", edge.hz.abs())),
+                                    cell(format!("{value:.2}")).color(BLUE)
+                                ]
+                                .align_y(Center),
+                            );
+                        }
+                        items=items.push(hair())
+                            .push(pair("Trial linewidth", format!("{:.2} Hz", alt.linewidth_hz)))
+                            .push(pair("Largest spread", if alt.max_spread_hz<0.01 {"<0.01 Hz".into()} else {format!("{:.2} Hz",alt.max_spread_hz)}))
+                            .push(sub("Trial shows one local refit. Spread is the largest range across the four trials. Shared bias can remain."))
+                            .push(sub("Signs unresolved · plot and fitted values unchanged.").color(WARN))
+                            .push(hair());
+                    }
                     items=items.push(title(if a.local_error.is_some(){a.local_title()}else if a.conflict(){"Poor match"}else if a.unresolved_protons(){"Check ¹H overlap"}else{"Provisional assignments"}))
                        .push(sub("Lower residual means closer agreement. No universal threshold establishes a structure."))
                        .push(sub("Local residual compares residual and measured L2 norms within ±20 Hz. Overlap, phase and line shape can all increase it. The fit does not establish identity."))

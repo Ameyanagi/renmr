@@ -92,13 +92,18 @@ def trial(rng, index, directory, binary, signs=False, keep=None, phase=0.0):
         if fit["mode"] != "whole" or sum(s["count"] for s in sites) != 12:
             raise ValueError("Unexpected model for PGMEA")
         split = [s["count"] for s in sites] == [3, 1, 1, 1, 3, 3]
-        df = dj = ""
+        df = dj = alt_error = ""
         if split and distinct:
             df = field * max(abs(s["fit_ppm"] - x) for s, x in zip(sites, (me, ch, a, b, ome, ac)))
             index_by_id = {s["site"]: i for i, s in enumerate(sites)}
             fitted = {tuple(sorted(index_by_id[i] for i in j["sites"])): j["j_hz"]
                       for j in fit["couplings"]}
             truth = {(0, 1): jm, (1, 2): ax, (1, 3): bx, (2, 3): gem}
+            comparison = (fit.get("methylene") or {}).get("magnitude_comparison")
+            if comparison:
+                alternate = {tuple(sorted(index_by_id[i] for i in pair["sites"])): pair["alternative_abs_hz"]
+                             for pair in comparison["pairs"]}
+                alt_error = max(abs(alternate[k] - abs(v)) for k, v in truth.items())
             # Relative sign changes can bias even the magnitudes.
             if signs:
                 dj = max(abs(abs(fitted[k]) - abs(v)) for k, v in truth.items())
@@ -106,7 +111,7 @@ def trial(rng, index, directory, binary, signs=False, keep=None, phase=0.0):
                 dj = max(abs(fitted[k] - v) for k, v in truth.items())
         yield (index, case, smiles, field, sep, width, int(split), fit["full_error"], df, dj,
                (fit.get("methylene") or {}).get("relative_sign_check", ""),
-               (fit.get("methylene") or {}).get("diagnostic_dispersion_deg"))
+               (fit.get("methylene") or {}).get("diagnostic_dispersion_deg"), alt_error)
 
 
 def main():
@@ -131,7 +136,7 @@ def main():
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("index", "case", "smiles", "field_mhz", "gap_hz", "width_hz", "split",
                      "residual", "max_shift_error_hz", "max_abs_j_error_hz" if args.signs else "max_j_error_hz",
-                     "relative_sign_check", "diagnostic_dispersion_deg"))
+                     "relative_sign_check", "diagnostic_dispersion_deg", "alternative_max_abs_j_error_hz"))
     with TemporaryDirectory() as tmp:
         for i in range(args.count):
             writer.writerows(trial(rng, i, Path(tmp), args.binary.resolve(), args.signs, args.keep, args.phase))

@@ -87,6 +87,22 @@ To regenerate paired sign trials with uniform dispersion, append `--phase 2` to 
 
 In this isotropic homonuclear model, reversing every J and flipping all spin projections takes the Hamiltonian to its negative. The reversed transitions have the same frequencies and intensities. A comparison can therefore probe some **relative** signs, while absolute signs require independent evidence. [Bax and Freeman (1981)](https://doi.org/10.1016/0022-2364(81)90113-X) discuss relative signs and describe a separate 2D experiment.
 
+#### Compare coupling magnitudes
+
+Open **Compare coupling magnitudes** in the fit inspector when ReNMR offers it. Read across a pair in the table. **Current** uses the displayed fit. **Trial** uses the best local refit among four sign patterns. The overlay, assignment and signed values stay unchanged. The analysis export includes the same comparison.
+
+[![Synthetic PGMEA. The fitted C2–C3b coupling magnitude is 3.42 Hz. The trial gives 4.86 Hz.](images/compare-magnitude.png)](images/compare-magnitude.png)
+
+This example starts with a drawing and a simulated trace. The generator used 4.86 Hz for that pair. The largest spread (0.07 Hz) is the largest within-pair range across the four refits. It measures sensitivity to these sign choices. All trials can share a bias.
+
+The comparison requires all four opposite-vicinal-sign profiles to meet the residual checks and all four same-sign profiles to fail. Each trial must keep the two methylene sites resolved and in order, sample the linewidth with at least four intervals and avoid coupling limits. Shift differences between trials, differences from the original linewidth and within-pair magnitude spreads must stay within one quarter of the fitted linewidth. At least one magnitude must change by that much. A missing comparison leaves the original warnings in force. Absolute signs remain undetermined.
+
+To reproduce the figure, use the build above, then open `trace-0000-one_vicinal_flipped.dx` and paste `CC(COC)OC(=O)C`. The JSON file contains the generator values for checking after fitting.
+
+```sh
+python3 scripts/check-methylenes.py target/release/examples/find_fragment --signs --seed 1441823 --count 1 --phase 2 --keep target/inspect-alt
+```
+
 An explicitly bonded Ru atom can supply ligand connectivity in ReShiki, V2000 or bracketed SMILES. Ru contributes no predicted shifts or couplings. Inspect hydrogen counts when coordination is drawn differently from ordinary single bonds. When a single supported ligand network is present, ReNMR searches it directly and excludes uncoupled parent sites. The search does not model Ru–H signals or simulate the full metal complex.
 
 The local search considers up to 24 multiplet envelopes. It combines splitting patterns, intensities, approximate areas per proton and broad structural shift predictions to shortlist up to 20 placements. One envelope may contain two sites. First-order spacings propose starting magnitudes. Differential evolution scores exact spin-Hamiltonian transitions on a reduced grid with decreasing broadening. It tests alternative placements of the splittings, restarts candidates and refines up to four finalists at full resolution. A broad J prior helps distinguish similar placements. The search assumes negative geminal and positive intercarbon couplings. It cannot resolve all sign combinations, especially for weak coupling, alkenes and small rings.

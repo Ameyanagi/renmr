@@ -152,3 +152,30 @@ fn phase_is_a_diagnostic_nuisance_and_does_not_replace_the_fit() {
         );
     }
 }
+
+#[test]
+fn alternate_magnitudes_are_separate_from_the_assumed_sign_fit() {
+    for js in [[6.3, -3.8, 6.8, -11.1], [6.3, 3.8, -6.8, -11.1]] {
+        let fit = assign(spectrum(js));
+        assert!(sign_warning(&fit));
+        let trial = fit.methylene_alternative.expect("agreeing sign trials");
+        assert!(trial.max_spread_hz <= 0.25 * fit.system.linewidth_hz);
+        assert!(fit.system.couplings[1].hz >= 0. && fit.system.couplings[2].hz >= 0.);
+        assert!(fit.system.couplings[3].hz < 0.);
+        for (&value, expected) in trial.magnitude_hz.iter().zip(js) {
+            assert!((value - expected.abs()).abs() < 0.2, "{trial:?}");
+        }
+    }
+}
+
+#[test]
+fn no_alternative_for_nominal_or_coarsely_sampled_data() {
+    let nominal = assign(spectrum([6.3, 3.8, 6.8, -11.1]));
+    assert!(nominal.methylene_alternative.is_none());
+    let (ppm, y) = spectrum([6.3, -3.8, 6.8, -11.1]);
+    let coarse = assign((
+        ppm.into_iter().step_by(8).collect(),
+        y.into_iter().step_by(8).collect(),
+    ));
+    assert!(coarse.methylene_alternative.is_none());
+}

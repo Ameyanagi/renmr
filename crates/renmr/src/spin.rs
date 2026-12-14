@@ -95,6 +95,18 @@ pub enum MethyleneReview {
     },
 }
 
+/// Separate local refit for review only. The reported system is unchanged.
+/// Agreement of the four sign patterns cannot determine absolute signs.
+#[derive(Clone, Copy, Debug)]
+pub struct MethyleneAlternative {
+    /// Magnitudes of the best competing profile in Fit::system.couplings order.
+    pub magnitude_hz: [f64; 4],
+    /// Largest within-edge magnitude range across those four profiles.
+    pub max_spread_hz: f64,
+    /// Common fitted FWHM in that profile.
+    pub linewidth_hz: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Fit {
     /// The starting system passed to the optimizer, before any internal restarts.
@@ -111,6 +123,8 @@ pub struct Fit {
     pub satellite_signal: Vec<f64>,
     pub local_review: Option<LocalReview>,
     pub methylene: Option<MethyleneReview>,
+    /// A sign-sensitive split can admit concordant alternative magnitudes.
+    pub methylene_alternative: Option<MethyleneAlternative>,
     /// Measured minus simulated, including unassigned peaks.
     pub residual: Vec<f64>,
     pub scale: f64,
@@ -1241,6 +1255,7 @@ fn fit_trace(
         lines,
         local_review,
         methylene: None,
+        methylene_alternative: None,
         satellites,
         satellite_signal,
         system,

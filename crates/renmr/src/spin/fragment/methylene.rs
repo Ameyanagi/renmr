@@ -5,7 +5,8 @@ use super::{
     regions,
 };
 use crate::spin::{
-    FitModel, Line, MethyleneReview, RelativeSigns, fit_trace, limited_resolution, validate,
+    FitModel, Line, MethyleneAlternative, MethyleneReview, RelativeSigns, fit_trace,
+    limited_resolution, validate,
 };
 
 struct Candidate {
@@ -61,11 +62,13 @@ pub(super) fn try_split(
         ));
         return Ok(None);
     }
-    let (relative_signs, diagnostic_dispersion_deg) = if sensitive || best.local_residual {
-        (RelativeSigns::Skipped, None)
-    } else {
-        check_signs(&best.fit, ppm, measured, mhz, cancelled)?
-    };
+    let (relative_signs, diagnostic_dispersion_deg, alternative) =
+        if sensitive || best.local_residual {
+            (RelativeSigns::Skipped, None, None)
+        } else {
+            check_signs(&best.fit, ppm, measured, mhz, cancelled)?
+        };
+    best.fit.methylene_alternative = alternative;
     best.fit.methylene = Some(MethyleneReview::Split {
         pooled_error: pooled.relative_error,
         sensitive_to_singlet: sensitive,
@@ -496,7 +499,7 @@ fn check_signs(
     measured: &[f64],
     mhz: f64,
     cancelled: &impl Fn() -> bool,
-) -> Result<(RelativeSigns, Option<f64>)> {
+) -> Result<(RelativeSigns, Option<f64>, Option<MethyleneAlternative>)> {
     use crate::spin::{LOCAL_WINDOW_HZ, Trace, local_windows, loss};
     let sys = &fit.system;
     let width = sys.linewidth_hz;
@@ -508,10 +511,10 @@ fn check_signs(
     let methyl = 1 - ax;
     // Keep the joint refinement within twelve free coordinates.
     if sys.couplings[methyl].hz <= 0. || sys.couplings[methyl].hz > 14. || sys.spins.len() > 7 {
-        return Ok((RelativeSigns::Skipped, None));
+        return Ok((RelativeSigns::Skipped, None, None));
     }
     let Ok(windows) = local_windows(sys, ppm, mhz) else {
-        return Ok((RelativeSigns::Skipped, None));
+        return Ok((RelativeSigns::Skipped, None, None));
     };
     let peak = measured.iter().copied().fold(0.0, f64::max);
     // Residual MAD about zero on the original trace. Bound the noise
@@ -538,7 +541,7 @@ fn check_signs(
         bands[band].push(i);
     }
     if bands.iter().any(|band| band.len() < 8) {
-        return Ok((RelativeSigns::Skipped, None));
+        return Ok((RelativeSigns::Skipped, None, None));
     }
     let data: Vec<_> = measured.iter().map(|y| y / peak).collect();
     let blank = windows
@@ -560,9 +563,9 @@ fn check_signs(
         model: vec![0.; ppm.len()],
         evaluations: 0,
     };
-    let (original, _) = profiles(&mut trace, &bands, ax, noise, cancelled)?;
+    let (original, _, alternative) = profiles(&mut trace, &bands, ax, noise, cancelled)?;
     if original != RelativeSigns::PoorProfiles {
-        return Ok((original, None));
+        return Ok((original, None, alternative));
     }
 
     // Rescue only all-poor profiles. Fit one small dispersion coefficient to
@@ -601,17 +604,17 @@ fn check_signs(
         count += 1.;
     }
     if gg <= 0. || rr <= count * (1.5 * noise).powi(2) {
-        return Ok((original, None));
+        return Ok((original, None, alternative));
     }
     let power = dd - dg * dg / gg;
     let projection = dr - dg * gr / gg;
     if power <= 0. || projection.abs() <= 5. * noise * power.sqrt() {
-        return Ok((original, None));
+        return Ok((original, None, alternative));
     }
     let tangent = projection / power;
     let degrees = tangent.atan().to_degrees();
     if degrees.abs() > 5. {
-        return Ok((original, None));
+        return Ok((original, None, alternative));
     }
     // A small phase term shifts an absorption-only Lorentzian center by
     // approximately halfwidth × tan(phase). Evaluate the nuisance shape
@@ -619,11 +622,11 @@ fn check_signs(
     for i in trace.windows.iter().cloned().flatten() {
         trace.data[i] -= tangent * components(i, half * tangent).0;
     }
-    let (adjusted, stable) = profiles(&mut trace, &bands, ax, noise, cancelled)?;
+    let (adjusted, stable, alternative) = profiles(&mut trace, &bands, ax, noise, cancelled)?;
     if adjusted == RelativeSigns::Sensitive || adjusted == RelativeSigns::NoPreference && stable {
-        return Ok((adjusted, Some(degrees)));
+        return Ok((adjusted, Some(degrees), alternative));
     }
-    Ok((original, None))
+    Ok((original, None, alternative))
 }
 
 fn profiles(
@@ -632,7 +635,7 @@ fn profiles(
     ax: usize,
     noise: f64,
     cancelled: &impl Fn() -> bool,
-) -> Result<(RelativeSigns, bool)> {
+) -> Result<(RelativeSigns, bool, Option<MethyleneAlternative>)> {
     use crate::spin::{Coordinate, Parameter};
     let sys = trace.prior;
     let width = sys.linewidth_hz;
@@ -643,6 +646,7 @@ fn profiles(
     // absorption spectrum. Every relative pattern, including the original,
     // gets the same free parameters, bounds, samples, and local starting point.
     let mut profile = [[0.; 3]; 8];
+    let mut trials = Vec::with_capacity(8);
     for (mask, errors) in profile.iter_mut().enumerate() {
         let mut trial = sys.clone();
         let mut coord = |parameter, center, radius| {
@@ -677,6 +681,7 @@ fn profiles(
                 .all(|(j, k)| (j.hz - k.hz).abs() <= 0.25 * width);
         }
         let (_, scale) = trace.evaluate(&trial)?;
+        trials.push(trial);
         trace.coordinates.clear();
         *errors = bands.each_ref().map(|band| {
             band.iter()
@@ -691,18 +696,102 @@ fn profiles(
     // residual RMS within 1.5 noise SD in each region, including controls.
     // These are review cutoffs, not a significance test.
     let base = profile[0][0] + profile[0][1];
-    let plausible = |errors: &[f64; 3]| errors.iter().all(|&v| v <= 1.5_f64.powi(2));
     if profile[1..].iter().any(|alt| {
         let combined = alt[0] + alt[1];
         plausible(alt) && 1.5 * combined < base && base - combined > 1.
     }) {
-        Ok((RelativeSigns::Sensitive, false))
+        Ok((
+            RelativeSigns::Sensitive,
+            false,
+            alternative(sys, &trials, &profile, mhz, trace.grid.hz),
+        ))
     } else if profile.iter().any(plausible) {
         Ok((
             RelativeSigns::NoPreference,
             stable && plausible(&profile[0]),
+            None,
         ))
     } else {
-        Ok((RelativeSigns::PoorProfiles, false))
+        Ok((RelativeSigns::PoorProfiles, false, None))
     }
+}
+
+/// Require agreement of both assignments of the opposing vicinal signs
+/// and both geminal signs. A low error on one profile can be a local minimum.
+fn alternative(
+    sys: &System,
+    trials: &[System],
+    profile: &[[f64; 3]; 8],
+    mhz: f64,
+    bin: f64,
+) -> Option<MethyleneAlternative> {
+    let opposing = [1, 2, 5, 6];
+    for (mask, errors) in profile.iter().enumerate() {
+        if plausible(errors) != opposing.contains(&mask) {
+            return None;
+        }
+    }
+    let score = |k: usize| profile[k][0] + profile[k][1];
+    let winner = opposing
+        .into_iter()
+        .min_by(|&i, &j| score(i).total_cmp(&score(j)))?;
+    let best = &trials[winner];
+    let width = sys.linewidth_hz;
+    let tolerance = 0.25 * width;
+    let pair = &sys.couplings[3];
+    let gap = |s: &System| (s.spins[pair.a].ppm - s.spins[pair.b].ppm) * mhz;
+    let mut spread: f64 = 0.;
+    for i in opposing {
+        let s = &trials[i];
+        let w = s.linewidth_hz;
+        let gem = s.couplings[3].hz.abs();
+        // Require sampled, resolved alternatives with the original label order.
+        if w < 4. * bin
+            || (w - width).abs() > tolerance
+            || gap(s) * gap(sys) <= 0.
+            || gap(s).hypot(gem) - gem < w
+            || s.couplings.iter().enumerate().any(|(i, j)| {
+                let (lo, hi) = if i == 3 { (5., 18.) } else { (0., 14.) };
+                j.hz.abs() < (lo + bin).max(w * 0.5) || j.hz.abs() > hi - bin
+            })
+        {
+            return None;
+        }
+        for j in opposing {
+            if j >= i {
+                continue;
+            }
+            let t = &trials[j];
+            if s.spins
+                .iter()
+                .zip(&t.spins)
+                .any(|(x, y)| (x.ppm - y.ppm).abs() * mhz > tolerance)
+            {
+                return None;
+            }
+            for (u, v) in s.couplings.iter().zip(&t.couplings) {
+                spread = spread.max((u.hz.abs() - v.hz.abs()).abs());
+            }
+        }
+    }
+    // Suppress small differences. A spread is a sensitivity measure, not a confidence interval.
+    let magnitude_hz = std::array::from_fn(|i| best.couplings[i].hz.abs());
+    if spread > tolerance
+        || sys
+            .couplings
+            .iter()
+            .zip(magnitude_hz)
+            .all(|(j, m)| (j.hz.abs() - m).abs() < tolerance)
+    {
+        return None;
+    }
+    Some(MethyleneAlternative {
+        magnitude_hz,
+        max_spread_hz: spread,
+        linewidth_hz: best.linewidth_hz,
+    })
+}
+
+fn plausible(errors: &[f64; 3]) -> bool {
+    errors.iter().all(|&v| v <= 1.5_f64.powi(2))
 }
