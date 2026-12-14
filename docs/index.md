@@ -16,6 +16,10 @@ In this example, the tail still contains signal. Check for ripples either side o
 
 In **Experiments**, include only recordings from the same sample. A raw acquisition and its vendor-processed spectrum represent the same measurement. Keep just one as evidence. Changing the included set clears current structure fits.
 
+With **Find by formula**, compare candidates using the same selected experiments. If even the leader has conflicting evidence, check which spectra control its lead. For example, *Ambiguous without HSQC* means the best candidate changes or the lead falls below 0.05 when HSQC is omitted. ReNMR tests each omission against the full candidate pool, including structures outside the 100 displayed. The reported order and scores still use all selected experiments. These scores are heuristic.
+
+For a secondary alkyl ester, the proton on R₂CH–O–C(=O) starts near 4.9 ppm. The starting values for methyl and primary alkyl esters are 3.75 and 4.1 ppm. These are approximate priors. Compare the methine signals in the [supplementary spectra from Britton, Dalziel and Raston](https://doi.org/10.1039/C4RA11777H), entries 10–12.
+
 The example already has a structure. When using your own data, paste a drawing or SMILES under **Structure**, or open the analysis from [ReShiki](reshiki.md). You can inspect peaks and integrals without a candidate.
 
 ## 3. Fit the proton spectrum

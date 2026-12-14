@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn secondary_ester_methines_are_distinct_from_ester_methylenes_and_ethers() {
+    let shift = |smiles: &str, parent| {
+        let p = parse(smiles).unwrap().predict("1H").unwrap();
+        p.system.spins[p.spin_for_atom(parent).unwrap()].ppm
+    };
+    for s in ["CC(C)OC(=O)C", "CC(CC)OC(=O)CC", "CC([H])(C)OC(=O)C"] {
+        assert!((4.7..=5.1).contains(&shift(s, 2)), "{s}");
+    }
+    assert_eq!(shift("COC(=O)C", 1), 3.75);
+    assert_eq!(shift("CCOC(=O)C", 2), 4.1);
+    assert_eq!(shift("CC(C)OC", 2), 3.65);
+    assert_eq!(shift("CC(C)O", 2), 3.65);
+}
+
+#[test]
 fn fixture_preserves_hydrogen_assignments_and_uses_geometry() {
     let m = parse(include_str!(
         "../../../../fixtures/bmse000944/bmse000944.mol"

@@ -113,6 +113,25 @@ fn positional_isomer_ranking_and_conflicts() {
 }
 
 #[test]
+fn conflict_and_a_lead_depending_on_one_spectrum_require_review() {
+    let proton = spectrum("1H", &["1H"], &[(1.25, 0.), (3.65, 0.), (4., 0.)]);
+    let conflicting = spectrum("13C", &["13C"], &[(210., 0.)]);
+    let r = rank(&["CCO", "COC"], &[&proton, &conflicting]).unwrap();
+    assert!(r.candidates[0].poor_match);
+    assert!(r.candidates[0].score - r.candidates[1].score > 0.05);
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("Ambiguous without ¹H"))
+    );
+    assert!(!r.warnings.iter().any(|w| w.contains("Ambiguous ranking")));
+    let carbon = spectrum("13C", &["13C"], &[(14., 0.), (62., 0.)]);
+    let r = rank(&["CCO", "COC"], &[&proton, &carbon]).unwrap();
+    assert!(!r.candidates[0].poor_match);
+    assert!(!r.warnings.iter().any(|w| w.contains("Ambiguous")));
+}
+
+#[test]
 fn unresolved_adjacent_protons_need_both_wings_and_area_evidence() {
     let axis = Axis {
         nucleus: "1H".into(),

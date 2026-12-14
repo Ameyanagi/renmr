@@ -61,6 +61,8 @@ struct Observations {
 const LINE_FRACTION: f64 = 0.04;
 const PROTON_WINDOW_HZ: f64 = 18.;
 
+const CLOSE_GAP: f64 = 0.05;
+
 fn observe(s: &Dataset) -> Result<Observations> {
     if !s.processed {
         return Err("Process the spectrum before testing structures".into());
@@ -537,10 +539,26 @@ fn screen<'a>(
         warnings.push("No informative spectra. Candidates are unranked".into());
     }
     let mut candidates = vec![];
+    // One pair of leaders for each leave-one-spectrum-out comparison.
+    // Keep them across the entire search, including structures outside
+    // the display limit. Candidate order and the full scores never change.
+    let n = obs.iter().filter(|o| !o.peaks.is_empty()).count();
+    let mut alternatives = vec![[(f64::NEG_INFINITY, ""); 2]; n];
     let mut examined = 0;
     for structure in structures {
         let candidate = evaluate(structure, &obs)?;
         examined += 1;
+        if n > 1 {
+            for (leaders, e) in alternatives.iter_mut().zip(&candidate.evidence) {
+                let reduced = candidate.score * n as f64 - e.score;
+                if reduced > leaders[0].0 {
+                    leaders[1] = leaders[0];
+                    leaders[0] = (reduced, structure);
+                } else if reduced > leaders[1].0 {
+                    leaders[1] = (reduced, structure);
+                }
+            }
+        }
         let pos = candidates.partition_point(|c: &Candidate| c.score >= candidate.score);
         if pos < limit {
             candidates.insert(pos, candidate);
@@ -554,9 +572,36 @@ fn screen<'a>(
         }
         if candidates
             .get(1)
-            .is_some_and(|second| first.score - second.score < 0.05)
+            .is_some_and(|second| first.score - second.score < CLOSE_GAP)
         {
             warnings.push("Ambiguous ranking. Leading structures have similar support".into());
+        } else if first.poor_match && n > 1 {
+            // Flag a fragile lead even when the full gap clears the cutoff.
+            for (e, leaders) in first.evidence.iter().zip(alternatives) {
+                let runner = if leaders[0].1 == first.smiles {
+                    leaders[1].0
+                } else {
+                    leaders[0].0
+                };
+                let gap = (first.score * n as f64 - e.score - runner) / (n - 1) as f64;
+                if gap < CLOSE_GAP {
+                    let name = match e.experiment {
+                        Experiment::Proton => "¹H",
+                        Experiment::Carbon => "¹³C",
+                        Experiment::Hsqc => "HSQC",
+                        Experiment::Cosy => "COSY",
+                        Experiment::Hmbc => "HMBC",
+                    };
+                    let effect = if gap < 0. {
+                        format!("another structure leads by {:.3}", -gap)
+                    } else {
+                        format!("the lead falls to {gap:.3} (below {CLOSE_GAP})")
+                    };
+                    warnings.push(format!(
+                        "Ambiguous without {name}. When this spectrum is omitted, {effect}."
+                    ));
+                }
+            }
         }
     }
     if examined > limit {

@@ -184,7 +184,22 @@ impl Molecule {
                 self.atoms[j].element == "O" && g[j].iter().any(|&(k, _)| k != i && carbonyl(k))
             });
             let h = if ester {
-                if heavy == 1 { 3.75 } else { 4.1 }
+                // R₂CH–O–C(=O) is further downfield than RCH₂–O–C(=O).
+                // Compare the sec-butyl esters in DOI 10.1039/C4RA11777H, ESI.
+                let secondary = heavy == 3
+                    && atom.charge == 0
+                    && g[i]
+                        .iter()
+                        .filter(|&&(j, o)| self.atoms[j].element == "C" && o == 1)
+                        .count()
+                        == 2;
+                if secondary {
+                    4.9
+                } else if heavy == 1 {
+                    3.75
+                } else {
+                    4.1
+                }
             } else if heavy == 1 {
                 3.4
             } else {
