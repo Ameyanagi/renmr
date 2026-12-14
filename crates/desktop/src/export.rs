@@ -761,7 +761,20 @@ fn text_report(
         out.push_str("No signal reference selected · area ratios unavailable\n");
     }
     if let Some((measured, model)) = d.matched_h() {
-        writeln!(out,"Matched windows only   {measured:.2} relative H / {model} model H · includes the reference if matched. Check overlap and relaxation.").unwrap();
+        writeln!(out,"Matched windows excluding the reference   {measured:.2} relative H / {model} model H. Check overlap and relaxation.").unwrap();
+    }
+    if d.analysis.is_some()
+        && !d.area_calibrated()
+        && let Err(why) = d.suggested_count()
+    {
+        writeln!(out, "Model calibration withheld · {why}").unwrap();
+    }
+    if let Some(g) = reference
+        && groups
+            .iter()
+            .any(|m| d.area_reading(m, reference).discrepancy && m.ppm != g.ppm)
+    {
+        writeln!(out,"Review both sides of each area mismatch, including the reference at {:.5} ppm. The area ratio alone cannot identify the affected window.", g.ppm).unwrap();
     }
     if let Some(g) = reference.filter(|g| g.additional_lines > 0) {
         writeln!(out,"Reference includes {} additional picked line(s) outside the main pattern. Check for overlap before interpreting areas.",g.additional_lines).unwrap();
@@ -791,6 +804,12 @@ fn text_report(
                 Some(ratio) => format!("Area ratio differs by >15% from model ratio {ratio:.2} · check reference, overlap or relaxation"),
                 None => "Differs by >15% from model H · check normalization, overlap or relaxation".into()
             });
+            }
+            if m.additional_lines > 0 {
+                notes.push(format!(
+                    "{} extra outside main pattern · check overlap before using J or area",
+                    m.additional_lines
+                ));
             }
             if reading.combined {
                 notes.push("Combined window · model H sums several fitted sites".into());
@@ -1240,6 +1259,7 @@ mod tests {
         assert!(report.contains(&format!("{relative:.2}\t2\tDiffers by >15%")));
         assert!(report.contains("Combined window · model H sums several fitted sites"));
         let mut combined = quartet.clone();
+        assert!(report.contains("Review both sides of each area mismatch"));
         d.area_units = 1;
         d.area_basis = crate::work::AreaBasis::Ratio;
         let reference = d.area_group().unwrap();
@@ -1258,6 +1278,24 @@ mod tests {
             .fit
             .support[b] = 0.1;
         assert_eq!(d.model_h(quartet), None);
+
+        // Isolate a 3H anchor and the other 3H singlet with a deliberately
+        // different measured area. Include only the latter in the audit.
+        let mut anchor = d.group(1.29).unwrap().clone();
+        let mut other = d.group(2.28).unwrap().clone();
+        anchor.area = 10.;
+        other.area = 8.;
+        d.area_reference = Some(anchor.ppm);
+        d.area_units = 3;
+        d.area_basis = crate::work::AreaBasis::Manual(anchor.area);
+        other.additional_lines = 2;
+        d.groups = vec![other, anchor];
+        assert_eq!(d.matched_h(), Some((2.4, 3)));
+        let report = String::from_utf8(encode(d, true, &w.source, None).1).unwrap();
+        assert!(report.contains("2 extra outside main pattern"));
+        assert!(report.contains("excluding the reference   2.40 relative H / 3 model H"));
+        d.groups.remove(0);
+        assert_eq!(d.matched_h(), None);
     }
 
     #[test]
@@ -1385,7 +1423,7 @@ mod tests {
         // A count applied from a proposed fit has a traceable origin.
         let g = w.docs[0].group(2.28).unwrap().ppm;
         let _ = w.update(Msg::Normalize(g));
-        assert_eq!(w.docs[0].suggested_count(), Some(3));
+        assert_eq!(w.docs[0].suggested_count(), Ok(3));
         use crate::{
             Sheet,
             plot::{Action, Tool},
@@ -1400,9 +1438,9 @@ mod tests {
         let _ = w.update(Msg::Sheet(Sheet::Signals));
         let model = String::from_utf8(workspace_report(&w).1).unwrap();
         assert!(model.contains("count adopted from proposed model"));
-        assert!(model.contains("Matched windows only"));
+        assert!(model.contains("Matched windows excluding the reference"));
         assert!(model.contains("ppm = 3 H"));
-        assert!(w.docs[0].suggested_count().is_none());
+        assert!(w.docs[0].suggested_count().is_err());
         let _ = w.update(Msg::Restore);
         assert!(!w.docs[0].area_calibrated());
         let _ = w.update(Msg::Restore);

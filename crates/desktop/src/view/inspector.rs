@@ -393,7 +393,7 @@ impl Workspace {
                                 );
                             }
                             if let Some(g) = d.area_group() {
-                                if let Some(n) = d.suggested_count() {
+                                if let Ok(n) = d.suggested_count() {
                                     items = items.push(hint(button(txt(format!("Use model count · {:.3} ppm = {n} H",g.ppm),13.,BLUE).font(MED)).style(flat(false)).on_press(Msg::UseModelCount).padding([3,0]),
                                         "Use this proposed count only if you recognize the reference. This assumption will set the scale for all signal areas."));
                                 } else {
@@ -401,52 +401,49 @@ impl Workspace {
                                         .groups
                                         .iter()
                                         .filter(|m| d.area_reading(m, Some(g)).discrepancy);
-                                    let (label, color, target) = if let Some(first) = issues.next()
-                                    {
+                                    if let Some(first) = issues.next() {
                                         let count = 1 + issues.count();
-                                        let noun = if count == 1 {
-                                            "discrepancy"
-                                        } else {
-                                            "discrepancies"
-                                        };
-                                        let metric = if d.area_calibrated() {
-                                            "H-count"
-                                        } else {
-                                            "ratio"
-                                        };
-                                        (
-                                            format!(
-                                                "{count} {metric} {noun} · inspect {:.3} ppm ›",
-                                                first.ppm
-                                            ),
-                                            WARN,
-                                            first.ppm,
-                                        )
-                                    } else if !d.area_calibrated() {
-                                        (
-                                            format!(
-                                                "Set H count for {:.3} ppm in Signals ›",
-                                                g.ppm
-                                            ),
-                                            BLUE,
-                                            g.ppm,
-                                        )
+                                        let kind = if d.area_calibrated() { "H" } else { "ratio" };
+                                        let noun =
+                                            if count == 1 { "mismatch" } else { "mismatches" };
+                                        let mut links = row![
+                                            txt(format!("{count} {kind} {noun}"), 12., WARN),
+                                            button(txt(format!("{:.3} ›", first.ppm), 12., BLUE))
+                                                .on_press(Msg::ReviewArea(first.ppm))
+                                                .style(flat(false))
+                                                .padding([1, 0]),
+                                        ]
+                                        .spacing(8)
+                                        .align_y(Center);
+                                        if first.ppm != g.ppm {
+                                            links = links.push(
+                                                button(txt(
+                                                    format!("Ref {:.3} ›", g.ppm),
+                                                    12.,
+                                                    BLUE,
+                                                ))
+                                                .on_press(Msg::ReviewArea(g.ppm))
+                                                .style(flat(false))
+                                                .padding([1, 0]),
+                                            );
+                                        }
+                                        items = items.push(links);
                                     } else {
-                                        (
+                                        let label = if d.area_calibrated() {
                                             format!(
                                                 "H reference · {:.3} ppm = {} H ›",
                                                 g.ppm, d.area_units
-                                            ),
-                                            BLUE,
-                                            g.ppm,
-                                        )
-                                    };
-                                    items = items.push(
-                                        button(txt(label, 12., color))
-                                            .on_press(Msg::ReviewArea(target))
-                                            .style(flat(false))
-                                            .padding([1, 0]),
-                                    );
+                                            )
+                                        } else {
+                                            format!("Set H count for {:.3} ppm in Signals ›", g.ppm)
+                                        };
+                                        items = items.push(
+                                            button(txt(label, 12., BLUE))
+                                                .on_press(Msg::ReviewArea(g.ppm))
+                                                .style(flat(false))
+                                                .padding([1, 0]),
+                                        );
+                                    }
                                 }
                             }
                             let unresolved: Vec<_> = d
@@ -838,10 +835,18 @@ impl Workspace {
                                 &format!("{} center", pattern(&g.label)),
                                 format!("{} ppm", shift(g.ppm)),
                             ));
-                            if g.additional_lines > 0 {
-                                items = items
-                                    .push(sub("Extra lines in this range. Check for overlap."));
-                            }
+                        }
+                        if matches!(self.sheet, Sheet::Signals | Sheet::Peaks)
+                            && let Some(g) = group
+                            && g.additional_lines > 0
+                        {
+                            items = items.push(
+                                sub(format!(
+                                    "{} extra in this group · check overlap",
+                                    g.additional_lines
+                                ))
+                                .color(WARN),
+                            );
                         }
                         if self.sheet == Sheet::Signals
                             && let Some(g) = group

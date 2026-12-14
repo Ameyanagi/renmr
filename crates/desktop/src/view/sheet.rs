@@ -324,6 +324,13 @@ impl Workspace {
         let mut waveform = one;
         let mut pinned = false;
         let right_from = 1;
+        // The plot can select a fitted position or an individual line.
+        // Keep the original coordinate for Peaks and the inspector.
+        let focus = if self.sheet == Signals && !d.groups.is_empty() {
+            self.focus().and_then(|p| d.group(p)).map(|g| g.ppm)
+        } else {
+            self.focus()
+        };
         let mut record =
             |p: f64, id: Option<u64>, content: Row<'a, Msg>, lock: Option<(usize, bool)>| {
                 let msg = if self.sheet == Residual {
@@ -338,7 +345,7 @@ impl Workspace {
                 } else if let Some(id) = id {
                     self.focused_atom() == Some(id)
                 } else {
-                    self.focus().is_some_and(|x| (p - x).abs() < 0.0005)
+                    focus.is_some_and(|x| (p - x).abs() < 0.0005)
                 };
                 let body = button(content.align_y(Center).spacing(14).height(28))
                     .style(flat(active))
@@ -634,16 +641,15 @@ impl Workspace {
                         if w > 795. {
                             controls = controls.push(gap());
                             if let Some((value, count)) = d.matched_h() {
-                                controls = controls.push(hint(sub(format!("Matched · {value:.2} / {count} H")),
-                                    "Sum over windows with supported model sites. It includes the reference when matched. An asterisk marks a difference above 15%."));
-                            } else if let Some(n) = d.suggested_count() {
-                                controls = controls.push(ghost(
-                                    format!("Use model count · {n} H"),
-                                    Msg::UseModelCount,
-                                ));
+                                controls = controls.push(hint(sub(format!("Excl. ref · {value:.2} / {count} H")),
+                                    "Supported model windows excluding the calibration signal. An asterisk marks a difference above 15%."));
                             } else if !d.area_calibrated() {
-                                controls =
-                                    controls.push(sub("Set a known H count for this signal"));
+                                controls=match d.suggested_count(){
+                                    Ok(n)=>controls.push(ghost(format!("Use model count · {n} H"),Msg::UseModelCount)),
+                                    Err(why) if d.analysis.is_some()=>controls.push(hint(sub(why).color(WARN),
+                                    "Use model count requires one isolated, supported site with a local residual of at most 15%. You can always set a known count manually.")),
+                                    Err(_)=>controls.push(sub("Set a known H count for this signal")),
+                                };
                             }
                         }
                         sheet = sheet.push(controls);
@@ -672,7 +678,11 @@ impl Workspace {
                             content = content.push(mini(d, p, self.sheet));
                         }
                         content = content
-                            .push(if weak {
+                            .push(if g.additional_lines > 0 {
+                                let suffix = if weak {" · weak"} else {""};
+                                hint(txt(format!("{note} +{} extra{suffix}",g.additional_lines),13.,WARN).width(Fill),
+                                 "Additional lines outside the main pattern. Check overlap before using the spacing or area.")
+                            } else if weak {
                                 hint(txt(format!("{note} · weak"),13.,WARN).width(Fill), "Weak or unresolved after smoothing. Check noise, baseline and nearby tails.")
                             } else {
                                 label(note)
