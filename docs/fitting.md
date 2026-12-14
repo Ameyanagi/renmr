@@ -205,6 +205,18 @@ For a check with known areas, run `python3 scripts/sample-areas.py target/area-d
 
 If one chemical shift is reliable, lock it under **Assignments** after the first fit. Change one parameter or assumption at a time under **Simulation**, then choose **Fit spectrum**. The last fitted trace remains visible while edits are pending. **Restore previous fit** recovers the preceding result when offered. Export each trial separately to keep a record.
 
+### Which site contributes to an overlapping peak?
+
+In **Assignments**, click a row in a crowded region. The inset shows the observation in black, the total fit in blue and the selected site's calculated contribution in purple. The three curves share one vertical scale. In this synthetic PGMEA example the nearby methoxy singlet dominates the window around C3b.
+
+[![The C3b model contribution under the measured PGMEA envelope, using the overlay scale.](images/pgmea-site-pair.png)](images/pgmea-site-pair.png)
+
+Choose **C3b only** to expand the purple trace. **Site model · auto Y** indicates that the inset has its own intensity scale. Click another overlapping assignment to compare its pattern, then choose **Overlay** to recover the common scale. The main trace, fit, integrals and export stay fixed.
+
+[![The C3b contribution alone. Notice the shallow negative lobes near C3a.](images/pgmea-site-solo.png)](images/pgmea-site-solo.png)
+
+Coupled spins can share a transition. For each transition let `aᵢ` be the raising amplitude on site i and `A = Σᵢ aᵢ`. With ReNMR's real Hamiltonian and uniform excitation, the site contribution is `w A aᵢ` for block weight w. Summing the contributions gives `w A²`, the fitted intensity. A negative lobe can come from terms of opposing sign. It does not indicate a negative concentration or a phase error. The breakdown describes the chosen model and cannot by itself establish a unique assignment. External satellite corrections are separate.
+
 ### When two CH signals share a region
 
 The independent ¹H screen looks for an observed group for each expected site. A weak outer line can disappear from a 4% peak list after a small phase change. A broad multiplet then counts as a single group even when two neighboring CH sites could contribute.

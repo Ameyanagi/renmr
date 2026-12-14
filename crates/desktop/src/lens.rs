@@ -6,6 +6,7 @@ use iced::{
 };
 use renmr::{Dataset, process};
 
+pub const SITE: Color = color!(0x872ba3);
 pub const SATELLITE: Color = color!(0x008477);
 const BLUE: Color = color!(0x245eea);
 const INK: Color = color!(0x202939);
@@ -18,6 +19,8 @@ pub struct Lens<'a> {
     pub highlight: Option<[f64; 2]>,
     pub endpoint_line: Option<[f64; 2]>,
     pub simulation: Option<&'a [f64]>,
+    /// A site without the total simulation is displayed on its own scale.
+    pub site: Option<std::sync::Arc<[f64]>>,
     pub satellites: Option<&'a [f64]>,
     pub span_hz: f64,
     pub j: Option<f64>,
@@ -226,8 +229,17 @@ impl canvas::Program<()> for Lens<'_> {
         }
         let simulation = self.simulation.filter(|_| !self.mini);
         let value = |i: usize| self.residual.map_or_else(|| self.data.data[i].re, |r| r[i]);
+        let site = self.site.as_deref();
+        let solo = site.is_some() && simulation.is_none();
         let (min, max) = (first..=last)
-            .flat_map(|i| [value(i), simulation.map_or(0., |s| s[i])])
+            .flat_map(|i| {
+                [
+                    if solo { 0. } else { value(i) },
+                    simulation.map_or(0., |s| s[i]),
+                    site.map_or(0., |s| s[i]),
+                    self.satellites.map_or(0., |s| s[i]),
+                ]
+            })
             .fold((0_f64, 0_f64), |(lo, hi), value| {
                 (lo.min(value), hi.max(value))
             });
@@ -236,15 +248,6 @@ impl canvas::Program<()> for Lens<'_> {
         let zero = top + height + (min * scale) as f32;
         let sample = |i, v: f64| Point::new(at(axis.ppm(i)), zero - (v * scale) as f32);
         let measured = |i: usize| sample(i, value(i));
-        let fill = Path::new(|p| {
-            p.move_to(Point::new(side, zero));
-            for i in first..=last {
-                let point = measured(i);
-                p.line_to(Point::new(point.x, point.y.min(zero)));
-            }
-            p.line_to(Point::new(side + width, zero));
-            p.close();
-        });
         let ink = if self.residual.is_some() {
             line(&mut frame, side, zero, side + width, zero, color!(0xc5cbd7));
             line(
@@ -257,7 +260,28 @@ impl canvas::Program<()> for Lens<'_> {
             );
             color!(0xb43145)
         } else {
-            frame.fill(&fill, BLUE.scale_alpha(0.12));
+            let fill = Path::new(|p| {
+                p.move_to(Point::new(side, zero));
+                for i in first..=last {
+                    let point = site.map_or_else(
+                        || {
+                            let mut point = measured(i);
+                            point.y = point.y.min(zero);
+                            point
+                        },
+                        |signal| sample(i, signal[i]),
+                    );
+                    p.line_to(point);
+                }
+                p.line_to(Point::new(side + width, zero));
+                p.close();
+            });
+            if site.is_some() {
+                frame.fill(&fill, SITE.scale_alpha(0.20));
+                line(&mut frame, side, zero, side + width, zero, color!(0xc5cbd7));
+            } else {
+                frame.fill(&fill, BLUE.scale_alpha(0.12));
+            }
             INK
         };
         let mut trace = |point: &dyn Fn(usize) -> Point, color, weight| {
@@ -279,9 +303,18 @@ impl canvas::Program<()> for Lens<'_> {
             trace(&|i| sample(i, sat[i]), SATELLITE, 1.35);
         }
         if let Some(sim) = simulation {
-            trace(&|i| sample(i, sim[i]), BLUE, 1.15);
+            trace(
+                &|i| sample(i, sim[i]),
+                BLUE,
+                if site.is_some() { 3.0 } else { 1.15 },
+            );
         }
-        trace(&measured, ink, if self.mini { 1.1 } else { 1.55 });
+        if !solo {
+            trace(&measured, ink, if self.mini { 1.1 } else { 1.55 });
+        }
+        if let Some(projection) = site {
+            trace(&|i| sample(i, projection[i]), SITE, 1.55);
+        }
         if let (Some([high, low]), Some([a, b])) = (self.highlight, self.endpoint_line) {
             let amber = color!(0x994400);
             let left = Point::new(at(high), zero - (a * scale) as f32);
@@ -309,6 +342,7 @@ mod tests {
             endpoint_line: None,
             highlight: Some([4.2008, 4.0453]),
             simulation: None,
+            site: None,
             satellites: None,
             span_hz: 72.15,
             j: None,
@@ -364,6 +398,7 @@ mod tests {
             endpoint_line: None,
             highlight: None,
             simulation: None,
+            site: None,
             satellites: None,
             span_hz: 40.,
             j: None,
@@ -403,6 +438,7 @@ mod tests {
                 endpoint_line: None,
                 highlight: None,
                 simulation: None,
+                site: None,
                 satellites: None,
                 span_hz: 40.,
                 mini: false,
