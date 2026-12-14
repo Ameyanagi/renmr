@@ -159,6 +159,9 @@ fn alternate_magnitudes_are_separate_from_the_assumed_sign_fit() {
         let fit = assign(spectrum(js));
         assert!(sign_warning(&fit));
         let trial = fit.methylene_alternative.expect("agreeing sign trials");
+        let [assumed, alternative] = trial.profile_rms;
+        assert!(alternative > 0. && alternative <= 1.5);
+        assert!(1.5 * alternative.powi(2) < assumed.powi(2));
         assert!(trial.max_spread_hz <= 0.25 * fit.system.linewidth_hz);
         assert!(fit.system.couplings[1].hz >= 0. && fit.system.couplings[2].hz >= 0.);
         assert!(fit.system.couplings[3].hz < 0.);

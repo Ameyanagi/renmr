@@ -317,9 +317,17 @@ impl Workspace {
                 .align_y(Center)
                 .spacing(8);
             if let Some(a) = fitted {
-                pair = pair.push(
-                    sub(format!("{:.3} → {:.3}", a.initial.couplings[i].hz, j.hz)).font(NUM_FONT),
-                );
+                let value =
+                    sub(format!("{:.3} → {:.3}", a.initial.couplings[i].hz, j.hz)).font(NUM_FONT);
+                pair = if let Some(reason) = d.coupling_caution(i) {
+                    let why = a.fit.methylene_alternative.map_or_else(
+                        || reason.to_string(),
+                        |alt| format!("{reason} · trial |J| {:.3} Hz", alt.magnitude_hz[i]),
+                    );
+                    pair.push(hint(value.color(WARN), why))
+                } else {
+                    pair.push(value)
+                };
             }
             pairs = pairs.push(pair.push(gap()).push(input(Coupling(i), j.hz)));
         }

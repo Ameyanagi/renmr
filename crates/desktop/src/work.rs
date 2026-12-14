@@ -297,6 +297,60 @@ impl Document {
         (power > 0.)
             .then(|| (fit.residual[range].iter().map(|x| x * x).sum::<f64>() / power).sqrt())
     }
+    /// Explain the evidence that limits this magnitude. The accepted fit
+    /// stays unchanged, including signs chosen by its starting topology.
+    pub(crate) fn coupling_caution(&self, index: usize) -> Option<&'static str> {
+        use spin::{MethyleneReview::*, RelativeSigns};
+        let a = self.analysis.as_ref()?;
+        let edge = &a.fit.system.couplings[index];
+        let note = match a.fit.methylene {
+            Some(Split {
+                relative_signs: RelativeSigns::Sensitive,
+                ..
+            }) => {
+                if a.fit.methylene_alternative.is_some_and(|trial| {
+                    (edge.hz.abs() - trial.magnitude_hz[index]).abs()
+                        < 0.25 * a.fit.system.linewidth_hz
+                }) {
+                    "sign trial"
+                } else {
+                    "sign-sensitive"
+                }
+            }
+            Some(Split {
+                sensitive_to_singlet: true,
+                ..
+            }) => "unstable split",
+            Some(Split {
+                local_residual: true,
+                ..
+            }) => "possible overlap",
+            Some(Split {
+                relative_signs: RelativeSigns::PoorProfiles,
+                ..
+            }) => "poor profiles",
+            Some(Split {
+                diagnostic_dispersion_deg: Some(_),
+                ..
+            }) => "check phase",
+            Some(Split {
+                relative_signs: RelativeSigns::Skipped,
+                ..
+            }) => "signs unchecked",
+            Some(Unresolved) => "pooled CH₂",
+            _ if a.conflict() => "poor fit",
+            _ if [edge.a, edge.b].iter().any(|&i| {
+                self.local_error(a.fit.system.spins[i].ppm)
+                    .is_some_and(|e| e > 0.2)
+            }) =>
+            {
+                "local residual >20%"
+            }
+            _ => return None,
+        };
+        Some(note)
+    }
+
     pub fn applied_phase(&self) -> [f64; 2] {
         let [p0, p1] = self.estimated_phase.unwrap_or_default();
         [p0 + self.settings.phase0, p1 + self.settings.phase1]

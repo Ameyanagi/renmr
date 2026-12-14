@@ -786,6 +786,7 @@ fn alternative(
         return None;
     }
     Some(MethyleneAlternative {
+        profile_rms: [0, winner].map(|i| (score(i) * 0.5).sqrt()),
         magnitude_hz,
         max_spread_hz: spread,
         linewidth_hz: best.linewidth_hz,
