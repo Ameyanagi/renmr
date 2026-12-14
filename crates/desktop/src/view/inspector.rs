@@ -64,7 +64,15 @@ impl Workspace {
                 ))
                 .push(title(name));
         }
-        let mut items = column![].spacing(if d.analysis.is_some() || !one { 9 } else { 12 });
+        let mut items = column![].spacing(
+            if d.analysis.is_some() && self.tab == Tab::Structure && height < 890. {
+                6
+            } else if d.analysis.is_some() || !one {
+                9
+            } else {
+                12
+            },
+        );
         match self.tab {
             Tab::Structure => {
                 if let Some(m) = &self.molecule {
@@ -529,6 +537,7 @@ impl Workspace {
                                 highlight: None,
                                 span_hz: 9. * r.spacing_hz,
                                 simulation: None,
+                                site: None,
                                 satellites: None,
                                 residual: None,
                                 j: None,
@@ -567,6 +576,7 @@ impl Workspace {
                                 span_hz: ((hi - lo) * 1.16).max(4. * axis.step_ppm())
                                     * axis.frequency_mhz,
                                 simulation: None,
+                                site: None,
                                 satellites: None,
                                 residual: None,
                                 j: None,
@@ -683,14 +693,15 @@ impl Workspace {
                         } else {
                             d.group(p)
                         };
-                        let fitted_site = d.analysis.as_ref().and_then(|a| {
+                        let fitted = d.analysis.as_ref().and_then(|a| {
                             a.fit
                                 .system
                                 .spins
                                 .iter()
                                 .position(|s| (s.ppm - p).abs() < 1e-7)
-                                .map(|i| crate::simulation::site_label(self, &a.prediction, i))
+                                .map(|i| (i, crate::simulation::site_label(self, &a.prediction, i)))
                         });
+                        let fitted_site = fitted.as_ref().map(|(_, label)| label.as_str());
                         let freq = d.spectrum.axes[0].frequency_mhz;
                         let j = group.and_then(|g| g.j_hz);
                         let span = (j.unwrap_or(if d.origin(p) == "Possible CDCl₃" {
@@ -725,13 +736,21 @@ impl Workspace {
                                     })
                             })
                             .map(|a| a.fit.satellite_signal.as_slice());
+                        let site = fitted
+                            .as_ref()
+                            .filter(|_| window.is_some() && !self.hide_simulation)
+                            .and_then(|(i, _)| self.site_trace(d, *i));
+                        let projected = site.is_some();
+                        let solo = projected && self.isolate_site;
+                        let satellites = satellites.filter(|_| !solo);
                         let lens: Element<'_, ()> = canvas(Lens {
+                            site,
                             satellites,
                             data: &d.spectrum,
                             simulation: d
                                 .analysis
                                 .as_ref()
-                                .filter(|_| !self.hide_simulation)
+                                .filter(|_| !self.hide_simulation && !solo)
                                 .map(|a| a.fit.simulated.as_slice()),
                             center: if line {
                                 group.map_or(p, |g| g.ppm)
@@ -745,14 +764,16 @@ impl Workspace {
                             } else {
                                 span
                             },
-                            j,
+                            j: j.filter(|_| !solo),
                             mini: false,
                             residual: None,
                         })
                         .height((height * 0.18).clamp(111., 166.))
                         .width(Fill)
                         .into();
-                        let label = if line {
+                        let label = if solo {
+                            "Site model · auto Y"
+                        } else if line {
                             "Peak line"
                         } else if self.focused_atom().is_some()
                             && d.analysis.is_none()
@@ -780,7 +801,14 @@ impl Workspace {
                                         .font(MED),
                                     sub("ppm"),
                                     gap(),
-                                    txt(
+                                    if let Some(label) = fitted_site.filter(|_| projected) {
+                                        let legend: El<'_> = row![
+                                           button(txt("Overlay",12.,BLUE)).padding([4,6]).style(flat(!solo)).on_press(Msg::IsolateSite(false)),
+                                           button(txt(format!("{label} only"),12.,crate::lens::SITE)).padding([4,6]).style(flat(solo)).on_press(Msg::IsolateSite(true))
+                                        ].spacing(2).into();
+                                        hint(legend,"Black measured · blue fit · purple site contribution. Coupling can give negative values. Site only rescales this inset.")
+                                    } else {
+                                        txt(
                                         if line {
                                             if d.origin(p) != "Unexplained" {
                                                 d.origin(p).to_owned()
@@ -798,7 +826,8 @@ impl Workspace {
                                         },
                                         13.,
                                         MUTED
-                                    )
+                                    ).into()
+                                    }
                                 ]
                                 .spacing(5)
                                 .align_y(Center),

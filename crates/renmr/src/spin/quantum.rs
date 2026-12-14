@@ -28,6 +28,28 @@ struct Block {
     raising: Vec<Raising>,
 }
 
+impl super::Fit {
+    /// Signed contribution of one zero-based spin site, in measured units.
+    /// Use the fit's ppm grid and MHz. Summing over sites reproduces the
+    /// fitted trace excluding external satellites. Mixed transitions can have
+    /// negative contributions. Interpret degenerate transitions in aggregate.
+    pub fn site_projection(&self, site: usize, ppm: &[f64], mhz: f64) -> Result<Vec<f64>> {
+        super::validate(&self.system, mhz)?;
+        if site >= self.system.spins.len() {
+            return Err("Unknown spin site".into());
+        }
+        let grid = super::Grid::new(ppm, mhz)?;
+        let h = Hamiltonian::new(&self.system, true)?;
+        let sticks = h.collect_lines(&self.system, mhz, Some(site))?;
+        let mut y = vec![0.; ppm.len()];
+        grid.render(&sticks, self.system.linewidth_hz, &mut y);
+        for point in &mut y {
+            *point *= self.scale;
+        }
+        Ok(y)
+    }
+}
+
 impl Hamiltonian {
     pub fn new(system: &System, fitting: bool) -> Result<Self> {
         // Only disconnected components factor. A variable J may cross zero
@@ -98,8 +120,20 @@ impl Hamiltonian {
     }
 
     pub fn lines(&self, system: &System, mhz: f64) -> Result<Vec<Line>> {
+        self.collect_lines(system, mhz, None)
+    }
+
+    fn collect_lines(
+        &self,
+        system: &System,
+        mhz: f64,
+        selected: Option<usize>,
+    ) -> Result<Vec<Line>> {
         let mut lines = vec![];
         for &spin in &self.isolated {
+            if selected.is_some_and(|i| i != spin) {
+                continue;
+            }
             let s = &system.spins[spin];
             lines.push(Line {
                 spin,
@@ -114,10 +148,13 @@ impl Hamiltonian {
             .chain(system.couplings.iter().map(|j| j.hz))
             .collect();
         for sector in &self.sectors {
+            if selected.is_some_and(|i| !sector.blocks[0].raising.iter().any(|r| r.site == i)) {
+                continue;
+            }
             let mut lower = sector.blocks[0].diagonalize(&parameters)?;
             for pair in sector.blocks.windows(2) {
                 let upper = pair[1].diagonalize(&parameters)?;
-                pair[0].transitions(&lower, &upper, sector.weight, mhz, &mut lines);
+                pair[0].transitions(&lower, &upper, sector.weight, mhz, selected, &mut lines);
                 lower = upper;
             }
         }
@@ -263,10 +300,12 @@ impl Block {
         upper: &Eigen,
         weight: f64,
         mhz: f64,
+        selected: Option<usize>,
         lines: &mut Vec<Line>,
     ) {
         let (n, m) = (self.size, upper.energy.len());
         let mut total = vec![0.; n * m];
+        let mut projection = None;
         let mut owners = vec![(0, 0.); n * m];
         let mut amplitudes = vec![0.; n * m];
         for Raising { site, entries } in &self.raising {
@@ -280,6 +319,9 @@ impl Block {
                     }
                 }
             }
+            if selected == Some(*site) {
+                projection = Some(amplitudes.clone());
+            }
             for (k, &amp) in amplitudes.iter().enumerate() {
                 total[k] += amp;
                 if amp.abs() > owners[k].1 {
@@ -289,7 +331,13 @@ impl Block {
         }
         for (k, amp) in total.into_iter().enumerate() {
             let intensity = weight * amp * amp;
+            // Keep the same transitions as the total spectrum. With uniform
+            // excitation and site-selective detection the signed weight is
+            // w A_total A_site. Its sum over sites is w A_total².
             if intensity > 1e-14 {
+                let intensity = projection
+                    .as_ref()
+                    .map_or(intensity, |p| weight * amp * p[k]);
                 lines.push(Line {
                     spin: owners[k].0,
                     ppm: (upper.energy[k % m] - lower.energy[k / m]) / mhz,
@@ -299,3 +347,6 @@ impl Block {
         }
     }
 }
+
+#[cfg(test)]
+mod projection_tests;

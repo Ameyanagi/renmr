@@ -886,6 +886,7 @@ pub enum Msg {
     ShowPeaks,
     ShowResidual,
     Simulation,
+    IsolateSite(bool),
     FitOffset(u8),
     EditStart(crate::SimulationField, String),
     ResetStart,
@@ -977,6 +978,14 @@ struct Snapshot {
     compare: bool,
 }
 
+// A move over the inspector can redraw the lens many times. Retain only
+// its last site and never keep an old fit alive for a cached projection.
+struct SiteTrace {
+    analysis: std::sync::Weak<Analysis>,
+    site: usize,
+    values: Arc<[f64]>,
+}
+
 #[derive(Default)]
 pub struct Workspace {
     pub docs: Vec<Document>,
@@ -1023,6 +1032,8 @@ pub struct Workspace {
     pub hide_labels: bool,
     pub compare_integral: bool,
     pub hide_residual: bool,
+    site_trace: std::cell::RefCell<Option<SiteTrace>>,
+    pub isolate_site: bool,
     pub hide_simulation: bool,
     /// Vertical separation of the fitted and measured baselines, in percent of trace height.
     pub fit_offset: u8,
@@ -1298,6 +1309,29 @@ impl Workspace {
         self.docs[self.active].view = v;
         self.cache.clear();
     }
+    pub(crate) fn site_trace(&self, d: &Document, site: usize) -> Option<Arc<[f64]>> {
+        let analysis = d.analysis.as_ref()?;
+        let mut trace = self.site_trace.borrow_mut();
+        if let Some(last) = &*trace
+            && last.site == site
+            && std::ptr::eq(last.analysis.as_ptr(), Arc::as_ptr(analysis))
+        {
+            return Some(last.values.clone());
+        }
+        let axis = &d.spectrum.axes[0];
+        let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
+        let values: Arc<[f64]> = analysis
+            .fit
+            .site_projection(site, &ppm, axis.frequency_mhz)
+            .ok()?
+            .into();
+        *trace = Some(SiteTrace {
+            analysis: Arc::downgrade(analysis),
+            site,
+            values: values.clone(),
+        });
+        Some(values)
+    }
     pub fn focus(&self) -> Option<f64> {
         self.hover.map(|(p, _)| p).or(self.selected)
     }
@@ -1537,6 +1571,7 @@ impl Workspace {
         }
     }
     pub fn select(&mut self, i: usize) {
+        self.isolate_site = false;
         self.cancel();
         if self.active != i {
             if let Some(old) = self.docs.get_mut(self.active) {
@@ -2456,7 +2491,9 @@ impl Workspace {
                 self.hide_simulation = false;
                 self.cache.clear();
             }
+            Msg::IsolateSite(only) => self.isolate_site = only,
             Msg::Simulation => {
+                self.isolate_site = false;
                 self.hide_simulation = !self.hide_simulation;
                 self.cache.clear()
             }
