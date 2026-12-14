@@ -262,6 +262,64 @@ impl Document {
             .find(|h| self.groups[h.high].ppm == ppm || self.groups[h.low].ppm == ppm)
     }
 
+    pub(crate) fn satellite_detail(&self, sheet: Sheet, p: f64) -> Option<&spin::SatelliteHint> {
+        match sheet {
+            Sheet::Assignments => {
+                let a = self.analysis.as_ref()?;
+                if a.fit.system.spins.iter().any(|s| s.ppm == p) {
+                    // Link only the measured parent, with one supported
+                    // fitted site in its window and centers within one bin.
+                    return self.picks.satellite_hints.iter().find(|h| {
+                        let g = &self.groups[h.parent];
+                        let [lo, hi] = g.interval_ppm;
+                        (lo..=hi).contains(&p)
+                            && (g.ppm - p).abs() <= self.spectrum.axes[0].step_ppm()
+                            && matches!(self.window_counts(g), Some((_, 1)))
+                    });
+                }
+            }
+            Sheet::Signals | Sheet::Peaks => {}
+            _ => return None,
+        }
+        // Links between the three measured centers use exact identity,
+        // including after following a flank link from Assignments.
+        self.picks.satellite_hints.iter().find(|h| {
+            [h.high, h.low, h.parent]
+                .iter()
+                .any(|&i| self.groups[i].ppm == p)
+        })
+    }
+
+    /// Current window areas in high/low ppm order. The twofold warning
+    /// is a display cue only. It never gates a profile match or a fit.
+    pub(crate) fn satellite_windows(&self, h: &spin::SatelliteHint) -> (String, Option<String>) {
+        let [parent, high, low] = [h.parent, h.high, h.low].map(|i| self.groups[i].area);
+        if parent <= 0. {
+            return (
+                "—".into(),
+                Some("No positive parent area. Check baseline and limits.".into()),
+            );
+        }
+        let percent = |area| super::area_number(100. * area / parent, 2);
+        let values = format!("{}% / {}%", percent(high), percent(low));
+        let warning = if high.min(low) <= 0. {
+            Some("A flank area is zero or negative. Avoid quantifying these windows.".into())
+        } else if high.max(low) >= 2. * high.min(low) {
+            Some(format!(
+                "{:.1}× area imbalance. Check baseline and overlap before using these weak areas.",
+                high.max(low) / high.min(low)
+            ))
+        } else if [h.high, h.low]
+            .iter()
+            .any(|&i| self.signal_issue(&self.groups[i]).is_some())
+        {
+            Some("Weak areas are uncertain. Check the baseline and window limits.".into())
+        } else {
+            None
+        };
+        (values, warning)
+    }
+
     /// One range per signal, with the same picked lines on the same sides
     /// of its boundaries. Refuse empty ranges, cropped limbs and merged groups.
     pub(crate) fn matching_ranges(&self) -> Result<Vec<usize>, &'static str> {
@@ -1359,6 +1417,17 @@ mod tests {
     }
 
     #[test]
+    fn raw_triplet_ratios_keep_significant_digits_below_one_tenth() {
+        // Import the raw acquisition without the teaching example's 3 H calibration.
+        let mut w = Workspace::default();
+        w.docs.push(crate::work::example().unwrap());
+        w.select(0);
+        let before = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
+        assert!(before.contains("\t0.0125\t"));
+        assert!(before.contains("\t2.30e-3\t"));
+    }
+
+    #[test]
     fn editing_the_recorded_triplet_rebuilds_the_satellite_links() {
         let mut w = Workspace::default();
         let _ = w.update(Msg::Demo);
@@ -1367,6 +1436,8 @@ mod tests {
         let before = report(&w);
         let tag = "Possible ¹³C satellite of 1.28961 ppm";
         assert_eq!(before.matches(tag).count(), 2);
+        assert_eq!(before.matches("0.23% / 1.25% of parent").count(), 1);
+        assert_eq!(before.matches("5.4× area imbalance").count(), 1);
         let flank = w.docs[0]
             .groups
             .iter()
@@ -1382,8 +1453,95 @@ mod tests {
         let _ = w.update(Msg::PeakPicking);
         let _ = w.update(Msg::DeletePeak(p));
         assert!(!report(&w).contains(tag));
+        assert!(!report(&w).contains("area imbalance"));
         let _ = w.update(Msg::Restore);
         assert_eq!(report(&w), before);
+    }
+
+    #[test]
+    fn assignment_links_only_one_supported_site_at_the_observed_parent() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let d = &mut w.docs[0];
+        let h = d.picks.satellite_hints[0];
+        let center = d.groups[h.parent].ppm;
+        let axis = &d.spectrum.axes[0];
+        let bin = axis.step_ppm();
+        assert!(d.satellite_detail(Sheet::Assignments, center).is_none());
+        let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
+        let y: Vec<_> = d.spectrum.data.iter().map(|v| v.re).collect();
+        let spin::ProtonAssignment::Whole { prediction, fit } = spin::assign_protons(
+            w.molecule.as_ref().unwrap(),
+            &ppm,
+            &y,
+            axis.frequency_mhz,
+            || false,
+        )
+        .unwrap() else {
+            panic!("expected whole ¹H fit")
+        };
+        let i = fit
+            .system
+            .spins
+            .iter()
+            .position(|s| (s.ppm - center).abs() <= bin)
+            .unwrap();
+        let p = fit.system.spins[i].ppm;
+        d.analysis = Some(Arc::new(crate::work::Analysis {
+            fragment: None,
+            local_error: None,
+            initial: fit.initial.clone(),
+            lines: fit.lines.clone(),
+            prediction,
+            fit,
+            checks: Err("test".into()),
+        }));
+        let found = |d: &Document, p| d.satellite_detail(Sheet::Assignments, p).map(|h| h.parent);
+        assert_eq!(found(d, p), Some(h.parent));
+        assert_eq!(found(d, d.groups[h.high].ppm), Some(h.parent));
+        assert!(d.satellite_detail(Sheet::Residual, center).is_none());
+        Arc::make_mut(d.analysis.as_mut().unwrap()).fit.support[i] = 0.1;
+        assert_eq!(found(d, p), None);
+        let fit = &mut Arc::make_mut(d.analysis.as_mut().unwrap()).fit;
+        fit.support[i] = 1.;
+        fit.system.spins[i].ppm = center + 2. * bin;
+        assert_eq!(found(d, center + 2. * bin), None);
+        let fit = &mut Arc::make_mut(d.analysis.as_mut().unwrap()).fit;
+        fit.system.spins[i].ppm = p;
+        fit.system.spins[(i + 1) % 2].ppm = center;
+        assert_eq!(found(d, p), None);
+    }
+
+    #[test]
+    fn satellite_areas_use_current_signed_windows() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let d = &mut w.docs[0];
+        let h = d.picks.satellite_hints[0];
+        d.groups[h.parent].area = 100.;
+        d.groups[h.high].area = 1.;
+        d.groups[h.low].area = 0.5;
+        assert!(
+            d.satellite_windows(&h)
+                .1
+                .unwrap()
+                .contains("2.0× area imbalance")
+        );
+        d.groups[h.low].area = 1.;
+        assert!(
+            !d.satellite_windows(&h)
+                .1
+                .unwrap_or_default()
+                .contains("imbalance")
+        );
+        for area in [0., -0.5] {
+            d.groups[h.high].area = area;
+            let (values, warning) = d.satellite_windows(&h);
+            assert_eq!(values, format!("{area:.2}% / 1.00%"));
+            assert!(warning.unwrap().contains("zero or negative"));
+        }
+        d.groups[h.parent].area = 0.;
+        assert_eq!(d.satellite_windows(&h).0, "—");
     }
 
     #[test]

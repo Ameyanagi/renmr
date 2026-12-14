@@ -1010,13 +1010,7 @@ impl Workspace {
                                 items = items.push(sub("Over 15% from model. Check reference, overlap and relaxation.").color(WARN));
                             }
                         }
-                        if matches!(self.sheet, Sheet::Signals | Sheet::Peaks)
-                            && let Some(hint) = d.picks.satellite_hints.iter().find(|h| {
-                                [h.high, h.low, h.parent]
-                                    .iter()
-                                    .any(|&i| d.groups[i].ppm == p)
-                            })
-                        {
+                        if let Some(hint) = d.satellite_detail(self.sheet, p) {
                             let mut links = row![].spacing(4).align_y(Center);
                             for (i, label) in [
                                 (hint.high, "High"),
@@ -1031,8 +1025,13 @@ impl Workspace {
                                     ));
                                 }
                             }
+                            let (areas, warning) = d.satellite_windows(hint);
+                            items = items.push(sub("Possible ¹³C satellite pair").color(WARN));
+                            if let Some(warning) = warning {
+                                items = items.push(sub(warning).color(WARN));
+                            }
                             items = items
-                                .push(sub("Possible ¹³C satellite pair").color(WARN))
+                                .push(pair("High / low · % of parent", areas))
                                 .push(pair(
                                     "Pair separation",
                                     format!("{:.2} Hz", hint.separation_hz),
@@ -1041,19 +1040,8 @@ impl Workspace {
                                     "Midpoint − parent",
                                     format!("{:+.3} Hz", hint.midpoint_offset_hz),
                                 ));
-                            let parent = d.groups[hint.parent].area;
-                            if parent > 0. {
-                                items = items.push(pair(
-                                    "Window areas · high / low",
-                                    format!(
-                                        "{:.2}% / {:.2}%",
-                                        100. * d.groups[hint.high].area / parent,
-                                        100. * d.groups[hint.low].area / parent
-                                    ),
-                                ));
-                            }
-                            items = items.push(links)
-                                .push(sub("Percent of parent area. Tails or missing lines can bias it. Other signals can mimic this pair."));
+                            items = items.push(links.wrap())
+                                .push(sub("Other signals can mimic this pair. Tails or missed lines can bias the window areas."));
                         }
                         if satellites.is_some() {
                             items = items.push(

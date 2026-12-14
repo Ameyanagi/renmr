@@ -107,7 +107,9 @@ Select the **1.290 ppm** triplet in **Signals** on the unmodified [BMSE000944 re
 
 ReNMR compares the measured profiles of both flanks with a scaled copy of an isolated doublet, triplet or quartet. It checks separations of 100–180 Hz and allows a small upfield offset. If the peak list misses both outer lines of a weak triplet or quartet, the sampled trace must still resolve them. The table keeps the pattern that was actually picked. A missing hint leaves the relationship open.
 
-These labels leave the peak list, integration windows, reference and spin fit unchanged. Nearby tails and processing choices can strongly bias the two percentages. In this example they differ by over a factor of five. Check the local baseline before interpreting either number.
+These labels leave the peak list, integration windows, reference and spin fit unchanged. Nearby tails and processing choices can strongly bias the two percentages. The recorded high- and low-ppm windows contain 0.23% and 1.25% of the parent area. Their 5.4-fold difference warrants checking the baseline, omitted lines and overlap. A twofold difference triggers this review cue. Zero or negative areas receive a separate warning. The percentages describe the current windows and cannot establish isotope abundance.
+
+In **Assignments** the inspector repeats this evidence only if a single supported fitted site occupies the parent window and lies within one digital bin of its center. A pattern match can survive even if the measured areas are unreliable.
 
 
 ### Adjust integration ranges
