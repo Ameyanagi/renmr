@@ -1,13 +1,12 @@
 use super::*;
 use crate::SimulationField::{self, Coupling, Linewidth, Shift};
 use iced::widget::column;
-use renmr::structure::Prediction;
 
 impl Workspace {
     pub(super) fn simulation_view<'a>(
         &'a self,
         d: &Document,
-        model: Option<&Prediction>,
+        prediction: ModelView<'_>,
         width: f32,
     ) -> El<'a> {
         if let Some(m) = &d.mixture {
@@ -93,19 +92,18 @@ impl Workspace {
                 .height(Fill)
                 .into();
         }
-        let Some(model) = model else {
-            let mut content = row![].spacing(12).align_y(Center);
-            if self.molecule.is_none() {
-                content = content
-                    .push(sub("Add a structure for a single-component fit."))
-                    .push(ghost("Add structure…", Msg::Tab(Tab::Edit)));
-            } else {
-                content = content.push(sub(format!(
-                    "No {} spin model for this structure.",
-                    d.label()
-                )));
+        let model = match prediction {
+            Ok(Some(model)) => model,
+            Ok(None) => {
+                let content = row![
+                    sub("Add a structure for a single-component fit."),
+                    ghost("Add structure…", Msg::Tab(Tab::Edit))
+                ]
+                .spacing(12)
+                .align_y(Center);
+                return container(content).padding(16).into();
             }
-            return container(content).padding(16).into();
+            Err(reason) => return container(txt(reason, 13., WARN)).padding(16).into(),
         };
         let (model, system, fitted) = if let Some(pending) = &self.simulation.model {
             (&pending.prediction, &pending.start, None)
@@ -170,7 +168,8 @@ impl Workspace {
             let mut split = column![].spacing(4).padding([7, 16]);
             let mut partners = column![].spacing(4).padding([7, 16]);
             let mut available = false;
-            for (i, spin) in system.spins.iter().enumerate() {
+            for i in crate::simulation::site_order(model) {
+                let spin = &system.spins[i];
                 if crate::simulation::spin_suffix(model, i) == "a" {
                     split=split.push(hint(ghost(format!("Merge {} a/b",self.site_name(model.atom_ids[i][0])),Msg::JoinSite(i)), "Average both shifts and keep the couplings from a. Couplings specific to b will be removed."));
                     available = true;
@@ -275,9 +274,7 @@ impl Workspace {
             .into();
         }
         let mut shifts = column![].spacing(5).padding([7, 16]);
-        let mut order: Vec<_> = (0..system.spins.len()).collect();
-        order.sort_by_key(|&i| model.spin_for_atom(model.atom_ids[i][0]));
-        for i in order {
+        for i in crate::simulation::site_order(model) {
             let spin = &system.spins[i];
             let mut line = row![
                 button(txt(site(i), 13., BLUE).font(MED))
@@ -308,14 +305,27 @@ impl Workspace {
             }
         }
         let mut pairs = column![].spacing(5).padding([7, 16]);
+        if let Some(renmr::spin::MethyleneReview::Split { .. }) =
+            fitted.and_then(|a| a.fit.methylene)
+        {
+            pairs = pairs.push(sub("CH₂ signs assumed · ²J negative, ³J ≥ 0").color(WARN));
+        }
         for (i, j) in system.couplings.iter().enumerate() {
             let mut pair = row![txt(format!("{}–{}", site(j.a), site(j.b)), 13., INK).font(MED)]
                 .align_y(Center)
                 .spacing(8);
             if let Some(a) = fitted {
-                pair = pair.push(
-                    sub(format!("{:.3} → {:.3}", a.initial.couplings[i].hz, j.hz)).font(NUM_FONT),
-                );
+                let value =
+                    sub(format!("{:.3} → {:.3}", a.initial.couplings[i].hz, j.hz)).font(NUM_FONT);
+                pair = if let Some(reason) = d.coupling_caution(i) {
+                    let why = a.fit.methylene_alternative.map_or_else(
+                        || reason.to_string(),
+                        |alt| format!("{reason} · trial |J| {:.3} Hz", alt.magnitude_hz[i]),
+                    );
+                    pair.push(hint(value.color(WARN), why))
+                } else {
+                    pair.push(value)
+                };
             }
             pairs = pairs.push(pair.push(gap()).push(input(Coupling(i), j.hz)));
         }
@@ -370,6 +380,8 @@ impl Workspace {
         } else if d.analysis.is_some() {
             if d.analysis.as_ref().is_some_and(|a| a.local_error.is_some()) {
                 sub("Local fit · ±22 Hz. Use Fit near starts to refine again.")
+            } else if fitted.is_some_and(|a| a.fit.group_widths.is_some()) {
+                sub("Group widths in Assignments. Edit the shared start here.")
             } else {
                 sub("Edit the next start. The plot and arrows show the last completed fit.")
             }
@@ -381,7 +393,11 @@ impl Workspace {
             row![
                 sub(fitted.map_or_else(
                     || "FWHM".into(),
-                    |a| format!("{:.3} → {:.3}", a.initial.linewidth_hz, system.linewidth_hz)
+                    |a| if a.fit.group_widths.is_some() {
+                        format!("{:.3} → groups", a.initial.linewidth_hz)
+                    } else {
+                        format!("{:.3} → {:.3}", a.initial.linewidth_hz, system.linewidth_hz)
+                    }
                 ))
                 .font(NUM_FONT),
                 gap(),
@@ -410,7 +426,11 @@ impl Workspace {
             .align_y(Center),
         ];
         if d.spectrum.axes[0].nucleus == "1H" {
-            if fitted.is_some()
+            if fitted.is_some_and(|a| a.fit.group_widths.is_some())
+                && self.simulation.edits.is_empty()
+            {
+                controls=controls.push(hint(ghost("Refit with one width",Msg::FitShared),"Replay the original starts with a shared FWHM. Undo restores the group widths."));
+            } else if fitted.is_some()
                 && self.simulation.model.is_none()
                 && self.simulation.edits.is_empty()
                 && !system.spins.iter().any(|s| s.pinned)

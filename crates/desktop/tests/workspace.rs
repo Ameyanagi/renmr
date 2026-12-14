@@ -11,6 +11,7 @@ fn demo() -> Workspace {
 #[test]
 fn unlinked_imports_cannot_confirm_an_unknown() {
     let mut w = demo();
+    assert!((w.docs[0].initial_signal().unwrap() - 4.208).abs() < 0.003);
     let carbon = &w.docs[1];
     assert!((carbon.carbon_solvent().unwrap() - 77.063).abs() < 0.01);
     assert!(carbon.initial_signal().unwrap() > 100.);
@@ -53,10 +54,10 @@ fn keyboard_shortcuts_obey_experiment_dimension() {
     let mut w = demo();
     let key = |s: &str| Msg::Shortcut(Key::Character(s.into()), Modifiers::empty());
     let _ = w.update(key("i"));
-    assert!(w.integrate);
+    assert_eq!(w.tool, plot::Tool::Integrate);
     let _ = w.update(Msg::Switch(2));
     let _ = w.update(key("i"));
-    assert!(!w.integrate);
+    assert_ne!(w.tool, plot::Tool::Integrate);
     let _ = w.update(Msg::Step(1));
     let p = &w.docs[2].cross[1];
     assert_eq!(
@@ -74,17 +75,45 @@ fn undo_restores_normalization_and_regions() {
     let p = w.docs[0].groups[1].ppm;
     let _ = w.update(Msg::Normalize(p));
     assert_eq!(w.docs[0].area_group().unwrap().ppm, p);
+    assert!(!w.docs[0].area_calibrated());
     let _ = w.update(Msg::AreaUnits(2));
     let _ = w.update(Msg::Plot(plot::Action::Integrate(4.3, 4.1)));
     assert_eq!(w.sheet, Sheet::Integrals);
     let _ = w.update(Msg::Restore);
     assert!(w.docs[0].regions.is_empty());
     assert_eq!(w.docs[0].area_units, 2);
+    assert!(w.docs[0].area_calibrated());
     let _ = w.update(Msg::Restore);
     assert_eq!(w.docs[0].area_units, 1);
+    assert!(!w.docs[0].area_calibrated());
     let _ = w.update(Msg::Restore);
     assert_eq!(w.docs[0].area_units, 3);
-    assert!(w.docs[0].area_reference.is_none());
+    assert!(w.docs[0].area_calibrated());
+    assert!((w.docs[0].area_reference.unwrap() - 2.280).abs() < 0.01);
+}
+
+#[test]
+fn confirming_one_h_pins_the_automatic_signal_and_ignores_invalid_changes() {
+    let mut w = demo();
+    let _ = w.update(Msg::AutoArea);
+    let ppm = w.docs[0].area_group().unwrap().ppm;
+    assert_eq!(w.docs[0].area_units, 1);
+    assert_eq!(w.docs[0].area_reference, None);
+    assert!(!w.docs[0].area_calibrated());
+    let _ = w.update(Msg::AreaUnits(1));
+    assert_eq!(w.docs[0].area_reference, Some(ppm));
+    assert!(w.docs[0].area_calibrated());
+    let _ = w.update(Msg::AreaUnits(0));
+    let _ = w.update(Msg::Normalize(ppm + 100.));
+    let _ = w.update(Msg::AreaUnits(1));
+    assert_eq!(w.docs[0].area_units, 1);
+    assert_eq!(w.docs[0].area_reference, Some(ppm));
+    let _ = w.update(Msg::Restore);
+    assert_eq!(w.docs[0].area_reference, None);
+    assert!(!w.docs[0].area_calibrated());
+    let _ = w.update(Msg::Restore);
+    assert_eq!(w.docs[0].area_units, 3);
+    assert!(w.docs[0].area_calibrated());
 }
 
 #[test]
@@ -146,7 +175,24 @@ fn side_lobes_stay_inspectable_without_counting_as_site_evidence() {
     }
     assert!(flagged >= 3);
     assert!(w.docs[1].shared_carbon_window(14.247, map));
-    assert!(!w.docs[1].shared_carbon_window(61.365, map));
+    let carbon = &w.docs[1];
+    for (hsqc, center) in [(61.365, 61.429), (50.191, 50.168), (30.178, 30.192)] {
+        assert!(!carbon.shared_carbon_window(hsqc, map));
+        let flank = carbon
+            .peaks
+            .iter()
+            .copied()
+            .find(|&x| {
+                carbon
+                    .weak_flank_parent(x)
+                    .is_some_and(|p| (p - center).abs() < 0.005)
+            })
+            .unwrap();
+        assert!(w.correlation(carbon, flank).is_none());
+        assert!(w.correlation(carbon, center).is_some());
+    }
+    assert_eq!(carbon.weak_flank_parent(14.286), None);
+    assert_eq!(carbon.weak_flank_parent(14.105), None);
 }
 #[test]
 fn carbon_proximity_uses_the_dominant_peak_without_silently_picking_between_alternatives() {

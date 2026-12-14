@@ -1,4 +1,11 @@
 mod corrections;
+mod coupled;
+pub use coupled::{Coupled, Splitting};
+mod history;
+use history::Snapshot;
+mod measure;
+pub(crate) use measure::Picks;
+use plot::Tool;
 
 use super::{platform, plot};
 use iced::{Subscription, Task};
@@ -12,6 +19,66 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+/// Evidence on the original axis. Retain it when the user applies this
+/// exact offset so the study can distinguish a choice from a live suggestion.
+#[derive(Debug, Clone)]
+pub(crate) struct ReferenceMarker {
+    pub standard: &'static str,
+    pub observed: f64,
+    pub target: f64,
+    pub evidence: String,
+    pub reason: &'static str,
+}
+
+impl ReferenceMarker {
+    fn detect(spectrum: &Dataset) -> Option<Self> {
+        let positions = |p: &[f64]| {
+            p.iter()
+                .map(|x| format!("{x:.4}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if let Some(m) = process::proton_reference(spectrum) {
+            let (expected, observed) = m.evidence_ppm.split_at(2);
+            let pattern = if m.standard == "DSS candidate" {
+                "Propyl groups"
+            } else {
+                "Si pair and solvent"
+            };
+            return Some(Self {
+                standard: m.standard,
+                observed: m.observed_ppm,
+                target: m.target_ppm,
+                evidence: format!(
+                    "{pattern} at {} ppm. ¹³C satellite tests at {} ppm.",
+                    positions(observed),
+                    positions(expected)
+                ),
+                reason: m.reason,
+            });
+        }
+        let m = process::carbon_reference(spectrum)?;
+        let evidence = match m.solvent_target_ppm {
+            Some(target) => {
+                let center = m.solvent_pattern_ppm[m.solvent_pattern_ppm.len() / 2];
+                format!(
+                    "Solvent pattern at {} ppm. Center to {target:.2} ppm would shift by {:+.4} ppm.",
+                    positions(&m.solvent_pattern_ppm),
+                    target - center
+                )
+            }
+            None => "One isolated line within 4 ppm of zero.".into(),
+        };
+        Some(Self {
+            standard: m.standard,
+            observed: m.observed_ppm,
+            target: m.target_ppm,
+            evidence,
+            reason: m.reason,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub name: String,
@@ -19,22 +86,41 @@ pub struct Document {
     // The active draft is edited in Workspace. Park it here on a switch.
     pub(crate) parked: crate::simulation::Draft,
     pub raw: Arc<Dataset>,
+    pub(crate) input_id: std::sync::OnceLock<String>,
     pub(crate) can_phase_1d: bool,
     pub(crate) quality: Option<process::Quality>,
     pub spectrum: Arc<Dataset>,
     pub settings: Options,
+    pub(crate) marker: Option<ReferenceMarker>,
     pub difference: Option<String>,
+    pub coupled: Coupled,
     pub estimated_phase: Option<[f64; 2]>,
+    pub review_broadening_hz: Option<f64>,
     pub history: Vec<Options>,
     pub peaks: Vec<f64>,
+    pub(crate) picks: Picks,
     pub groups: Vec<spin::Multiplet>,
     pub cross: Vec<process::Peak2D>,
     pub secondary_start: usize,
     pub pick_percent: u8,
+    // A unit area ratio and a known 1 H reference have different meanings.
     pub area_units: usize,
+    pub(crate) area_basis: AreaBasis,
     pub area_reference: Option<f64>,
-    pub integral_units: usize,
+    // Unedited ranges follow the signal list and its calibration. Once the user
+    // changes a boundary the manual set stays independent of peak-list edits.
+    pub custom_ranges: bool,
+    pub(crate) adjusted_signals: bool,
+    pub integral_units: Option<usize>,
+    pub(crate) integral_basis: AreaBasis,
+    pub region_reference: Option<usize>,
     pub regions: Vec<(f64, f64, f64)>,
+    // One optional, display-only comparison for the current integral list.
+    // A missing result means this range failed the profile checks.
+    pub(crate) line_review: Option<(usize, Option<process::LocalLineArea>)>,
+    pub(crate) region_checks: Vec<Option<process::IntegralDiagnostics>>,
+    // Signal and custom integral boundaries can diverge. Keep their checks separate.
+    pub(crate) signal_checks: Vec<Option<process::IntegralDiagnostics>>,
     pub view: plot::View,
     pub analysis: Option<Arc<Analysis>>,
     pub include: bool,
@@ -48,48 +134,70 @@ impl Document {
         }
     }
     fn new(name: String, raw: Arc<Dataset>, settings: Options) -> Result<Self> {
-        let (spectrum, estimated_phase) = process::process_with_phase(&raw, &settings)?;
+        let (mut spectrum, estimated) = process::process_with_estimates(&raw, &settings)?;
+        let picks = Picks::new(&raw, &spectrum);
+        // Refine the tail warning before quality assessment. The inspector
+        // and exported report then share the same evidence and wording.
+        if let Some(note) = spectrum
+            .warnings
+            .iter_mut()
+            .find(|s| s.starts_with("FID tail"))
+        {
+            use process::RingingStatus::*;
+            match picks.ringing {
+                CoherentWings { spacing_hz, center_ppm, .. } => {
+                    *note = format!("FID tail · possible ripples near {center_ppm:.3} ppm ({spacing_hz:.2} Hz spacing). Cannot separate ripples from real peaks. Inspect before integrating.");
+                }
+                Inconclusive => *note = "FID tail contains signal. Ripple check inconclusive. Inspect weak lines before integrating.".into(),
+                Localized => *note = "FID tail contains signal. Inspect possible sidelobes in Ripples and keep any overlapping peaks.".into(),
+                NoTail | Unavailable => {}
+            }
+        }
         let spectrum = Arc::new(spectrum);
-        let mixed = settings
-            .mixed_sign
-            .unwrap_or_else(|| process::phase_sensitive(&spectrum));
-        let pick = if mixed {
-            process::signed_peaks
-        } else {
-            process::peaks
-        };
-        let mut peaks: Vec<_> = pick(&spectrum, 0.025)
-            .iter()
-            .take(300)
-            .map(|p| p.ppm)
-            .collect();
-        peaks.sort_unstable_by(|a, b| b.total_cmp(a));
         let mut doc = Self {
-            groups: spin::multiplets(&spectrum),
+            picks,
+            marker: if settings.shift_ppm == 0. {
+                ReferenceMarker::detect(&spectrum)
+            } else {
+                None
+            },
+            groups: Vec::new(),
             name,
             mixture: None,
             parked: Default::default(),
             can_phase_1d: raw.axes.len() == 1
                 && (!raw.processed || raw.data.iter().any(|z| z.im != 0.)),
             quality: process::quality(&spectrum),
+            input_id: Default::default(),
             raw,
             spectrum,
             settings,
             difference: None,
-            estimated_phase,
+            coupled: Coupled::default(),
+            estimated_phase: estimated.direct,
+            review_broadening_hz: estimated.review_broadening_hz,
             history: Vec::new(),
-            peaks,
+            peaks: Vec::new(),
             cross: vec![],
             secondary_start: 0,
             pick_percent: 2,
             area_units: 1,
+            area_basis: AreaBasis::Ratio,
             area_reference: None,
-            integral_units: 1,
+            custom_ranges: false,
+            adjusted_signals: false,
+            integral_units: None,
+            integral_basis: AreaBasis::Ratio,
+            region_reference: None,
             regions: vec![],
+            region_checks: vec![],
+            line_review: None,
+            signal_checks: vec![],
             view: Default::default(),
             analysis: None,
             include: false,
         };
+        doc.regroup();
         doc.repick();
         Ok(doc)
     }
@@ -141,6 +249,46 @@ impl Document {
 pub enum FragmentStatus {
     Tentative,
     Ambiguous,
+}
+
+/// Keep the measured area at calibration through later boundary edits.
+/// A user can adjust an edge several times before applying it to Signals.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum AreaBasis {
+    Ratio,
+    Manual(f64),
+    Example(f64),
+    Model(f64),
+}
+
+impl AreaBasis {
+    fn anchor(self) -> Option<f64> {
+        match self {
+            Self::Ratio => None,
+            Self::Manual(a) | Self::Example(a) | Self::Model(a) => Some(a),
+        }
+    }
+}
+
+/// Keep sub-percent impurities distinct from a measured zero in compact tables.
+pub(crate) fn area_number(value: f64, places: usize) -> String {
+    if value != 0. && value.abs() < 0.01 {
+        format!("{value:.2e}")
+    } else if value != 0. && value.abs() < 0.1 {
+        // A 1.25% flank would otherwise read as 0.01 in the same panel.
+        format!("{value:.4}")
+    } else {
+        format!("{value:.places$}")
+    }
+}
+
+pub(crate) struct AreaReading {
+    pub value: Option<f64>,
+    pub model_h: Option<usize>,
+    pub discrepancy: bool,
+    pub expected_ratio: Option<f64>,
+    pub combined: bool,
+    pub origin: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -205,17 +353,52 @@ impl Analysis {
         })
     }
 
+    pub fn unresolved_protons(&self) -> bool {
+        self.checks.as_ref().is_ok_and(|candidate| {
+            candidate
+                .evidence
+                .iter()
+                .any(|e| e.experiment == case::Experiment::Proton && !e.missing.is_empty())
+        })
+    }
+
+    pub fn pooled_overlap(&self) -> bool {
+        matches!(self.fit.methylene, Some(spin::MethyleneReview::Unresolved))
+    }
+    pub(crate) fn geometry_review(
+        &self,
+        molecule: &structure::Molecule,
+        axis: &renmr::Axis,
+    ) -> Vec<structure::KarplusCheck> {
+        let mut checks = molecule.karplus_review(&self.prediction, &self.fit, axis);
+        let bin = axis.width_hz / axis.points as f64;
+        for (k, check) in checks.iter_mut().enumerate().filter(|(_, c)| c.review) {
+            let [lo, hi] = self.fit.coupling_bounds_hz[k];
+            let [i, j] = check.sites;
+            let width = self.fit.width_hz(i).max(self.fit.width_hz(j));
+            let value = check.fitted_hz;
+            let reason = if hi - lo < 2. * width || value <= lo + bin || value >= hi - bin {
+                "J is constrained. Try a wider fit before comparing geometry."
+            } else if self.conflict() || self.local_error.is_some_and(|v| v > 0.35) {
+                "Check the assignment and residuals before comparing geometry."
+            } else if self.fit.system.couplings.len() > 1
+                && matches!(self.fragment, Some(FragmentStatus::Ambiguous))
+            {
+                "Competing placements. Check which pair gives this coupling."
+            } else {
+                continue;
+            };
+            check.review = false;
+            check.note = reason.into();
+        }
+        checks
+    }
+
     pub fn conflict(&self) -> bool {
         self.fit.poor_match || self.checks.as_ref().is_ok_and(|c| c.poor_match)
     }
 }
 impl Document {
-    pub fn integral_scale(&self) -> f64 {
-        self.regions
-            .first()
-            .filter(|(_, _, area)| *area != 0.)
-            .map_or(1., |(_, _, area)| self.integral_units as f64 / area)
-    }
     pub fn origin(&self, ppm: f64) -> &'static str {
         if self
             .carbon_solvent()
@@ -240,6 +423,79 @@ impl Document {
         (power > 0.)
             .then(|| (fit.residual[range].iter().map(|x| x * x).sum::<f64>() / power).sqrt())
     }
+    /// A relative error against a noise-only window can be arbitrarily large.
+    pub(crate) fn site_residual(&self, fit: &spin::Fit, site: usize) -> String {
+        if fit.support[site] < 0.4 {
+            return "Low support".into();
+        }
+        self.local_error(fit.system.spins[site].ppm)
+            .map_or_else(|| "—".into(), |e| format!("{:.1}%", 100. * e))
+    }
+
+    /// Explain the evidence that limits this magnitude. The accepted fit
+    /// stays unchanged, including signs chosen by its starting topology.
+    pub(crate) fn coupling_caution(&self, index: usize) -> Option<&'static str> {
+        use spin::{MethyleneReview::*, RelativeSigns};
+        let a = self.analysis.as_ref()?;
+        if a.fit.clustered {
+            return Some("cluster approximation");
+        }
+        let edge = &a.fit.system.couplings[index];
+        if a.fit
+            .group_widths
+            .as_ref()
+            .is_some_and(|w| w.limited[edge.a] || w.limited[edge.b])
+        {
+            return Some("width limit");
+        }
+        let note = match a.fit.methylene {
+            Some(Split {
+                relative_signs: RelativeSigns::Sensitive,
+                ..
+            }) => {
+                if a.fit.methylene_alternative.is_some_and(|trial| {
+                    (edge.hz.abs() - trial.magnitude_hz[index]).abs()
+                        < 0.25 * a.fit.system.linewidth_hz
+                }) {
+                    "sign trial"
+                } else {
+                    "sign-sensitive"
+                }
+            }
+            Some(Split {
+                sensitive_to_singlet: true,
+                ..
+            }) => "unstable split",
+            Some(Split {
+                local_residual: true,
+                ..
+            }) => "possible overlap",
+            Some(Split {
+                relative_signs: RelativeSigns::PoorProfiles,
+                ..
+            }) => "poor profiles",
+            Some(Split {
+                diagnostic_dispersion_deg: Some(_),
+                ..
+            }) => "check phase",
+            Some(Split {
+                relative_signs: RelativeSigns::Skipped,
+                ..
+            }) => "signs unchecked",
+            Some(Unresolved) => "pooled CH₂",
+            _ if a.conflict() => "poor fit",
+            _ if [edge.a, edge.b].iter().any(|&i| {
+                self.local_error(a.fit.system.spins[i].ppm)
+                    .is_some_and(|e| e > 0.2)
+            }) =>
+            {
+                "local residual >20%"
+            }
+            _ => return None,
+        };
+        Some(note)
+    }
+
     pub fn applied_phase(&self) -> [f64; 2] {
         let [p0, p1] = self.estimated_phase.unwrap_or_default();
         [p0 + self.settings.phase0, p1 + self.settings.phase1]
@@ -255,19 +511,18 @@ impl Document {
                 .map_or_else(|| "unknown".into(), |g| g.to_string())
         )
     }
-    pub fn carbon_height(&self, ppm: f64) -> f64 {
+    fn carbon_intensity(&self, ppm: f64) -> f64 {
         let axis = &self.spectrum.axes[0];
-        let height = |p: f64| {
-            self.spectrum.data
-                [(((axis.ppm(0) - p) / axis.step_ppm()).round() as usize).min(axis.points - 1)]
-            .re
-        };
+        let index = ((axis.ppm(0) - ppm) / axis.step_ppm()).round() as usize;
+        self.spectrum.data[index.min(axis.points - 1)].re
+    }
+    pub fn carbon_height(&self, ppm: f64) -> f64 {
         let max = self
             .peaks
             .iter()
-            .map(|&p| height(p).abs())
+            .map(|&p| self.carbon_intensity(p).abs())
             .fold(f64::MIN_POSITIVE, f64::max);
-        100. * height(ppm) / max
+        100. * self.carbon_intensity(ppm) / max
     }
     pub fn carbon_solvent(&self) -> Option<f64> {
         carbon_solvent(&self.spectrum, &self.peaks)
@@ -275,9 +530,14 @@ impl Document {
     /// Compare like regions. A split pair can straddle the measured center
     /// without either fitted shift coinciding with a picked transition.
     pub fn model_h(&self, group: &spin::Multiplet) -> Option<usize> {
+        self.window_counts(group).map(|(h, _)| h)
+    }
+
+    fn window_counts(&self, group: &spin::Multiplet) -> Option<(usize, usize)> {
         let fit = &self.analysis.as_ref()?.fit;
         let [lo, hi] = group.interval_ppm;
         let mut count = 0;
+        let mut sites = 0;
         for (site, support) in fit.system.spins.iter().zip(&fit.support) {
             if (lo..=hi).contains(&site.ppm) {
                 // A partial model count in an unresolved region is misleading.
@@ -285,17 +545,204 @@ impl Document {
                     return None;
                 }
                 count += site.count;
+                sites += 1;
             }
         }
-        (count > 0).then_some(count)
+        (count > 0).then_some((count, sites))
+    }
+    fn reset_area(&mut self) {
+        self.area_units = 1;
+        self.area_basis = AreaBasis::Ratio;
+        self.area_reference = None;
+    }
+    pub fn area_calibrated(&self) -> bool {
+        self.area_basis != AreaBasis::Ratio
+    }
+
+    /// Model counts belong to the fit that suggested them. Preserve the
+    /// reference location, edited boundaries and independent manual counts.
+    fn replace_analysis(&mut self, next: Option<Arc<Analysis>>) -> bool {
+        self.analysis = next;
+        let signals = matches!(self.area_basis, AreaBasis::Model(_));
+        let regions = matches!(self.integral_basis, AreaBasis::Model(_));
+        if signals {
+            self.area_units = 1;
+            self.area_basis = AreaBasis::Ratio;
+        }
+        if regions {
+            self.integral_units = None;
+            self.integral_basis = AreaBasis::Ratio;
+        }
+        signals || regions && self.custom_ranges
+    }
+
+    // A model can suggest the count of one isolated, well reproduced signal.
+    // Never infer a calibration from a partial fragment or pooled sites.
+    pub(crate) fn suggested_count(&self) -> std::result::Result<usize, &'static str> {
+        let a = self.analysis.as_ref().ok_or("Fit a structure first")?;
+        if a.fit.clustered {
+            return Err("Approximate fit · verify H counts independently");
+        }
+        if self.area_calibrated() {
+            return Err("H count already set");
+        }
+        let g = self.area_group().ok_or("Choose a reference first")?;
+        if self.signal_issue(g).is_some()
+            || self.picks.omission(g.interval_ppm).is_some()
+            || g.additional_lines > 0
+            || self.picks.below_cutoff(g.interval_ppm)
+            || g.label == "m"
+            || self.origin(g.ppm) != "Unexplained"
+        {
+            return Err("Check reference purity and edges");
+        }
+        if let Some(w) = &a.fit.group_widths {
+            let [lo, hi] = g.interval_ppm;
+            if a.fit
+                .system
+                .spins
+                .iter()
+                .enumerate()
+                .any(|(i, s)| w.limited[i] && (lo..=hi).contains(&s.ppm))
+            {
+                return Err("Reference width reached a limit");
+            }
+            // A closer local line shape cannot resolve an independent area discrepancy.
+            if self
+                .groups
+                .iter()
+                .any(|m| self.area_reading(m, Some(g)).discrepancy)
+            {
+                return Err("Review the area mismatch before using a model count");
+            }
+        }
+        let error = self.local_error(g.ppm).ok_or("Check the reference fit")?;
+        if error > 0.15 {
+            return Err("Reference residual above 15%");
+        }
+        if a.local_error.is_some()
+            || a.conflict()
+            || a.checks.is_err()
+            || a.unresolved_protons()
+            || !matches!(
+                a.fit.methylene,
+                None | Some(spin::MethyleneReview::Split {
+                    local_residual: false,
+                    sensitive_to_singlet: false,
+                    relative_signs: spin::RelativeSigns::NoPreference,
+                    diagnostic_dispersion_deg: None,
+                    ..
+                })
+            )
+            || self.mixture.is_some()
+        {
+            return Err("Review the fit before using its counts");
+        }
+        let [lo, hi] = g.interval_ppm;
+        let mut hits = a
+            .fit
+            .system
+            .spins
+            .iter()
+            .zip(&a.fit.support)
+            .filter(|(site, _)| (lo..=hi).contains(&site.ppm));
+        let reason = "Use one well-supported reference site";
+        let (site, support) = hits.next().ok_or(reason)?;
+        (*support >= 0.8 && hits.next().is_none())
+            .then_some(site.count)
+            .ok_or(reason)
+    }
+
+    pub(crate) fn matched_h(&self) -> Option<(f64, usize)> {
+        if !self.area_calibrated() {
+            return None;
+        }
+        let reference = self.area_group()?;
+        let mut total = 0.;
+        let mut count = 0;
+        for g in &self.groups {
+            // The anchor has its assigned count by construction.
+            if g.ppm != reference.ppm
+                && let Some(n) = self.model_h(g)
+                && self.origin(g.ppm) == "Unexplained"
+            {
+                count += n;
+                total += g.area;
+            }
+        }
+        (count > 0).then_some((total * self.area_units as f64 / reference.area, count))
+    }
+    pub(crate) fn area_label(&self) -> &'static str {
+        if self.area_calibrated() {
+            "Relative H"
+        } else {
+            "Area ratio"
+        }
+    }
+    pub(crate) fn area_reading(
+        &self,
+        group: &spin::Multiplet,
+        reference: Option<&spin::Multiplet>,
+    ) -> AreaReading {
+        let value = reference.map(|g| group.area * self.area_units as f64 / g.area);
+        let counts = self.window_counts(group);
+        let model_h = counts.map(|(n, _)| n);
+        let origin = self.origin(group.ppm);
+        // Check the measured area ratio directly. Never present a model-
+        // derived count as an independent proton calibration.
+        let expected_ratio = if self.area_calibrated() {
+            None
+        } else {
+            reference
+                .filter(|r| {
+                    self.origin(r.ppm) == "Unexplained"
+                        && !self.picks.below_cutoff(r.interval_ppm)
+                        && self.satellite_for(r.ppm).is_none()
+                })
+                .and_then(|r| self.model_h(r))
+                .zip(model_h)
+                .map(|(r, g)| g as f64 / r as f64)
+        };
+        let expected = if self.area_calibrated() {
+            model_h.map(|n| n as f64)
+        } else {
+            expected_ratio
+        };
+        let discrepancy = origin == "Unexplained"
+            && self.satellite_for(group.ppm).is_none()
+            && value
+                .zip(expected)
+                .is_some_and(|(v, n)| (v - n).abs() > 0.15 * n);
+        AreaReading {
+            value,
+            model_h,
+            discrepancy,
+            expected_ratio,
+            combined: counts.is_some_and(|(_, sites)| sites > 1),
+            origin,
+        }
+    }
+    fn unstable_area(&self, i: usize) -> bool {
+        self.signal_checks
+            .get(i)
+            .copied()
+            .flatten()
+            .is_some_and(|c| c.review.sign_changed())
     }
     pub fn area_group(&self) -> Option<&spin::Multiplet> {
         if let Some(p) = self.area_reference {
-            return self.groups.iter().find(|g| g.ppm == p);
+            return self.groups.iter().find(|g| g.ppm == p && g.area > 0.);
         }
         self.groups
             .iter()
-            .filter(|g| g.area > 0. && self.origin(g.ppm) == "Unexplained")
+            .enumerate()
+            .filter(|(i, g)| {
+                g.area > 0.
+                    && !self.unstable_area(*i)
+                    && self.origin(g.ppm) == "Unexplained"
+                    && !self.picks.below_cutoff(g.interval_ppm)
+            })
+            .map(|(_, g)| g)
             .max_by(|a, b| {
                 // Avoid normalizing a whole trace to a visible overlap. Keep
                 // a clean but tiny impurity from outranking a major signal.
@@ -328,12 +775,45 @@ impl Document {
             })
             .map(|p| (p, (p.height / apex.height).abs()))
     }
+    // The sensitive picker can resolve weak pairs flanking an intense carbon.
+    // Their origin (satellites, ringing, other compound) is uncertain. Only
+    // discount them if the parent also falls inside this HSQC search window.
+    pub fn weak_flank_parent(&self, ppm: f64) -> Option<f64> {
+        let a = &self.spectrum.axes[0];
+        if a.nucleus != "13C" || self.spectrum.axes.len() != 1 {
+            return None;
+        }
+        let h = self.carbon_intensity(ppm);
+        if h <= 0. {
+            return None;
+        }
+        self.peaks.iter().copied().find(|&parent| {
+            let delta = (parent - ppm).abs() * a.frequency_mhz;
+            if !(3.0..=50.).contains(&delta) || self.carbon_intensity(parent) < 60. * h {
+                return false;
+            }
+            self.peaks.iter().any(|&other| {
+                let r = (other - parent) / (ppm - parent);
+                (0.8..=1.25).contains(&-r)
+                    && (0.5 * h..=2. * h).contains(&self.carbon_intensity(other))
+            })
+        })
+    }
+
+    fn carbon_candidate(&self, ppm: f64, y: f64, hsqc: &Document) -> bool {
+        let tol = hsqc.spectrum.axes[1].step_ppm().clamp(0.15, 0.7);
+        (ppm - y).abs() < tol
+            && self
+                .weak_flank_parent(ppm)
+                .is_none_or(|p| (p - y).abs() >= tol)
+    }
+
     pub fn shared_carbon_window(&self, y: f64, hsqc: &Document) -> bool {
         self.spectrum.axes[0].nucleus == "13C"
             && self
                 .peaks
                 .iter()
-                .filter(|&&p| (p - y).abs() < hsqc.spectrum.axes[1].step_ppm().clamp(0.15, 0.7))
+                .filter(|&&p| self.carbon_candidate(p, y, hsqc))
                 .nth(1)
                 .is_some()
     }
@@ -388,6 +868,25 @@ impl Document {
         let i = self.spin_at(p)?;
         Some(self.analysis.as_ref()?.prediction.atom_ids[i][0])
     }
+    /// Frame overlapping fitted proton patterns together, so a strong neighbor
+    /// cannot appear as a clipped flank in the selected site's preview.
+    pub(crate) fn fitted_window(&self, p: f64, span_hz: f64) -> Option<(f64, f64)> {
+        let axis = &self.spectrum.axes[0];
+        let a = self.analysis.as_ref()?;
+        if axis.nucleus != "1H" {
+            return None;
+        }
+        let mut bounds = [p, p];
+        for (spin, &support) in a.fit.system.spins.iter().zip(&a.fit.support) {
+            if support >= 0.4 && (spin.ppm - p).abs() * axis.frequency_mhz <= span_hz {
+                bounds[0] = bounds[0].min(spin.ppm);
+                bounds[1] = bounds[1].max(spin.ppm);
+            }
+        }
+        let [lo, hi] = bounds;
+        (lo < hi).then_some(((hi + lo) / 2., span_hz + (hi - lo) * axis.frequency_mhz))
+    }
+
     pub fn spin_at(&self, p: f64) -> Option<usize> {
         let a = self.analysis.as_ref()?;
         let mhz = self.spectrum.axes[0].frequency_mhz;
@@ -403,7 +902,7 @@ impl Document {
                 a.lines
                     .iter()
                     .filter(|l| {
-                        (l.ppm - p).abs() * mhz < a.fit.system.linewidth_hz.max(2.)
+                        (l.ppm - p).abs() * mhz < a.fit.width_hz(l.spin).max(2.)
                             && a.fit.support[l.spin] >= 0.4
                     })
                     .min_by(|a, b| (a.ppm - p).abs().total_cmp(&(b.ppm - p).abs()))
@@ -411,9 +910,18 @@ impl Document {
             })
     }
     pub fn initial_signal(&self) -> Option<f64> {
+        // Avoid opening on a tiny flank or satellite ahead of the
+        // first substantial multiplet on the descending ppm axis.
+        let max = self.groups.iter().map(|g| g.area).fold(0., f64::max);
         self.groups
             .iter()
-            .find(|g| g.j_hz.is_some())
+            .find(|g| g.j_hz.is_some() && g.area >= max * 0.1)
+            .or_else(|| {
+                self.groups
+                    .iter()
+                    .filter(|g| self.origin(g.ppm) == "Unexplained")
+                    .max_by(|a, b| a.area.total_cmp(&b.area))
+            })
             .map(|g| g.ppm)
             .or_else(|| {
                 self.peaks
@@ -517,12 +1025,21 @@ pub enum Work {
     Load(Vec<Document>, Vec<String>),
     Process(Box<Document>, bool),
     Difference(Box<Document>),
+    Coupled(Arc<Splitting>),
     Fit(Arc<Analysis>),
     Search(Rankings),
     Mixture(Arc<spin::LibraryFit>, Arc<Vec<u8>>),
     PeakTable(Arc<Vec<renmr::reference::Entry>>),
     Library(Arc<renmr::shiftdb::Search>),
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CorrectionView {
+    #[default]
+    Pending,
+    BeforeBaseline,
+    RemovedBaseline,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessStep {
     Phase,
@@ -542,7 +1059,13 @@ pub enum Msg {
     Picked(Result<Files>),
     Demo,
     PickLevel(u8),
+    ZeroFill(usize),
+    RipplePage(usize),
+    KeepRipple(usize),
     AreaUnits(usize),
+    AutoArea,
+    UseModelCount,
+    ReviewArea(f64),
     Normalize(f64),
     Follow(usize, f64, Option<f64>),
     Acquisition,
@@ -552,6 +1075,7 @@ pub enum Msg {
     PhasePivot(Option<f64>),
     Estimate2D,
     BeforeBaseline,
+    RemovedBaseline,
     SolventReference(f64, f64),
     Subtract(usize),
     FidStart,
@@ -559,6 +1083,7 @@ pub enum Msg {
     FocusPair(f64, f64),
     EditDrawing,
     Restore,
+    Redo,
     Panel,
     Sheet(Sheet),
     Collapse,
@@ -592,14 +1117,24 @@ pub enum Msg {
     Locate(plot::Action),
     Gain(f32),
     Integration,
+    SplitIntegral,
     Clear,
-    UndoRegion,
+    PeakPicking,
+    ClearPeaks,
+    AutoPeaks,
+    DeletePeak(f64),
+    RestoreOmitted(f64),
+    AutoIntegrals,
+    ApplySignalRanges,
+    RemoveRegion(usize),
+    RegionReference(usize),
     Units(usize),
     UndoReference,
     Inspect(f64),
     ShowPeaks,
     ShowResidual,
     Simulation,
+    IsolateSite(bool),
     FitOffset(u8),
     EditStart(crate::SimulationField, String),
     ResetStart,
@@ -615,6 +1150,8 @@ pub enum Msg {
     RemoveSatellite(usize),
     ResetModel,
     Parameter(usize, String),
+    CompareIntegral,
+    ReviewLine(usize),
     Toggle(usize),
     BaselineMethod(BaselineMethod),
     BaselineAnchors(usize),
@@ -627,15 +1164,21 @@ pub enum Msg {
     BrowserPaste(Result<String>),
     Pasted(Result<String>),
     Atom(u64),
+    ExpandStructure,
+    ShowPart(Option<u64>),
     Pin(usize),
     Formula(String),
     Search,
     Include(usize),
     Candidate(String),
     FindFragment,
+    Partner(&'static str),
+    FitCoupled,
+    FittedWindow,
     Fit,
     FitNear,
     FitFull,
+    FitShared,
     PickModel,
     ModelFile(Result<Files>),
     Cancel,
@@ -668,23 +1211,20 @@ pub enum Sheet {
     #[default]
     Signals,
     Peaks,
+    Ripples,
     Assignments,
     Residual,
     Simulation,
+    Couplings,
     Integrals,
 }
 
-struct Snapshot {
-    source: String,
-    active: usize,
-    documents: Vec<Document>,
-    draft: crate::simulation::Draft,
-    spin_library: Option<Arc<Vec<u8>>>,
-    results: Option<Rankings>,
-    sheet: Sheet,
-    query: String,
-    choices: Vec<String>,
-    compare: bool,
+// A move over the inspector can redraw the lens many times. Retain only
+// its last site and never keep an old fit alive for a cached projection.
+struct SiteTrace {
+    analysis: std::sync::Weak<Analysis>,
+    site: usize,
+    values: Arc<[f64]>,
 }
 
 #[derive(Default)]
@@ -697,14 +1237,16 @@ pub struct Workspace {
     pub blank_scale: String,
     pub fid_start: bool,
     pub phase_preview: Option<Vec<f64>>,
-    pub(crate) preview_before_baseline: bool,
+    pub(crate) correction_view: CorrectionView,
     pub(crate) phase_pivot: Option<f64>,
     last_zoom: Option<iced::time::Instant>,
     pub embedded: bool,
     pub sheet: Sheet,
     pub sheet_hidden: bool,
     pub closed: bool,
-    pub pan: bool,
+    pub large_structure: bool,
+    pub structure_part: Option<u64>,
+    pub tool: Tool,
     pub hover: Option<(f64, Option<u64>)>,
     pub hover_atom: Option<u64>,
     pub menu: Option<Menu>,
@@ -719,6 +1261,7 @@ pub struct Workspace {
     pub choices: Vec<String>,
     pub overlay: Option<usize>,
     snapshots: Vec<Snapshot>,
+    redos: Vec<Snapshot>,
     zooms: Vec<plot::View>,
     pub tab: Tab,
     pub selected: Option<f64>,
@@ -730,9 +1273,11 @@ pub struct Workspace {
     pub results: Option<Rankings>,
     pub params: [String; 7],
     pub opts: Options,
-    pub integrate: bool,
     pub hide_labels: bool,
+    pub compare_integral: bool,
     pub hide_residual: bool,
+    site_trace: std::cell::RefCell<Option<SiteTrace>>,
+    pub isolate_site: bool,
     pub hide_simulation: bool,
     /// Vertical separation of the fitted and measured baselines, in percent of trace height.
     pub fit_offset: u8,
@@ -765,7 +1310,16 @@ fn example() -> Result<Document> {
 fn example_set() -> Result<Vec<Document>> {
     let mut h = example()?;
     // Explicit calibration for this teaching example only, never inferred from a proposed structure.
-    h.area_units = 3;
+    // In the practice sample the ethyl triplet overlaps a second component.
+    if let Some(g) = h
+        .groups
+        .iter()
+        .find(|g| (g.ppm - 2.28).abs() < 0.01 && g.label == "s")
+    {
+        h.area_reference = Some(g.ppm);
+        h.area_units = 3;
+        h.area_basis = AreaBasis::Example(g.area);
+    }
     h.name = "Ethyl acetoacetate/¹H".into();
     let carbon = renmr::read(&[
         (
@@ -917,59 +1471,26 @@ impl Workspace {
             platform::pastes().map(Msg::BrowserPaste),
         ])
     }
-    pub fn previous_fit_error(&self) -> Option<f64> {
-        let last = self.snapshots.last()?;
-        let d = self.docs.get(self.active)?;
-        let old = last.documents.get(self.active)?;
-        let a = d.analysis.as_ref()?;
-        let b = old.analysis.as_ref()?;
-        (last.active == self.active
-            && Arc::ptr_eq(&d.spectrum, &old.spectrum)
-            && a.local_error.is_none()
-            && b.local_error.is_none()
-            && a.fit.evaluations != 0
-            && !Arc::ptr_eq(a, b)
-            && (a.fit.relative_error - b.fit.relative_error).abs() >= 0.0005)
-            .then_some(b.fit.relative_error)
-    }
-    pub fn can_restore(&self) -> bool {
-        !self.snapshots.is_empty()
-    }
     pub fn can_back(&self) -> bool {
         !self.zooms.is_empty()
     }
-    fn checkpoint(&mut self) {
-        if self.docs.is_empty() {
-            return;
-        }
-        // Buffers and fitted traces are shared through Arc. Avoid retaining a long
-        // processing history of full 2D matrices in memory.
-        let limit = if self.docs.iter().any(|d| d.spectrum.axes.len() == 2) {
-            3
-        } else {
-            12
-        };
-        if self.snapshots.len() >= limit {
-            self.snapshots.remove(0);
-        }
-        self.snapshots.push(Snapshot {
-            source: self.source.clone(),
-            active: self.active,
-            documents: self.docs.clone(),
-            draft: self.simulation.clone(),
-            spin_library: self.spin_library.clone(),
-            results: self.results.clone(),
-            sheet: self.sheet,
-            query: self.formula.clone(),
-            choices: self.choices.clone(),
-            compare: self.compare,
-        });
-    }
     pub fn replace_structure(&mut self, source: String) {
         if source != self.source {
-            self.checkpoint();
+            self.checkpoint("structure change");
             self.set_structure(source);
-            self.sheet = Sheet::Signals;
+            if matches!(self.tool, Tool::Integrate | Tool::Pick | Tool::Split) {
+                self.tool = Tool::Zoom;
+            }
+            self.sheet = if self.molecule.is_some()
+                && self
+                    .docs
+                    .get(self.active)
+                    .is_some_and(Document::coupling_channel)
+            {
+                Sheet::Couplings
+            } else {
+                Sheet::Signals
+            };
         }
         self.tab = Tab::Structure;
     }
@@ -993,6 +1514,29 @@ impl Workspace {
         self.last_zoom = (!full).then_some(now);
         self.docs[self.active].view = v;
         self.cache.clear();
+    }
+    pub(crate) fn site_trace(&self, d: &Document, site: usize) -> Option<Arc<[f64]>> {
+        let analysis = d.analysis.as_ref()?;
+        let mut trace = self.site_trace.borrow_mut();
+        if let Some(last) = &*trace
+            && last.site == site
+            && std::ptr::eq(last.analysis.as_ptr(), Arc::as_ptr(analysis))
+        {
+            return Some(last.values.clone());
+        }
+        let axis = &d.spectrum.axes[0];
+        let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
+        let values: Arc<[f64]> = analysis
+            .fit
+            .site_projection(site, &ppm, axis.frequency_mhz)
+            .ok()?
+            .into();
+        *trace = Some(SiteTrace {
+            analysis: Arc::downgrade(analysis),
+            site,
+            values: values.clone(),
+        });
+        Some(values)
     }
     pub fn focus(&self) -> Option<f64> {
         self.hover.map(|(p, _)| p).or(self.selected)
@@ -1018,7 +1562,7 @@ impl Workspace {
                     .iter()
                     .filter(move |c| {
                         if nuc == "13C" {
-                            (c.y_ppm - x).abs() < doc.spectrum.axes[1].step_ppm().clamp(0.15, 0.7)
+                            d.carbon_candidate(x, c.y_ppm, doc)
                         } else {
                             (c.x_ppm - x).abs() < 0.015
                         }
@@ -1074,13 +1618,12 @@ impl Workspace {
                 let axis = &s.spectrum.axes[0];
                 if axis.nucleus == "13C" {
                     // A single indirect bin can cover several carbon peaks.
-                    // Keep every alternative, even if the weakest is closest.
-                    let tol = d.spectrum.axes[1].step_ppm().clamp(0.15, 0.7);
+                    // Preserve weak alternatives unless they flank another candidate.
                     return s
                         .peaks
                         .iter()
                         .copied()
-                        .filter(|p| (p - y).abs() < tol)
+                        .filter(|p| s.carbon_candidate(*p, y, d))
                         .map(|p| (i, p))
                         .collect::<Vec<_>>();
                 }
@@ -1202,6 +1745,8 @@ impl Workspace {
         self.cancel();
         self.simulation = Default::default();
         self.source = source;
+        self.structure_part = None;
+        self.large_structure = false;
         self.hover = None;
         self.hover_atom = None;
         self.selected = self
@@ -1212,8 +1757,10 @@ impl Workspace {
         self.status.clear();
         self.molecule = None;
         self.atom = None;
+        let mut cleared_count = false;
         for d in &mut self.docs {
-            d.analysis = None;
+            cleared_count |= d.replace_analysis(None);
+            d.coupled.result = None;
             d.parked = Default::default();
         }
         self.cache.clear();
@@ -1227,8 +1774,13 @@ impl Workspace {
                 Err(e) => self.status = e,
             }
         }
+        if cleared_count && self.status.is_empty() {
+            self.status =
+                "Structure changed · model counts cleared. Confirm the reference again.".into();
+        }
     }
     pub fn select(&mut self, i: usize) {
+        self.isolate_site = false;
         self.cancel();
         if self.active != i {
             if let Some(old) = self.docs.get_mut(self.active) {
@@ -1250,11 +1802,14 @@ impl Workspace {
         self.reference.clear();
         self.solvent_filter = self.docs[i].spectrum.solvent.clone();
         self.library_hits = None;
-        self.pan = false;
         self.zooms.clear();
         self.last_zoom = None;
         self.overlay = None;
-        self.sheet = if self.docs[i].mixture.is_some()
+        self.sheet = if self.docs[i].coupled.result.is_some()
+            || (self.docs[i].coupling_channel() && self.molecule.is_some())
+        {
+            Sheet::Couplings
+        } else if self.docs[i].mixture.is_some()
             || self.simulation.model.is_some()
             || !self.simulation.edits.is_empty()
         {
@@ -1283,7 +1838,7 @@ impl Workspace {
         self.atom = self
             .selected
             .and_then(|p| self.linked_site(d, p, self.indirect_selected));
-        self.integrate = false;
+        self.tool = Tool::Zoom;
         self.cache.clear();
     }
     fn cancel(&mut self) {
@@ -1325,15 +1880,31 @@ impl Workspace {
                 .map(|i| i + usize::from(i >= d.secondary_start))
         } else {
             match self.sheet {
-                Sheet::Signals if !d.groups.is_empty() => {
-                    d.groups.iter().position(|g| Some(g.ppm) == self.selected)
-                }
+                Sheet::Signals if !d.groups.is_empty() => self
+                    .selected
+                    .and_then(|p| d.group(p))
+                    .and_then(|group| d.groups.iter().position(|g| g.ppm == group.ppm)),
                 Sheet::Signals | Sheet::Peaks => d
                     .peaks
                     .iter()
-                    .filter(|&&p| d.origin(p) != "Possible CDCl₃" || Some(p) == d.carbon_solvent())
+                    .filter(|&&p| {
+                        self.tool == Tool::Pick
+                            || d.origin(p) != "Possible CDCl₃"
+                            || Some(p) == d.carbon_solvent()
+                    })
                     .position(|&p| Some(p) == self.selected),
-                Sheet::Assignments => self.selected.and_then(|p| d.spin_at(p)),
+                Sheet::Assignments => self.selected.and_then(|p| {
+                    let site = d.spin_at(p)?;
+                    crate::simulation::site_order(&d.analysis.as_ref()?.prediction)
+                        .iter()
+                        .position(|&i| i == site)
+                }),
+                Sheet::Ripples => d
+                    .picks
+                    .ripples
+                    .iter()
+                    .skip(d.picks.page * Picks::PAGE_SIZE)
+                    .position(|r| Some(r.peak.ppm) == self.selected),
                 Sheet::Residual => d
                     .residual_peaks()
                     .iter()
@@ -1342,7 +1913,7 @@ impl Workspace {
                     .regions
                     .iter()
                     .position(|(a, b, _)| Some((a + b) * 0.5) == self.selected),
-                Sheet::Simulation => None,
+                Sheet::Simulation | Sheet::Couplings => None,
             }
         };
         let Some(row) = row else {
@@ -1384,7 +1955,9 @@ impl Workspace {
                 }
                 let action = match key.as_ref() {
                     Key::Character(k) if mods.command() => match k.to_ascii_lowercase().as_str() {
+                        "z" if mods.shift() => Msg::Redo,
                         "z" => Msg::Restore,
+                        "y" if mods.control() => Msg::Redo,
                         #[cfg(not(target_arch = "wasm32"))]
                         "v" => Msg::Paste,
                         "s" => Msg::Export(true),
@@ -1393,6 +1966,21 @@ impl Workspace {
                         _ => return Task::none(),
                     },
                     Key::Named(Named::Enter) if mods.command() => Msg::Fit,
+                    Key::Named(Named::Delete | Named::Backspace) if !mods.command() => {
+                        let Some(ppm) = self.selected else {
+                            return Task::none();
+                        };
+                        match self.tool {
+                            Tool::Pick => Msg::DeletePeak(ppm),
+                            Tool::Integrate | Tool::Split => {
+                                let Some(i) = self.docs[self.active].region_at(ppm) else {
+                                    return Task::none();
+                                };
+                                Msg::RemoveRegion(i)
+                            }
+                            _ => return Task::none(),
+                        }
+                    }
                     Key::Named(Named::ArrowDown) => Msg::Step(1),
                     Key::Named(Named::ArrowUp) => Msg::Step(-1),
                     Key::Character(k) if !mods.alt() => match k.to_ascii_lowercase().as_str() {
@@ -1400,7 +1988,7 @@ impl Workspace {
                         "h" => Msg::Pan,
                         "i" => Msg::Integration,
                         "f" => Msg::Plot(plot::Action::View(Default::default())),
-                        "p" | "k" => Msg::Sheet(Sheet::Peaks),
+                        "p" | "k" => Msg::PeakPicking,
                         "j" => Msg::Sheet(Sheet::Signals),
                         "a" => Msg::Tab(Tab::Structure),
                         "b" => Msg::Tab(Tab::Process),
@@ -1423,7 +2011,7 @@ impl Workspace {
                 if self.busy.is_some() {
                     return self.update(Msg::Cancel);
                 }
-                if self.pan || self.integrate {
+                if self.tool != Tool::Zoom {
                     return self.update(Msg::Zoom);
                 }
                 self.tab = Tab::Structure;
@@ -1439,18 +2027,56 @@ impl Workspace {
                 if self.docs[self.active].spectrum.axes.len() == 2 {
                     return Task::none();
                 }
-                let sheet = if sheet == Sheet::Peaks && self.docs[self.active].groups.is_empty() {
-                    Sheet::Signals
+                let d = &self.docs[self.active];
+                if sheet == Sheet::Integrals {
+                    if self.tool == Tool::Integrate {
+                        self.sheet_hidden = false;
+                        return Task::none();
+                    }
+                    return self.update(Msg::Integration);
+                }
+                let sheet = if sheet == Sheet::Signals && d.spectrum.axes[0].nucleus != "1H" {
+                    Sheet::Peaks
                 } else {
                     sheet
                 };
+                if (self.tool == Tool::Pick && sheet != Sheet::Peaks)
+                    || matches!(self.tool, Tool::Integrate | Tool::Split)
+                {
+                    self.tool = Tool::Zoom;
+                }
                 if sheet == Sheet::Simulation && self.docs[self.active].mixture.is_some() {
                     self.tab = Tab::Mixture;
                     self.phase_preview = None;
                 } else if self.tab == Tab::Mixture {
                     self.tab = Tab::Structure;
                 }
+                if self.sheet == Sheet::Integrals {
+                    self.selected = self.selected.and_then(|p| d.range_target(p, sheet));
+                    self.atom = self.selected.and_then(|p| self.linked_site(d, p, None));
+                } else if self.sheet == Sheet::Peaks && sheet == Sheet::Signals {
+                    self.selected = self.selected.and_then(|p| {
+                        d.groups
+                            .iter()
+                            .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&p))
+                            .map(|g| g.ppm)
+                    });
+                    self.atom = self.selected.and_then(|p| self.linked_site(d, p, None));
+                } else if sheet == Sheet::Peaks
+                    && self.selected.is_some_and(|p| !d.peaks.contains(&p))
+                {
+                    self.selected = None;
+                    self.atom = None;
+                }
                 self.sheet = sheet;
+                if sheet == Sheet::Ripples {
+                    let picks = &self.docs[self.active].picks;
+                    self.selected = picks
+                        .ripples
+                        .get(picks.page * Picks::PAGE_SIZE)
+                        .map(|r| r.peak.ppm);
+                    self.atom = None;
+                }
                 self.sheet_hidden = false;
                 self.hover = None;
                 self.cache.clear();
@@ -1463,13 +2089,14 @@ impl Workspace {
                 };
                 self.cache.clear();
             }
-            Msg::Zoom => {
-                self.integrate = false;
-                self.pan = false;
-            }
-            Msg::Pan => {
-                self.integrate = false;
-                self.pan = true;
+            Msg::Zoom | Msg::Pan => {
+                self.tool = if matches!(msg, Msg::Zoom) {
+                    Tool::Zoom
+                } else {
+                    Tool::Pan
+                };
+                self.status.clear();
+                self.cache.clear();
             }
             Msg::BackView => {
                 self.last_zoom = None;
@@ -1478,43 +2105,18 @@ impl Workspace {
                     self.cache.clear();
                 }
             }
-            Msg::Restore => {
-                if let Some(s) = self.snapshots.pop() {
-                    self.cancel();
-                    let undo_difference = self.docs.len() > s.documents.len()
-                        && self.docs[self.active].difference.is_some();
-                    let old_scale = self.blank_scale.clone();
-                    self.set_structure(s.source);
-                    self.docs = s.documents;
-                    self.active = s.active;
-                    self.select(s.active);
-                    self.sheet = s.sheet;
-                    self.simulation = s.draft;
-                    self.spin_library = s.spin_library;
-                    if undo_difference {
-                        self.tab = Tab::Process;
-                        self.background = true;
-                        self.blank_scale = old_scale;
-                    }
-                    self.results = s.results;
-                    self.formula = s.query;
-                    self.choices = s.choices;
-                    self.compare = s.compare;
-                    if self.tab != Tab::Process {
-                        self.tab = Tab::Structure;
-                    }
-                    if self.docs[self.active].mixture.is_some() && self.sheet == Sheet::Simulation {
-                        self.tab = Tab::Mixture;
-                    }
-                    self.status = "Previous analysis restored".into();
-                }
-            }
+            Msg::Restore => return self.restore_edit(false),
+            Msg::Redo => return self.restore_edit(true),
             Msg::Hover(p, id) => {
                 self.hover_atom = id;
                 self.hover = p.or_else(|| self.position(id?)).map(|ppm| {
                     (
                         ppm,
-                        id.or_else(|| self.linked_site(&self.docs[self.active], ppm, None)),
+                        if matches!(self.sheet, Sheet::Integrals | Sheet::Ripples) {
+                            None
+                        } else {
+                            id.or_else(|| self.linked_site(&self.docs[self.active], ppm, None))
+                        },
                     )
                 });
                 self.cache.clear();
@@ -1558,7 +2160,19 @@ impl Workspace {
                     Sheet::Assignments => d
                         .analysis
                         .iter()
-                        .flat_map(|a| a.fit.system.spins.iter().map(|s| s.ppm))
+                        .flat_map(|a| {
+                            crate::simulation::site_order(&a.prediction)
+                                .into_iter()
+                                .map(|i| a.fit.system.spins[i].ppm)
+                        })
+                        .collect(),
+                    Sheet::Ripples => d
+                        .picks
+                        .ripples
+                        .iter()
+                        .skip(d.picks.page * Picks::PAGE_SIZE)
+                        .take(Picks::PAGE_SIZE)
+                        .map(|r| r.peak.ppm)
                         .collect(),
                     Sheet::Residual => d.residual_peaks().into_iter().map(|p| p.0).collect(),
                     Sheet::Integrals => d.regions.iter().map(|(a, b, _)| (a + b) * 0.5).collect(),
@@ -1567,7 +2181,9 @@ impl Workspace {
                         .iter()
                         .copied()
                         .filter(|&p| {
-                            d.origin(p) != "Possible CDCl₃" || Some(p) == d.carbon_solvent()
+                            self.tool == Tool::Pick
+                                || d.origin(p) != "Possible CDCl₃"
+                                || Some(p) == d.carbon_solvent()
                         })
                         .collect(),
                 };
@@ -1733,13 +2349,19 @@ impl Workspace {
                         self.status = "Reference unchanged · analysis kept".into();
                         return Task::none();
                     }
+                    let marker = d
+                        .marker
+                        .as_ref()
+                        .filter(|m| opts.shift_ppm == 0. && m.observed == ppm && m.target == target)
+                        .cloned();
                     opts.shift_ppm += target - ppm;
                     let (name, raw) = (d.name.clone(), d.raw.clone());
                     return self.run("Referencing", move |_| {
-                        Ok(Work::Process(
-                            Box::new(Document::new(name, raw, opts)?),
-                            false,
-                        ))
+                        let mut next = Document::new(name, raw, opts)?;
+                        if marker.is_some() {
+                            next.marker = marker;
+                        }
+                        Ok(Work::Process(Box::new(next), false))
                     });
                 }
                 self.status = "Select a line and enter its reference in ppm".into()
@@ -1821,19 +2443,87 @@ impl Workspace {
                 }
                 return self.reveal_row();
             }
-            Msg::Normalize(p) => {
-                self.checkpoint();
-                let d = &mut self.docs[self.active];
-                if d.area_reference == Some(p) {
-                    d.area_reference = None;
-                } else {
-                    d.area_reference = Some(p);
-                }
-                d.area_units = 1;
+            Msg::ReviewArea(ppm) => {
+                let _ = self.update(Msg::Sheet(Sheet::Signals));
+                let _ = self.update(Msg::Plot(plot::Action::Select(ppm)));
+                return self.reveal_row();
             }
-            Msg::AreaUnits(n) => {
-                self.checkpoint();
-                self.docs[self.active].area_units = n;
+            Msg::Normalize(p) => {
+                let Some(d) = self.docs.get(self.active) else {
+                    return Task::none();
+                };
+                if d.area_reference == Some(p) {
+                    return self.update(Msg::AutoArea);
+                }
+                let Some(i) = d.groups.iter().position(|g| g.ppm == p && g.area > 0.) else {
+                    return Task::none();
+                };
+                if d.unstable_area(i) {
+                    self.status = "Reference area changes sign with the endpoint baseline. Check the limits or choose another signal.".into();
+                    return Task::none();
+                }
+                self.checkpoint("signal reference");
+                let d = &mut self.docs[self.active];
+                d.reset_area();
+                d.area_reference = Some(p);
+            }
+            Msg::AutoArea => {
+                if self
+                    .docs
+                    .get(self.active)
+                    .is_some_and(|d| d.area_reference.is_some() || d.area_calibrated())
+                {
+                    self.checkpoint("automatic reference");
+                    self.docs[self.active].reset_area();
+                }
+            }
+            msg @ (Msg::AreaUnits(_) | Msg::UseModelCount) => {
+                let Some(d) = self.docs.get(self.active) else {
+                    return Task::none();
+                };
+                let n = if let Msg::AreaUnits(n) = msg {
+                    n
+                } else if let Ok(n) = d.suggested_count() {
+                    n
+                } else {
+                    return Task::none();
+                };
+                if n == 0 || (d.area_calibrated() && d.area_units == n) {
+                    return Task::none();
+                }
+                let Some((ppm, area)) = d.area_group().map(|g| (g.ppm, g.area)) else {
+                    return Task::none();
+                };
+                self.checkpoint("signal calibration");
+                let d = &mut self.docs[self.active];
+                d.area_reference = Some(ppm);
+                d.area_units = n;
+                if matches!(msg, Msg::UseModelCount) {
+                    d.area_basis = AreaBasis::Model(area);
+                    self.status = format!(
+                        "Using the proposed {n} H at {ppm:.3} ppm · verify this reference independently"
+                    );
+                    return self.update(Msg::Sheet(Sheet::Signals));
+                }
+                d.area_basis = AreaBasis::Manual(area);
+            }
+            Msg::ZeroFill(n) => {
+                let d = &self.docs[self.active];
+                if !d.raw.processed && d.raw.axes.len() == 1 && matches!(n, 1 | 2 | 4 | 8) {
+                    self.opts.zero_fill = n;
+                }
+            }
+            Msg::KeepRipple(i) => self.keep_ripple(i),
+            Msg::RipplePage(page) => {
+                let picks = &mut self.docs[self.active].picks;
+                if page < picks.ripples.len().div_ceil(Picks::PAGE_SIZE) {
+                    picks.page = page;
+                    self.selected = Some(picks.ripples[page * Picks::PAGE_SIZE].peak.ppm);
+                    self.hover = None;
+                    self.atom = None;
+                    self.cache.clear();
+                    return self.reveal_row();
+                }
             }
             Msg::PickLevel(level) => {
                 let d = &mut self.docs[self.active];
@@ -1890,9 +2580,8 @@ impl Workspace {
                 return self.reveal_row();
             }
             Msg::Tab(t) => {
-                if t == Tab::Process && self.docs[self.active].can_phase_1d {
-                    self.integrate = false;
-                    self.pan = false;
+                if t == Tab::Process {
+                    self.tool = Tool::Zoom;
                 }
                 if t == Tab::Edit {
                     self.draft =
@@ -1916,11 +2605,21 @@ impl Workspace {
                 let _ = self.update(Msg::Plot(a));
                 return self.reveal_row();
             }
+            Msg::Plot(plot::Action::Pick(..))
+            | Msg::ClearPeaks
+            | Msg::AutoPeaks
+            | Msg::RestoreOmitted(_)
+            | Msg::DeletePeak(_) => return self.edit_peaks(msg),
+            Msg::Plot(
+                plot::Action::Integrate(..) | plot::Action::Resize(..) | plot::Action::Split(_),
+            )
+            | Msg::RemoveRegion(_)
+            | Msg::RegionReference(_)
+            | Msg::Units(_)
+            | Msg::Clear
+            | Msg::ApplySignalRanges
+            | Msg::AutoIntegrals => return self.edit_regions(msg),
             Msg::Plot(a) => {
-                if matches!(a, plot::Action::Integrate(..)) {
-                    self.checkpoint();
-                }
-                let d = &mut self.docs[self.active];
                 match a {
                     plot::Action::View(v) => self.change_view(v),
                     plot::Action::Hover(p) => return self.update(Msg::Hover(p, None)),
@@ -1940,17 +2639,16 @@ impl Workspace {
                     plot::Action::Select(p) => {
                         self.indirect_selected = None;
                         self.selected = Some(p);
-                        self.atom = self.linked_site(&self.docs[self.active], p, None);
+                        self.atom = if matches!(self.sheet, Sheet::Integrals | Sheet::Ripples) {
+                            None
+                        } else {
+                            self.linked_site(&self.docs[self.active], p, None)
+                        };
                     }
-                    plot::Action::Integrate(a, b) => {
-                        let v = process::integrate(&d.spectrum, a, b);
-                        d.regions.push((a, b, v));
-                        if self.tab == Tab::Mixture {
-                            self.tab = Tab::Structure;
-                        }
-                        self.sheet = Sheet::Integrals;
-                        self.sheet_hidden = false;
-                    }
+                    plot::Action::Integrate(..)
+                    | plot::Action::Resize(..)
+                    | plot::Action::Split(_)
+                    | plot::Action::Pick(..) => unreachable!(),
                 }
                 self.cache.clear()
             }
@@ -1959,33 +2657,19 @@ impl Workspace {
                 v.gain = (v.gain * f).clamp(0.05, 200.);
                 self.cache.clear()
             }
-            Msg::Integration => {
-                if self.docs[self.active].spectrum.axes.len() == 2 {
-                    return Task::none();
+            Msg::Integration => self.measuring(Tool::Integrate),
+            Msg::SplitIntegral => {
+                if self.sheet == Sheet::Integrals && !self.docs[self.active].regions.is_empty() {
+                    self.tool = if self.tool == Tool::Split {
+                        Tool::Integrate
+                    } else {
+                        Tool::Split
+                    };
+                    self.status.clear();
+                    self.cache.clear();
                 }
-                self.pan = false;
-                self.integrate = !self.integrate;
             }
-            Msg::Units(n) => {
-                self.checkpoint();
-                self.docs[self.active].integral_units = n;
-                self.cache.clear()
-            }
-            Msg::Clear => {
-                self.checkpoint();
-                self.docs[self.active].integral_units = 1;
-                self.docs[self.active].regions.clear();
-                self.cache.clear()
-            }
-            Msg::UndoRegion => {
-                self.checkpoint();
-                let d = &mut self.docs[self.active];
-                d.regions.pop();
-                if d.regions.is_empty() {
-                    d.integral_units = 1;
-                }
-                self.cache.clear()
-            }
+            Msg::PeakPicking => self.measuring(Tool::Pick),
             Msg::ShowPeaks => {
                 self.hide_labels = !self.hide_labels;
                 self.cache.clear()
@@ -1995,11 +2679,14 @@ impl Workspace {
                 self.hide_simulation = false;
                 self.cache.clear();
             }
+            Msg::IsolateSite(only) => self.isolate_site = only,
             Msg::Simulation => {
+                self.isolate_site = false;
                 self.hide_simulation = !self.hide_simulation;
                 self.cache.clear()
             }
             Msg::EditStart(field, value) => {
+                self.redos.clear();
                 self.simulation.edits.insert(field, value);
                 self.simulation.error = None;
             }
@@ -2070,19 +2757,23 @@ impl Workspace {
             | Msg::AddCoupling(_, _)
             | Msg::ResetModel => {
                 let d = &self.docs[self.active];
-                if let Some(molecule) = &self.molecule
-                    && let Err(e) = self.simulation.change_model(
+                if let Some(molecule) = &self.molecule {
+                    match self.simulation.change_model(
                         molecule,
                         &d.spectrum.axes[0].nucleus,
                         d.analysis.as_deref(),
                         msg,
-                    )
-                {
-                    self.simulation.error = Some(e);
-                    self.simulation.editing = false;
+                    ) {
+                        Ok(()) => self.redos.clear(),
+                        Err(e) => {
+                            self.simulation.error = Some(e);
+                            self.simulation.editing = false;
+                        }
+                    }
                 }
             }
             Msg::ResetStart => {
+                self.redos.clear();
                 self.simulation = Default::default();
                 self.cache.clear();
             }
@@ -2090,12 +2781,38 @@ impl Workspace {
                 self.hide_residual = !self.hide_residual;
                 self.cache.clear()
             }
-            Msg::BeforeBaseline => {
-                if self.preview_before_baseline && self.phase_preview.is_some() {
+            Msg::ReviewLine(i) => {
+                let d = &mut self.docs[self.active];
+                if d.line_review.is_some_and(|(r, _)| r == i) {
+                    d.line_review = None;
+                    self.status = "Line comparison cleared · measured areas unchanged".into();
+                } else if let Some(&(hi, lo, _)) = d.regions.get(i) {
+                    let result = d.quality.as_ref().and_then(|q| {
+                        process::local_line_area(&d.spectrum, &d.picks.lines(), hi, lo, q.noise_sd)
+                    });
+                    d.line_review = Some((i, result));
+                    self.status=if result.is_some() {
+                        "One-line estimate · check for overlap. Measured areas and calibration unchanged."
+                    }else {
+                        "No reliable isolated-line estimate · check noise, resolution, overlap and edges."
+                    }.into();
+                }
+            }
+            Msg::CompareIntegral => {
+                self.compare_integral = !self.compare_integral;
+                self.cache.clear();
+            }
+            Msg::BeforeBaseline | Msg::RemovedBaseline => {
+                let view = if matches!(msg, Msg::BeforeBaseline) {
+                    CorrectionView::BeforeBaseline
+                } else {
+                    CorrectionView::RemovedBaseline
+                };
+                if self.correction_view == view && self.phase_preview.is_some() {
                     self.phase_preview = None;
                     self.cache.clear();
                 } else if self.docs[self.active].settings.baseline {
-                    self.preview_corrections(true);
+                    self.preview_corrections(view);
                 }
             }
             Msg::PhasePivot(pivot) => {
@@ -2119,7 +2836,7 @@ impl Workspace {
             Msg::Parameter(i, s) => {
                 self.params[i] = s;
                 if i < 2 && self.docs[self.active].can_phase_1d {
-                    self.preview_corrections(false);
+                    self.preview_corrections(CorrectionView::Pending);
                 } else {
                     self.phase_preview = None;
                     self.cache.clear();
@@ -2133,11 +2850,11 @@ impl Workspace {
             }
             Msg::BaselineAnchors(n) => {
                 self.opts.baseline_anchors = n;
-                self.preview_corrections(false);
+                self.preview_corrections(CorrectionView::Pending);
             }
             Msg::BaselineMethod(method) => {
                 self.opts.baseline_method = method;
-                self.preview_corrections(false);
+                self.preview_corrections(CorrectionView::Pending);
             }
             Msg::Estimate2D => {
                 if self.opts.signed_2d {
@@ -2191,14 +2908,25 @@ impl Workspace {
                     if d.raw.processed {
                         self.opts.reprocess_1d = self.opts.baseline || self.opts.auto_phase;
                     }
-                    self.preview_corrections(false);
+                    self.preview_corrections(CorrectionView::Pending);
                 }
             }
             Msg::Inspect(ppm) => {
                 let d = &mut self.docs[self.active];
                 let a = &d.spectrum.axes[0];
+                let (ppm, hz) = if self.sheet == Sheet::Integrals
+                    && let Some(i) = d.region_at(ppm)
+                {
+                    let (hi, lo, _) = d.regions[i];
+                    (
+                        (hi + lo) * 0.5,
+                        ((hi - lo) * 1.16).max(4. * a.step_ppm()) * a.frequency_mhz,
+                    )
+                } else {
+                    (ppm, 80.)
+                };
                 let center = (a.ppm(0) - ppm) / (a.step_ppm() * (a.points - 1) as f64);
-                let span = (80. / a.width_hz).min(1.);
+                let span = (hz / a.width_hz).min(1.);
                 let start = (center - span / 2.).clamp(0., 1. - span);
                 let mut view = d.view;
                 view.x = [start, start + span];
@@ -2207,7 +2935,11 @@ impl Workspace {
                 self.hover = None;
                 self.hover_atom = None;
                 self.selected = Some(ppm);
-                self.atom = self.linked_site(&self.docs[self.active], ppm, None);
+                self.atom = if matches!(self.sheet, Sheet::Integrals | Sheet::Ripples) {
+                    None
+                } else {
+                    self.linked_site(&self.docs[self.active], ppm, None)
+                };
                 self.cache.clear();
             }
             Msg::FidStart => self.fid_start = !self.fid_start,
@@ -2267,12 +2999,7 @@ impl Workspace {
             Msg::DiscardProcessing | Msg::Undo | Msg::Apply(_) => {
                 let d = &self.docs[self.active];
                 let undo = matches!(msg, Msg::Undo);
-                if undo
-                    && self.snapshots.last().is_some_and(|s| {
-                        s.active == self.active
-                            && s.documents[self.active].history.len() + 1 == d.history.len()
-                    })
-                {
+                if undo && self.last_applied_processing() {
                     return self.update(Msg::Restore);
                 }
                 if matches!(msg, Msg::DiscardProcessing)
@@ -2367,7 +3094,7 @@ impl Workspace {
                         results.fits.iter().find(|(name, _)| name == &self.source)
                 {
                     self.simulation = Default::default();
-                    self.docs[self.active].analysis = Some(fit.clone());
+                    self.docs[self.active].replace_analysis(Some(fit.clone()));
                     self.atom = self.selected.and_then(|p| self.docs[self.active].site(p));
                     self.cache.clear();
                     self.sheet = Sheet::Assignments;
@@ -2382,6 +3109,22 @@ impl Workspace {
                     self.closed = false;
                     self.replace_structure(s);
                 }
+            }
+            Msg::ExpandStructure => {
+                self.large_structure = !self.large_structure;
+                self.structure_part = None;
+                self.hover_atom = None;
+                self.cache.clear();
+            }
+            Msg::ShowPart(id) => {
+                self.structure_part = id;
+                self.hover_atom = None;
+                self.status = if id.is_some() {
+                    "Showing one connected part · analysis uses the full drawing"
+                } else {
+                    "Full drawing restored"
+                }
+                .into();
             }
             Msg::Atom(id) => {
                 self.atom = Some(id);
@@ -2402,7 +3145,7 @@ impl Workspace {
                             .into();
                     return Task::none();
                 }
-                self.checkpoint();
+                self.checkpoint("shift lock");
                 self.simulation
                     .edits
                     .remove(&crate::SimulationField::Shift(i));
@@ -2421,13 +3164,13 @@ impl Workspace {
                 if self.active == i {
                     return Task::none();
                 }
-                self.checkpoint();
+                self.checkpoint("experiment selection");
                 self.docs[i].include = !self.docs[i].include;
                 self.simulation = Default::default();
                 self.sheet = Sheet::Signals;
                 self.atom = None;
                 for doc in &mut self.docs {
-                    doc.analysis = None;
+                    doc.replace_analysis(None);
                 }
                 self.cache.clear();
                 self.results = None
@@ -2479,12 +3222,13 @@ impl Workspace {
                 match loaded {
                     Err(e) => self.status = e,
                     Ok((source, model)) => {
-                        self.checkpoint();
+                        self.checkpoint("model import");
                         self.set_structure(source);
                         self.docs[self.active].mixture = None;
                         self.component = None;
                         self.simulation.model = Some(model);
                         self.tab = Tab::Structure;
+                        self.tool = Tool::Zoom;
                         self.closed = false;
                         self.sheet_hidden = false;
                         self.sheet = Sheet::Simulation;
@@ -2517,7 +3261,37 @@ impl Workspace {
                     )?)))
                 });
             }
-            Msg::Fit | Msg::FitNear | Msg::FitFull => {
+            Msg::Partner(nucleus) => {
+                self.cancel();
+                self.checkpoint("coupling partner");
+                let coupled = &mut self.docs[self.active].coupled;
+                if let Some(i) = coupled.excluded.iter().position(|&n| n == nucleus) {
+                    coupled.excluded.remove(i);
+                } else {
+                    coupled.excluded.push(nucleus);
+                }
+                coupled.result = None;
+                self.status = "Coupling assumptions changed. Fit again or Undo.".into();
+                self.cache.clear();
+            }
+            Msg::FittedWindow => {
+                let d = &self.docs[self.active];
+                if let Some(result) = &d.coupled.result {
+                    let view = plot::View {
+                        x: result.x,
+                        ..Default::default()
+                    };
+                    self.change_view(view);
+                }
+            }
+            Msg::FitCoupled => return self.fit_splitting(),
+            Msg::Fit | Msg::FitNear | Msg::FitFull | Msg::FitShared => {
+                let shared = matches!(msg, Msg::FitShared);
+                if matches!(msg, Msg::Fit)
+                    && (self.docs[self.active].coupling_channel() || self.sheet == Sheet::Couplings)
+                {
+                    return self.fit_splitting();
+                }
                 let automatic = matches!(msg, Msg::Fit)
                     && self.simulation.edits.is_empty()
                     && self.simulation.model.is_none();
@@ -2555,14 +3329,16 @@ impl Workspace {
                                 spin::ProtonAssignment::Whole { prediction, fit } => Analysis {
                                     fragment: None,
                                     local_error: None,
-                                    initial: prediction.system.clone(),
-                                    lines: spin::lines(&fit.system, a.frequency_mhz)?,
-                                    prediction,
-                                    fit,
-                                    checks: case::check(
+                                    initial: fit.initial.clone(),
+                                    lines: fit.lines.clone(),
+                                    checks: case::check_after_fit(
                                         &text,
                                         &all.iter().map(Arc::as_ref).collect::<Vec<_>>(),
+                                        &prediction,
+                                        &fit,
                                     ),
+                                    prediction,
+                                    fit,
                                 },
                             };
                         Ok(Work::Fit(Arc::new(analysis)))
@@ -2572,7 +3348,14 @@ impl Workspace {
                     let a = &s.axes[0];
                     let model = draft.model(&m, &a.nucleus, prior.as_deref())?;
                     let mut prediction = model.prediction;
-                    let initial = model.start;
+                    let replay = prior
+                        .as_ref()
+                        .filter(|a| shared && a.fit.group_widths.is_some());
+                    let initial = if let Some(a) = replay {
+                        a.fit.initial.clone()
+                    } else {
+                        model.start
+                    };
                     let mut fit_prior = prediction.system.clone();
                     if !local
                         && prior.as_ref().is_some_and(|a| a.local_error.is_some())
@@ -2611,14 +3394,33 @@ impl Workspace {
                         if !model.satellites.is_empty() {
                             return Err("External satellite pairs require Fit near starts.".into());
                         }
-                        spin::fit_from_with_cancel(
-                            &fit_prior,
-                            &initial,
-                            &ppm,
-                            &y,
-                            a.frequency_mhz,
-                            || stop.load(Ordering::Relaxed),
-                        )?
+                        if let Some(previous) = replay {
+                            previous.fit.refit_common_width(
+                                &fit_prior,
+                                &ppm,
+                                &y,
+                                a.frequency_mhz,
+                                || stop.load(Ordering::Relaxed),
+                            )?
+                        } else if a.nucleus == "1H" {
+                            spin::refine_assignment_with_cancel(
+                                &fit_prior,
+                                &initial,
+                                &ppm,
+                                &y,
+                                a.frequency_mhz,
+                                || stop.load(Ordering::Relaxed),
+                            )?
+                        } else {
+                            spin::fit_from_with_cancel(
+                                &fit_prior,
+                                &initial,
+                                &ppm,
+                                &y,
+                                a.frequency_mhz,
+                                || stop.load(Ordering::Relaxed),
+                            )?
+                        }
                     };
                     let local_error = if local {
                         Some(
@@ -2637,7 +3439,12 @@ impl Workspace {
                     let checks = if local {
                         Err("Local refinement does not test whole-structure identity.".into())
                     } else {
-                        case::check(&text, &all.iter().map(Arc::as_ref).collect::<Vec<_>>())
+                        case::check_after_fit(
+                            &text,
+                            &all.iter().map(Arc::as_ref).collect::<Vec<_>>(),
+                            &prediction,
+                            &fit,
+                        )
                     };
                     Ok(Work::Fit(Arc::new(Analysis {
                         fragment: if local {
@@ -2671,10 +3478,25 @@ impl Workspace {
                         }
                         self.status = e;
                     }
+                    Ok(Work::Coupled(result)) => {
+                        self.checkpoint("heteronuclear fit");
+                        self.status = format!(
+                            "{} · conditional on the selected partners. Check phase and decoupling.",
+                            result.label()
+                        );
+                        self.docs[self.active].coupled.result = Some(result);
+                        self.sheet = Sheet::Couplings;
+                        self.sheet_hidden = false;
+                        self.tab = Tab::Structure;
+                        self.closed = false;
+                        self.phase_preview = None;
+                        self.hide_simulation = false;
+                        self.hide_residual = false;
+                        self.overlay = None;
+                        self.cache.clear();
+                    }
                     Ok(Work::Mixture(result, library)) => {
-                        if self.docs[self.active].mixture.is_some() {
-                            self.checkpoint();
-                        }
+                        self.checkpoint("mixture fit");
                         self.spin_library = Some(library);
                         self.component = None;
                         self.closed = false;
@@ -2714,6 +3536,7 @@ impl Workspace {
                             }
                         }
                         self.snapshots.clear();
+                        self.redos.clear();
                         let index = self.docs.len();
                         self.docs.extend(docs);
                         self.select(index);
@@ -2734,7 +3557,7 @@ impl Workspace {
                         self.status = format!("Opened {count} {noun}");
                     }
                     Ok(Work::Difference(d)) => {
-                        self.checkpoint();
+                        self.checkpoint("blank subtraction");
                         let original = self.active;
                         let blank_scale = self.blank_scale.clone();
                         self.docs.push(*d);
@@ -2746,7 +3569,7 @@ impl Workspace {
                             "Spectrum updated · difference in black, original overlaid".into();
                     }
                     Ok(Work::Process(mut d, undo)) => {
-                        self.checkpoint();
+                        self.checkpoint("processing change");
                         let old = &mut self.docs[self.active];
                         if d.spectrum
                             .axes
@@ -2769,6 +3592,11 @@ impl Workspace {
                         } else {
                             None
                         };
+                        if d.settings.shift_ppm != 0.
+                            && d.settings.shift_ppm == old.settings.shift_ppm
+                        {
+                            d.marker = old.marker.clone();
+                        }
                         d.difference = old.difference.clone();
                         d.history = std::mem::take(&mut old.history);
                         if undo {
@@ -2777,23 +3605,60 @@ impl Workspace {
                             d.history.push(old.settings.clone())
                         }
                         d.include = old.include;
-                        d.area_units = old.area_units;
+                        d.reset_area();
+                        // Partner decoupling is specific to the acquisition, not to phase or baseline.
+                        d.coupled.excluded = std::mem::take(&mut old.coupled.excluded);
                         let mut normalization = "";
-                        if let Some(p) = old.area_reference {
+                        // The demo also has a known count on its initial automatic pick.
+                        if (old.area_reference.is_some() || old.area_calibrated())
+                            && let Some(prior) = old.area_group()
+                        {
                             let axis = &d.spectrum.axes[0];
-                            let tolerance = (1. / axis.frequency_mhz).max(1.5 * axis.step_ppm());
-                            let mut near = d
-                                .groups
-                                .iter()
-                                .filter(|g| g.area > 0. && (g.ppm - p - offset).abs() <= tolerance);
+                            let tolerance = (1. / axis.frequency_mhz)
+                                .max(1.5 * axis.step_ppm().max(old.spectrum.axes[0].step_ppm()));
+                            let mut near = d.groups.iter().filter(|g| {
+                                g.area > 0. && (g.ppm - prior.ppm - offset).abs() <= tolerance
+                            });
                             if let Some(g) = near.next()
                                 && near.next().is_none()
                             {
                                 d.area_reference = Some(g.ppm);
+                                d.area_basis = match old.area_basis {
+                                    AreaBasis::Model(_) => {
+                                        normalization =
+                                            " · model count cleared, confirm the reference again";
+                                        AreaBasis::Ratio
+                                    }
+                                    AreaBasis::Manual(anchor) | AreaBasis::Example(anchor) => {
+                                        // Keep the original calibrated area across consecutive
+                                        // edits. A surviving center can hide a lost limb.
+                                        let [a, b] = prior.interval_ppm;
+                                        let [x, y] = g.interval_ppm;
+                                        let before =
+                                            old.peaks.iter().filter(|p| (a..=b).contains(*p));
+                                        let after = d.peaks.iter().filter(|p| (x..=y).contains(*p));
+                                        let unchanged = before.clone().count()
+                                            == after.clone().count()
+                                            && before
+                                                .zip(after)
+                                                .all(|(p, q)| (q - p - offset).abs() <= tolerance);
+                                        if unchanged
+                                            && (g.area - anchor).abs() <= 0.15 * anchor.abs()
+                                        {
+                                            old.area_basis
+                                        } else {
+                                            normalization = " · reference lines or area changed, confirm the count";
+                                            AreaBasis::Ratio
+                                        }
+                                    }
+                                    AreaBasis::Ratio => AreaBasis::Ratio,
+                                };
+                                if d.area_calibrated() {
+                                    d.area_units = old.area_units;
+                                }
                             } else {
-                                d.area_units = 1;
                                 normalization =
-                                    " · integration reference lost, reset to automatic 1 H";
+                                    " · integration reference lost, reset to area ratios";
                             }
                         }
                         if old.pick_percent != d.pick_percent {
@@ -2804,7 +3669,7 @@ impl Workspace {
                         *old = *d;
                         if shared {
                             for doc in &mut self.docs {
-                                doc.analysis = None;
+                                doc.replace_analysis(None);
                             }
                         }
                         self.select(self.active);
@@ -2820,7 +3685,7 @@ impl Workspace {
                         return iced::widget::operation::focus("results-list");
                     }
                     Ok(Work::Fit(a)) => {
-                        self.checkpoint();
+                        self.checkpoint("spin fit");
                         self.hide_simulation = false;
                         self.hide_residual = false;
                         self.simulation = Default::default();
@@ -2838,6 +3703,7 @@ impl Workspace {
                         };
                         self.sheet_hidden = false;
                         self.tab = Tab::Structure;
+                        self.tool = Tool::Zoom;
                         self.closed = false;
                         self.status = if a.fragment==Some(FragmentStatus::Ambiguous){
                             "Ambiguous fragment. Another assignment fits similarly. Check independent correlations."
@@ -2845,13 +3711,20 @@ impl Workspace {
                             "Tentative local assignment. Select a site to inspect its multiplet. Unmodeled signals remain."
                         }else if a.local_error.is_some() {
                             "Local fit only. Inspect the residual and check signals outside the fitted windows."
+                        } else if a.fit.poor_match {
+                            "Poor spectral fit. Review unexplained signals."
                         } else if a.conflict() {
-                            "Poor match. Review unexplained signal."
+                            "Check structure. The independent shift and signal count screen found a conflict."
+                        } else if a.fit.clustered {
+                            "Approximate fit. Review the couplings between clusters."
                         } else {
                             "Fit complete. Review residual and assignments."
                         }
                         .into();
-                        self.docs[self.active].analysis = Some(a);
+                        if self.docs[self.active].replace_analysis(Some(a)) {
+                            self.status
+                                .push_str(" Confirm the reference again for this fit.");
+                        }
                         self.atom = self.selected.and_then(|p| self.docs[self.active].site(p));
                         self.cache.clear();
                     }
@@ -2976,6 +3849,14 @@ mod tests {
         let _ = w.update(Msg::Restore);
         assert!(w.docs[0].analysis.is_none());
         assert_eq!(w.simulation.edits[&Linewidth], "8.5");
+        let _ = w.update(Msg::Redo);
+        assert_eq!(w.docs[0].analysis.as_ref().unwrap().local_error, Some(0.01));
+        assert!(w.simulation.edits.is_empty());
+        let _ = w.update(Msg::Restore);
+        let _ = w.update(Msg::EditStart(Linewidth, "1.3".into()));
+        let _ = w.update(Msg::Redo);
+        assert_eq!(w.simulation.edits[&Linewidth], "1.3");
+        assert!(w.docs[0].analysis.is_none());
     }
 
     #[test]
@@ -3038,7 +3919,7 @@ mod tests {
         let original = w.docs[0].spectrum.clone();
         let _ = w.update(Msg::Pan);
         let _ = w.update(Msg::Tab(Tab::Process));
-        assert!(!w.pan);
+        assert_ne!(w.tool, Tool::Pan);
         let _ = w.update(Msg::Plot(plot::Action::Pivot(7.5)));
         let _ = w.update(Msg::Parameter(0, "12.25".into()));
         let pivot = w.phase_preview.as_ref().unwrap()[64];
@@ -3163,6 +4044,20 @@ mod tests {
         assert!(preview.iter().zip(&before.data).all(|(actual, expected)| {
             (actual - expected.re).abs() < 1e-7 * expected.re.abs().max(1.)
         }));
+        let _ = w.update(Msg::RemovedBaseline);
+        let curve = w.phase_preview.as_ref().unwrap();
+        let after = &w.docs[0].spectrum.data;
+        assert_eq!(curve.len(), before.data.len());
+        assert!(
+            curve
+                .iter()
+                .zip(after)
+                .zip(&before.data)
+                .all(|((&v, a), b)| { (v + a.re - b.re).abs() < 1e-7 * b.re.abs().max(1.) })
+        );
+        let _ = w.update(Msg::RemovedBaseline);
+        assert!(w.phase_preview.is_none());
+        let _ = w.update(Msg::BeforeBaseline);
         let _ = w.update(Msg::BeforeBaseline);
         assert!(w.phase_preview.is_none());
     }
@@ -3216,6 +4111,140 @@ mod tests {
     }
 
     #[test]
+    fn stage_carbon_marker_without_moving_the_axis_or_overwriting_the_selected_offset() {
+        let mut w = Workspace {
+            docs: example_set().unwrap(),
+            ..Workspace::default()
+        };
+        w.select(1);
+        assert!(w.docs[0].marker.is_none());
+        assert!(w.docs[2].marker.is_none());
+        let d = &w.docs[1];
+        let m = d.marker.clone().unwrap();
+        assert_eq!(m.standard, "TMS candidate");
+        assert!((m.observed - 0.010).abs() < 0.002);
+        assert!(m.evidence.contains("77.16"));
+        let before = d.spectrum.clone();
+        let _ = w.update(Msg::Tab(Tab::Reference));
+        let _ = w.update(Msg::SolventReference(m.observed, m.target));
+        assert_eq!(w.selected, Some(m.observed));
+        assert_eq!(w.reference, "0");
+        assert!(Arc::ptr_eq(&before, &w.docs[1].spectrum));
+        let d = &w.docs[1];
+        let mut settings = d.settings.clone();
+        settings.shift_ppm = 0.22;
+        let changed = Document::new(d.name.clone(), d.raw.clone(), settings).unwrap();
+        assert!(changed.marker.is_none());
+        let _ = w.update(Msg::Finished(
+            w.job,
+            Ok(Work::Process(Box::new(changed), false)),
+        ));
+        assert!(
+            (w.docs[1].spectrum.axes[0].center_ppm - before.axes[0].center_ppm - 0.22).abs() < 1e-9
+        );
+        let _ = w.update(Msg::Restore);
+        assert!(w.docs[1].marker.is_some());
+        assert_eq!(w.docs[1].settings.shift_ppm, 0.);
+    }
+
+    #[test]
+    fn reprocessing_preserves_the_original_reference_and_checks_every_member() {
+        let mut w = imported(0.);
+        let ppm = w.docs[0].area_group().unwrap().ppm;
+        let initial = w.docs[0].area_group().unwrap().area;
+        let _ = w.update(Msg::AreaUnits(3));
+        for factor in [1.10, 1.17] {
+            let mut changed = w.docs[0].clone();
+            changed
+                .groups
+                .iter_mut()
+                .find(|g| g.ppm == ppm)
+                .unwrap()
+                .area = initial * factor;
+            let _ = w.update(Msg::Finished(
+                w.job,
+                Ok(Work::Process(Box::new(changed), false)),
+            ));
+            assert_eq!(w.docs[0].area_calibrated(), factor < 1.15);
+        }
+        assert_eq!(w.docs[0].area_reference, Some(ppm));
+        assert!(w.status.contains("confirm the count"));
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[0].area_units, 3);
+        let mut changed = w.docs[0].clone();
+        // Same center, same area, different membership.
+        changed.peaks.push(ppm + 0.002);
+        let _ = w.update(Msg::Finished(
+            w.job,
+            Ok(Work::Process(Box::new(changed), false)),
+        ));
+        assert!(!w.docs[0].area_calibrated());
+        assert!(w.status.contains("confirm the count"));
+    }
+
+    #[test]
+    fn lone_subthreshold_pick_has_no_implicit_unit_area() {
+        let mut w = imported(0.);
+        let mut spectrum = (*w.docs[0].raw).clone();
+        spectrum.data[107].re += 0.003;
+        let ppm = spectrum.axes[0].ppm(107);
+        let opts = Document::defaults(&spectrum);
+        w.docs[0] = Document::new("weak".into(), Arc::new(spectrum), opts).unwrap();
+        let _ = w.update(Msg::ClearPeaks);
+        let _ = w.update(Msg::Plot(plot::Action::Pick(ppm - 0.05, ppm + 0.05, None)));
+        assert_eq!(w.docs[0].groups.len(), 1);
+        assert!(w.docs[0].area_group().is_none());
+        let _ = w.update(Msg::Integration);
+        let d = &w.docs[0];
+        assert_eq!(d.regions.len(), 1);
+        assert_eq!(d.region_reference, None);
+        assert_eq!(d.relative_integral(0), None);
+        let _ = w.update(Msg::Units(3));
+        assert!(!w.docs[0].area_calibrated());
+        let _ = w.update(Msg::RegionReference(0));
+        assert_eq!(w.docs[0].relative_integral(0), Some(1.));
+        let _ = w.update(Msg::Units(3));
+        assert_eq!(w.docs[0].area_units, 3);
+        let _ = w.update(Msg::Restore);
+        let _ = w.update(Msg::Restore);
+        assert!(w.docs[0].area_group().is_none());
+        assert_eq!(w.docs[0].integral_scale(), None);
+    }
+
+    #[test]
+    fn imported_areas_need_explicit_calibration_and_a_valid_reference() {
+        let mut w = imported(0.);
+        assert!(!w.docs[0].area_calibrated());
+        let p = w.docs[0].area_group().unwrap().ppm;
+        let _ = w.update(Msg::AreaUnits(6));
+        assert_eq!(w.docs[0].area_reference, Some(p));
+        let mut changed = w.docs[0].clone();
+        changed.groups.retain(|g| g.ppm != p);
+        let _ = w.update(Msg::Finished(
+            w.job,
+            Ok(Work::Process(Box::new(changed), false)),
+        ));
+        let d = &w.docs[0];
+        assert_ne!(d.area_group().unwrap().ppm, p);
+        assert!(d.area_reference.is_none());
+        assert!(!d.area_calibrated());
+        assert_eq!(d.area_units, 1);
+        assert!(w.status.contains("reference lost"));
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[0].area_reference, Some(p));
+        assert_eq!(w.docs[0].area_units, 6);
+        assert!(w.docs[0].area_calibrated());
+        let _ = w.update(Msg::AutoArea);
+        for group in &mut w.docs[0].groups {
+            group.area = 0.;
+        }
+        let _ = w.update(Msg::Normalize(p));
+        let _ = w.update(Msg::AreaUnits(2));
+        assert!(w.docs[0].area_reference.is_none());
+        assert!(!w.docs[0].area_calibrated());
+    }
+
+    #[test]
     fn correcting_a_trace_keeps_the_normalization_target_and_undo_restores_the_fit() {
         let mut w = Workspace::default();
         let _ = w.update(Msg::Demo);
@@ -3253,10 +4282,16 @@ mod tests {
         ));
         assert!(w.docs[0].mixture.is_none());
         assert_eq!(w.docs[0].area_units, 2);
+        assert!(w.docs[0].area_calibrated());
         assert!((w.docs[0].area_reference.unwrap() - p - 0.05).abs() < 0.001);
         let _ = w.update(Msg::Restore);
         assert!(w.docs[0].mixture.is_some());
         assert_eq!(w.docs[0].area_reference, Some(p));
+        let _ = w.update(Msg::Redo);
+        assert!(w.docs[0].mixture.is_none());
+        assert!((w.docs[0].area_reference.unwrap() - p - 0.05).abs() < 0.001);
+        let _ = w.update(Msg::Restore);
+        assert!(w.docs[0].mixture.is_some());
         let mut new = w.docs[0].clone();
         new.groups.clear();
         let _ = w.update(Msg::Finished(
@@ -3264,6 +4299,8 @@ mod tests {
             Ok(Work::Process(Box::new(new), false)),
         ));
         assert_eq!(w.docs[0].area_units, 1);
+        assert!(w.docs[0].area_reference.is_none());
+        assert!(!w.docs[0].area_calibrated());
         assert!(w.status.contains("reference lost"));
     }
 
@@ -3303,5 +4340,103 @@ mod tests {
         assert!(w.docs[0].analysis.as_ref().unwrap().conflict());
         let _ = w.update(Msg::Formula("C3H6O".into()));
         assert!(w.results.is_none());
+    }
+
+    #[test]
+    fn karplus_review_gates_constrained_or_conflicted_fits_and_exports_details() {
+        let mut mol = structure::parse("ClC(Br)C(Cl)Br").unwrap();
+        let mut c = structure::Conformer {
+            weight: 1.,
+            xyz: std::collections::BTreeMap::new(),
+            hydrogens: std::collections::BTreeMap::new(),
+        };
+        for (side, [parent, cl, br]) in [[2, 1, 3], [4, 5, 6]].into_iter().enumerate() {
+            let x = side as f64 * 1.54;
+            c.xyz.insert(parent, [x, 0., 0.]);
+            for (i, (id, length)) in [(0, 1.09), (cl, 1.77), (br, 1.94)].into_iter().enumerate() {
+                let a = i as f64 * std::f64::consts::TAU / 3. + side as f64 * std::f64::consts::PI;
+                let r = length * (8f64).sqrt() / 3.;
+                let point = [
+                    x + (2. * side as f64 - 1.) * length / 3.,
+                    r * a.cos(),
+                    r * a.sin(),
+                ];
+                if id == 0 {
+                    c.hydrogens.insert(parent, vec![point]);
+                } else {
+                    c.xyz.insert(id, point);
+                }
+            }
+        }
+        mol.conformers.push(c);
+        let axis = renmr::Axis {
+            nucleus: "1H".into(),
+            frequency_mhz: 400.,
+            width_hz: 2000.,
+            center_ppm: 2.,
+            points: 8192,
+            ..Default::default()
+        };
+        let mut prediction = mol.predict("1H").unwrap();
+        for (s, ppm) in prediction.system.spins.iter_mut().zip([1., 3.]) {
+            s.ppm = ppm;
+            s.pinned = true;
+        }
+        prediction.system.couplings[0].hz = 4.;
+        let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
+        let measured = spin::simulate(&prediction.system, &ppm, axis.frequency_mhz).unwrap();
+        let fit = spin::fit(&prediction.system, &ppm, &measured, axis.frequency_mhz).unwrap();
+        let raw = Arc::new(renmr::Dataset {
+            processed: true,
+            axes: vec![axis.clone()],
+            data: measured.iter().map(|&re| renmr::C::new(re, 0.)).collect(),
+            ..Default::default()
+        });
+        let mut doc = Document::new("karplus.dx".into(), raw, Options::default()).unwrap();
+        let base = Analysis {
+            initial: prediction.system.clone(),
+            lines: spin::lines(&fit.system, axis.frequency_mhz).unwrap(),
+            prediction,
+            fit,
+            checks: Err("none".into()),
+            fragment: None,
+            local_error: None,
+        };
+        let flagged = base.geometry_review(&mol, &axis);
+        assert!(flagged[0].review);
+        doc.analysis = Some(Arc::new(base.clone()));
+        let mut w = Workspace::default();
+        w.docs.push(doc);
+        w.molecule = Some(mol.clone());
+        let report = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
+        assert!(report.contains("Karplus review · vicinal ³JHH (Hz)"));
+        assert!(report.contains("Check geometry · Review |J| over 4 Hz"));
+
+        // Constrained J near a search limit or narrow window withholds the UI flag.
+        let mut clipped = base.clone();
+        clipped.fit.coupling_bounds_hz[0] = [3.95, 8.0];
+        let checks = clipped.geometry_review(&mol, &axis);
+        assert!(!checks[0].review && checks[0].note.contains("constrained"));
+
+        // Poor match or high local residual withholds the UI flag.
+        let mut poor = base.clone();
+        poor.local_error = Some(0.4);
+        let checks = poor.geometry_review(&mol, &axis);
+        assert!(!checks[0].review && checks[0].note.contains("residuals"));
+
+        // Flat drawing (no 3D conformers) prints the unavailable note instead.
+        let mut flat = mol.clone();
+        flat.conformers.clear();
+        w.molecule = Some(flat);
+        let flat_report = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
+        assert!(flat_report.contains("Karplus review unavailable"));
+
+        // Stale structure revision produces no Karplus rows and marks review unavailable.
+        let mut edited = mol;
+        edited.revision = "edited".into();
+        w.molecule = Some(edited);
+        let stale_report = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
+        assert!(!stale_report.contains("Karplus review · vicinal"));
+        assert!(stale_report.contains("Karplus review unavailable"));
     }
 }

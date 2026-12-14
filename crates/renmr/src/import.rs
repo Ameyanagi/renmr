@@ -51,23 +51,31 @@ pub fn possible(name: &str) -> bool {
 
 /// Import a single acquisition from a set of basename/byte pairs.
 pub fn read(files: &[(&str, &[u8])]) -> Result<Dataset> {
+    let mut records = read_records(files)?;
+    if records.len() != 1 {
+        return Err("Multiple VNMR FIDs in this series. Use import or open_all.".into());
+    }
+    Ok(records.pop().unwrap())
+}
+
+fn read_records(files: &[(&str, &[u8])]) -> Result<Vec<Dataset>> {
     let get = |key: &str| {
         files
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(key))
             .map(|x| x.1)
     };
-    let dataset = if let Some(par) = get("procpar") {
-        varian::read(
+    let records = if let Some(par) = get("procpar") {
+        varian::read_all(
             get("fid").ok_or("Varian folder is missing fid")?,
             &String::from_utf8_lossy(par),
         )?
     } else if get("acqus").is_some() || get("procs").is_some() {
-        bruker::read(files)?
+        vec![bruker::read(files)?]
     } else if let [(_, data)] = files
         && data.starts_with(b"JEOL.NMR")
     {
-        jeol::read(data)?
+        vec![jeol::read(data)?]
     } else if let [(name, data)] = files
         && (data.starts_with(b"##")
             || matches!(
@@ -75,25 +83,27 @@ pub fn read(files: &[(&str, &[u8])]) -> Result<Dataset> {
                 Some("dx" | "jdx" | "jcamp")
             ))
     {
-        jcamp::read(&String::from_utf8_lossy(data))?
+        vec![jcamp::read(&String::from_utf8_lossy(data))?]
     } else if files.iter().any(|(n, b)| extra::recognizes(n, b)) {
-        extra::read(files)?
+        vec![extra::read(files)?]
     } else {
         return Err("Unrecognized experiment. For Bruker or Varian include the acquisition parameter files.".into());
     };
-    if dataset.axes.iter().any(|a| {
-        a.points < 2
-            || !(a.width_hz > 0. && a.frequency_mhz > 0.)
-            || !a.frequency_mhz.is_finite()
-            || !a.step_ppm().is_finite()
-            || a.step_ppm() <= 0.
-            || !a.center_ppm.is_finite()
-            || !a.delay.is_finite()
-    }) || dataset.data.iter().any(|x| !x.is_finite())
-    {
-        return Err("Non-finite samples or invalid calibration".into());
+    for dataset in &records {
+        if dataset.axes.iter().any(|a| {
+            a.points < 2
+                || !(a.width_hz > 0. && a.frequency_mhz > 0.)
+                || !a.frequency_mhz.is_finite()
+                || !a.step_ppm().is_finite()
+                || a.step_ppm() <= 0.
+                || !a.center_ppm.is_finite()
+                || !a.delay.is_finite()
+        }) || dataset.data.iter().any(|x| !x.is_finite())
+        {
+            return Err("Non-finite samples or invalid calibration".into());
+        }
     }
-    Ok(dataset)
+    Ok(records)
 }
 
 /// Import all experiments without mixing identically named files across directories.
@@ -142,7 +152,19 @@ pub fn import(files: &[(String, Vec<u8>)]) -> Vec<Experiment> {
                 out.push((format!("{dir}/{}", file.0), read(&[params, file])));
             }
         } else {
-            out.push((dir.to_owned(), read(&group)));
+            match read_records(&group) {
+                Ok(records) => {
+                    for dataset in records {
+                        let label = match &dataset.array_step {
+                            Some(step) if dir.is_empty() => format!("VNMR/{step}"),
+                            Some(step) => format!("{dir}/{step}"),
+                            None => dir.to_owned(),
+                        };
+                        out.push((label, Ok(dataset)));
+                    }
+                }
+                Err(e) => out.push((dir.to_owned(), Err(e))),
+            }
         }
     }
     out
@@ -251,9 +273,13 @@ pub fn open_all(path: &Path) -> Result<Vec<Experiment>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open(path: &Path) -> Result<Dataset> {
-    open_all(path)?
+    let first = open_all(path)?
         .into_iter()
         .next()
         .ok_or("No acquisition found")?
-        .1
+        .1?;
+    if first.array_step.as_ref().is_some_and(|step| step.total > 1) {
+        return Err("Multiple VNMR FIDs in this series. Use open_all.".into());
+    }
+    Ok(first)
 }

@@ -5,6 +5,44 @@ use renmr::spin;
 use renmr::{case::Experiment, structure};
 use std::fmt::Write;
 
+impl Document {
+    /// Identity of the decoded acquisition. Only compute it on first
+    /// inspection or export, never on the hot path for opening planes.
+    pub(crate) fn input_id(&self) -> &str {
+        self.input_id.get_or_init(|| {
+            use renmr::Mode;
+            use sha2::{Digest, Sha256};
+            let raw = &self.raw;
+            let mut hash = Sha256::new();
+            hash.update(b"ReNMR input v1\0");
+            hash.update([u8::from(raw.processed)]);
+            hash.update((raw.axes.len() as u64).to_le_bytes());
+            for a in &raw.axes {
+                hash.update((a.nucleus.len() as u64).to_le_bytes());
+                hash.update(a.nucleus.as_bytes());
+                hash.update((a.points as u64).to_le_bytes());
+                for v in [a.width_hz, a.frequency_mhz, a.center_ppm, a.delay] {
+                    hash.update(v.to_le_bytes());
+                }
+                let mode = match a.mode {
+                    Mode::Direct => 0,
+                    Mode::Qf => 1,
+                    Mode::States => 2,
+                    Mode::StatesTppi => 3,
+                    Mode::EchoAntiecho => 4,
+                    Mode::Tppi => 5,
+                };
+                hash.update([mode, u8::from(a.conjugate)]);
+            }
+            for v in &raw.data {
+                hash.update(v.re.to_le_bytes());
+                hash.update(v.im.to_le_bytes());
+            }
+            format!("{:x}", hash.finalize())
+        })
+    }
+}
+
 pub fn encode(
     d: &Document,
     report: bool,
@@ -102,6 +140,10 @@ fn csv(d: &Document, mixture: Option<&renmr::spin::MixtureFit>) -> String {
         } else {
             "ppm,measured\n"
         });
+        if d.coupled.result.is_some() && mixture.is_none() {
+            out.pop();
+            out.push_str(",window_fit,window_residual,window_baseline\n");
+        }
         for (i, z) in s.data.iter().enumerate() {
             write!(out, "{},{}", x.ppm(i), z.re).unwrap();
             if let Some(m) = mixture {
@@ -113,6 +155,21 @@ fn csv(d: &Document, mixture: Option<&renmr::spin::MixtureFit>) -> String {
                 .unwrap();
             } else if let Some(a) = &d.analysis {
                 write!(out, ",{},{}", a.fit.simulated[i], a.fit.residual[i]).unwrap();
+            }
+            if let Some(r) = d.coupled.result.as_ref().filter(|_| mixture.is_none()) {
+                if r.window.contains(&i)
+                    && r.fit.evidence != renmr::spin::heteronuclear::Evidence::NoSignal
+                {
+                    let k = i - r.window.start;
+                    write!(
+                        out,
+                        ",{},{},{}",
+                        r.fit.simulated[k], r.fit.residual[k], r.fit.baseline[k]
+                    )
+                    .unwrap();
+                } else {
+                    out.push_str(",,,");
+                }
             }
             out.push('\n');
         }
@@ -244,7 +301,14 @@ fn linked_experiments(out: &mut String, w: &Workspace) {
     }
     out.push_str("Carbon links via HSQC are tentative. A shared window cannot distinguish candidates. Height alone cannot identify a site.\n");
     for (i, doc) in &docs {
-        writeln!(out, "  [{}] {}", i + 1, doc.name).unwrap();
+        writeln!(
+            out,
+            "  [{}] {}   Input ID {}",
+            i + 1,
+            doc.name,
+            doc.input_id()
+        )
+        .unwrap();
         if let Some(note) = links.component_hint(doc) {
             writeln!(out, "  {note}").unwrap();
         }
@@ -362,7 +426,7 @@ fn text_report(
     workspace: Option<&Workspace>,
 ) -> String {
     let s = &d.spectrum;
-    let parsed = if workspace.is_none() && d.analysis.is_some() {
+    let parsed = if workspace.is_none() && !source.trim().is_empty() {
         structure::parse_unlaid(source).ok()
     } else {
         None
@@ -385,6 +449,12 @@ fn text_report(
         ),
         None => format!("ReNMR {version}   |   {}   |   {}\n", d.name, d.label()),
     };
+    writeln!(
+        out,
+        "Input ID   {}   SHA-256 of decoded axes and samples v1",
+        d.input_id()
+    )
+    .unwrap();
     let mut warnings: Vec<_> = s.warnings.iter().collect();
     if let Some(difference) = &d.difference {
         writeln!(
@@ -435,11 +505,20 @@ fn text_report(
             .unwrap();
         }
     }
+    if let Some(step) = &d.raw.array_step {
+        writeln!(
+            out,
+            "VNMR series   {} of {}   {} = {} {}",
+            step.number, step.total, step.parameter, step.value, step.unit
+        )
+        .unwrap();
+    }
     if let Some(scans) = d.raw.scans {
         writeln!(out, "Scans   {scans}").unwrap();
     }
     if let Some(gain) = d.raw.receiver_gain {
-        writeln!(out, "Receiver gain   {gain}").unwrap();
+        let unit = if d.raw.vendor == "Varian" { " dB" } else { "" };
+        writeln!(out, "Receiver gain   {gain}{unit}").unwrap();
     }
     if s.axes.len() == 1
         && d.quality.is_none()
@@ -454,7 +533,7 @@ fn text_report(
             out,
             "\nSignal checks   {}",
             if q.issues.is_empty() {
-                "Checks clear. Verify weak signals visually."
+                "No trace-wide flags. Review weak signals and areas separately."
             } else {
                 "Review signal"
             }
@@ -465,6 +544,15 @@ fn text_report(
             q.negative_percent, q.baseline_percent).unwrap();
         for issue in &q.issues {
             writeln!(out, "- {issue}").unwrap();
+        }
+        use renmr::process::RingingStatus;
+        match d.picks.ringing {
+            RingingStatus::CoherentWings { supporting_windows: [left, right], .. } => {
+                writeln!(out, "Ripple review   Coherent oscillation in {left} and {right} windows on opposite sides. No individual detections classified.").unwrap();
+            }
+            RingingStatus::Unavailable => out.push_str("Ripple review   Unavailable. Check FID length, quadrature and zero fill (2× or greater).\n"),
+            RingingStatus::NoTail => out.push_str("Ripple review   No substantial coherent FID tail detected.\n"),
+            RingingStatus::Localized | RingingStatus::Inconclusive => {}
         }
         warnings.retain(|w| !q.issues.contains(w));
     }
@@ -543,7 +631,7 @@ fn text_report(
                 if s.axes.len() == 1 {
                     write!(out, " ({})", crate::work::baseline_name(p.baseline_method)).unwrap();
                 }
-                write!(out, "   Target anchors {}", p.baseline_anchors).unwrap();
+                write!(out, "   Smoothing intervals {}", p.baseline_anchors).unwrap();
             }
         }
         out.push('\n');
@@ -562,24 +650,166 @@ fn text_report(
         )
         .unwrap();
     }
-    if !d.regions.is_empty() {
-        out.push_str("\nIntegrals\nFrom (ppm)\tTo (ppm)\tArea (intensity × ppm)\tRelative\n");
-        for (a, b, v) in &d.regions {
+    if let Some(m) = &d.marker {
+        let state = if d.settings.shift_ppm == 0. {
+            "proposal only, unapplied"
+        } else {
+            "selected, identity unverified"
+        };
+        writeln!(out, "Reference evidence · {} ({state})   Original {:.6} ppm to {:.6} ppm   Offset {:+.6} ppm", m.standard, m.observed, m.target, m.target - m.observed).unwrap();
+        writeln!(out, "  {} {}", m.evidence, m.reason).unwrap();
+    }
+    if d.adjusted_signals {
+        out.push_str(
+            "Signals include edited or retained bounds. Check area ratios against the stated ranges.\n",
+        );
+    }
+    if d.custom_ranges && !d.regions.is_empty() {
+        let calibration = match d.integral_units {
+            Some(n) if matches!(d.integral_basis, crate::work::AreaBasis::Model(_)) => {
+                format!("{n} H (count adopted from proposed model)")
+            }
+            Some(n) if d.spectrum.axes[0].nucleus == "1H" => format!("{n} H"),
+            Some(n) => format!("{n} units"),
+            None => "1 (area ratios)".into(),
+        };
+        out.push_str("\nCustom integrals · measured independently of Signals\n");
+        if let Some(i) = d.region_reference {
+            if d.integral_scale().is_none() {
+                writeln!(out, "Reference region {} · normalization suspended", i + 1).unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "Reference region {} · absolute area = {calibration}",
+                    i + 1
+                )
+                .unwrap();
+            }
+        } else {
+            out.push_str("No reference selected · relative areas unavailable\n");
+        }
+        if let Some(warning) = d.integral_reference_warning() {
+            writeln!(out, "{warning}").unwrap();
+        }
+        let partial: Vec<_> = (0..d.regions.len()).map(|i| d.split_multiplet(i)).collect();
+        let notes = partial.contains(&true);
+        out.push_str("Region\tFrom (ppm)\tTo (ppm)\tArea (intensity × ppm)\tRelative");
+        if notes {
+            out.push_str("\tNote");
+        }
+        out.push('\n');
+        for (i, (a, b, v)) in d.regions.iter().enumerate() {
+            let value = d
+                .relative_integral(i)
+                .map_or_else(|| "—".into(), |val| format!("{val:.5}"));
+            write!(out, "{}\t{a:.6}\t{b:.6}\t{v:.8e}\t{value}", i + 1).unwrap();
+            if notes {
+                out.push_str(if partial[i] {
+                    "\tPartial multiplet · shared cut within one picked group"
+                } else {
+                    "\t—"
+                });
+            }
+            out.push('\n');
+        }
+        out.push_str("\nEndpoint comparison · signed area above a line joining the two endpoints. Sensitive to peaks and noise at the edges. Used for review only. Calibration uses the original area.\n");
+        for (i, &(hi, lo, _)) in d.regions.iter().enumerate() {
+            if let Some(check) = d.region_checks[i] {
+                let v = check.review;
+                for (high, ppm) in check.high_edges.into_iter().zip([hi, lo]) {
+                    if high {
+                        writeln!(out,"Region {} · signal at range edge {ppm:.6} ppm. Check for a clipped line or sloping baseline.",i+1).unwrap();
+                    }
+                }
+                writeln!(
+                    out,
+                    "Region {} above endpoint line   {:.8e} intensity × ppm",
+                    i + 1,
+                    v.above_line
+                )
+                .unwrap();
+                if check.baseline_sensitive {
+                    out.push_str(
+                        "Baseline-sensitive area. Report the range and verify its edges.\n",
+                    );
+                }
+                if check.baseline_sensitive && v.sign_changed() {
+                    out.push_str(
+                        "The area changes sign. Check both edges before using this range.\n",
+                    );
+                }
+            }
+            if d.cuts_with_signal(i).any(|cut| cut == lo) {
+                writeln!(
+                    out,
+                    "Signal at shared edge {lo:.6} ppm. Check whether the cut divides a line."
+                )
+                .unwrap();
+            }
+            if d.picks.below_cutoff([lo, hi]) {
+                writeln!(out,"Region {} includes a weak or unresolved manual line. Check baseline and neighboring tails.", i+1).unwrap();
+            }
+        }
+    }
+    if let Some((i, estimate)) = d.line_review {
+        let (hi, lo, raw) = d.regions[i];
+        writeln!(out,"\nSingle-line review · region {}   {hi:.6}–{lo:.6} ppm   measured {raw:.3e} intensity × ppm",i+1).unwrap();
+        if let Some(x) = estimate {
+            writeln!(out,"One Lorentzian above a local straight baseline · estimated area in this range {:.2e} intensity × ppm   center {:.5} ppm   width {:.3} Hz",x.area,x.center_ppm,d.spectrum.axes[0].frequency_mhz*x.fwhm_ppm).unwrap();
+            writeln!(out,"Fit interval {:.6}–{:.6} ppm   background at center {:.3e}   area on narrower fit {:.2e}   with quadratic background {:.2e}",x.support_ppm[0],x.support_ppm[1],x.background,x.inner_area,x.curved_area).unwrap();
+            out.push_str("Estimates include unresolved overlap. Tails, baseline curvature or ringing can bias all three. Review only. No calibration or assignment change.\n");
+        } else {
+            out.push_str("No reliable isolated-line estimate. Check resolution, noise, overlap and boundaries.\n");
+        }
+    }
+    if d.spectrum.axes.len() == 1 {
+        writeln!(out,"\nPicked lines in ppm, descending shift\n{} automatic detection{} (limit 500), {} current peak{} · minimum auto excursion {:.4e}\nShift (ppm)\tSample (a.u.)\tHeight (% of largest absolute sample)\tSource",d.picks.total,if d.picks.total == 1 { "" } else { "s" },d.peaks.len(),if d.peaks.len()==1 { "" } else { "s" },d.picks.threshold).unwrap();
+        for line in d.picks.lines() {
             writeln!(
                 out,
-                "{a:.6}\t{b:.6}\t{v:.8e}\t{:.4}",
-                v * d.integral_scale()
+                "{:.6}\t{:.7e}\t{:.4}\t{}",
+                line.ppm,
+                d.spectrum.data[line.index].re,
+                d.spectrum.data[line.index].re * d.picks.percent,
+                if d.picks.manual(line.ppm) {
+                    "Manual"
+                } else {
+                    "Auto"
+                }
+            )
+            .unwrap();
+        }
+        if let Some(note) = d.picks.missing_notice() {
+            writeln!(out, "{note}. Signal groups and areas may be incomplete.").unwrap();
+        }
+        if d.picks.edited() {
+            out.push_str("Signals use edited picks. The spin fit and structure screen use the underlying spectrum independently.\n");
+        }
+    }
+    if let Some(first) = d.picks.ripples.first() {
+        writeln!(out,"\nPossible truncation ripples · {} detections reviewed separately, 1/T = {:.5} Hz\nA real line can overlap a ripple. Kept lines return to Peaks. The trace is unchanged.\nMismatch is residual complex RMS / modeled ripple RMS.\nPosition (ppm)\tSample (a.u.)\tParent (ppm)\tMismatch (%)\tPeak list",d.picks.ripples.len(),first.spacing_hz).unwrap();
+        for r in d.picks.ripples.iter() {
+            writeln!(
+                out,
+                "{:.6}\t{:.7e}\t{:.6}\t{:.3}\t{}",
+                r.peak.ppm,
+                d.spectrum.data[r.peak.index].re,
+                r.parent,
+                100. * r.residual_fraction,
+                if d.picks.kept(r.peak) {
+                    "Kept"
+                } else {
+                    "Review"
+                }
             )
             .unwrap();
         }
     }
-    if !d.peaks.is_empty() {
-        out.push_str("\nPicked lines in ppm, descending shift\n");
-        for row in d.peaks.chunks(8) {
-            for p in row {
-                write!(out, "{p:10.5} ").unwrap();
+    if d.spectrum.axes[0].nucleus == "13C" && d.spectrum.axes.len() == 1 {
+        for &p in &d.peaks {
+            if let Some(parent) = d.weak_flank_parent(p) {
+                writeln!(out, "Weak flank pair   {p:.5} ppm near {parent:.5} ppm · excluded from HSQC proximity when both are in the same window").unwrap();
             }
-            out.push('\n');
         }
     }
     if !d.cross.is_empty() {
@@ -599,79 +829,194 @@ fn text_report(
     let groups = &d.groups;
     let reference = d.area_group();
     if let Some(g) = reference {
-        writeln!(
+        write!(
             out,
-            "\nRelative integration reference ({})   {:.5} ppm = {} H",
-            if d.area_reference.is_some() {
+            "\nRelative integration reference ({})   {:.5} ppm",
+            if matches!(d.area_basis, crate::work::AreaBasis::Model(_)) {
+                "count adopted from proposed model"
+            } else if matches!(d.area_basis, crate::work::AreaBasis::Example(_)) {
+                "example preset"
+            } else if d.area_reference.is_some() {
                 "selected"
             } else {
                 "automatic · favors large isolated groups"
             },
-            g.ppm,
-            d.area_units
+            g.ppm
         )
         .unwrap();
+        if d.area_calibrated() {
+            writeln!(out, " = {} H", d.area_units).unwrap();
+        } else {
+            out.push_str(" = 1.00 area ratio · H count not set\n");
+        }
+    } else if !groups.is_empty() {
+        out.push_str("No signal reference selected · area ratios unavailable\n");
+    }
+    if let Some((measured, model)) = d.matched_h() {
+        writeln!(out,"Matched windows excluding the reference   {measured:.2} relative H / {model} model H. Check overlap and relaxation.").unwrap();
+    }
+    if d.analysis.is_some()
+        && !d.area_calibrated()
+        && let Err(why) = d.suggested_count()
+    {
+        writeln!(out, "Model calibration withheld · {why}").unwrap();
+    }
+    if let Some(g) = reference
+        && groups
+            .iter()
+            .any(|m| d.area_reading(m, reference).discrepancy && m.ppm != g.ppm)
+    {
+        writeln!(out,"Review both sides of each area mismatch, including the reference at {:.5} ppm. The area ratio alone cannot identify the affected window.", g.ppm).unwrap();
     }
     if let Some(g) = reference.filter(|g| g.additional_lines > 0) {
-        writeln!(out,"Reference includes {} additional picked line(s) outside the main pattern. Check for overlap before interpreting H counts.",g.additional_lines).unwrap();
+        writeln!(out,"Reference includes {} additional picked line(s) outside the main pattern. Check for overlap before interpreting areas.",g.additional_lines).unwrap();
     }
     if !groups.is_empty() {
-        out.push_str("\nObserved multiplets, first-order estimates\nModel H sums fitted site counts within each integration window, including split pairs. A dash means no reliable comparison.\nCenter (ppm)\tPattern\tJ (Hz)\tArea (intensity × ppm)\tRelative H\tModel H\tNote\n");
-        for m in groups {
-            let j = m.j_hz.map_or_else(|| "—".into(), |v| format!("{v:.3}"));
-            let relative = reference
-                .filter(|g| g.area > 0.)
-                .map(|g| m.area * d.area_units as f64 / g.area);
-            let value = relative.map_or_else(|| "—".into(), |v| format!("{v:.2}"));
-            let model = d.model_h(m);
-            let note = match d.origin(m.ppm) {
-                "Unexplained"
-                    if relative
-                        .zip(model)
-                        .is_some_and(|(v, n)| (v - n as f64).abs() > 0.15 * n as f64) =>
-                {
-                    "Differs by >15% from model H · check normalization, overlap or relaxation"
+        if !d.picks.satellite_hints.is_empty() {
+            out.push_str("\nPossible satellite pairs are profile matches only. Other signals can mimic them. Tails and unpicked outer lines can bias the areas. Areas unchanged.\n");
+            for h in &d.picks.satellite_hints {
+                let (areas, warning) = d.satellite_windows(h);
+                write!(
+                    out,
+                    "Flank windows for {:.5} ppm · high / low {areas} of parent.",
+                    d.groups[h.parent].ppm
+                )
+                .unwrap();
+                if let Some(warning) = warning {
+                    write!(out, " {warning}").unwrap();
                 }
-                "Unexplained" => "—",
-                origin => origin,
+                out.push('\n');
+            }
+        }
+        out.push_str("\nObserved multiplets, first-order estimates\nModel H sums fitted site counts within each integration window, including split pairs. A dash means no reliable comparison.\n");
+        writeln!(
+            out,
+            "Center (ppm)\tPattern\tJ (Hz)\tArea (intensity × ppm)\t{}\tModel H\tNote\tFrom (ppm)\tTo (ppm)",
+            d.area_label()
+        )
+        .unwrap();
+        for m in groups {
+            let missing = d.picks.omission(m.interval_ppm);
+            let pattern = if missing.is_some() {
+                "Incomplete"
+            } else {
+                &m.label
             };
-            let count = model.map_or_else(|| "—".into(), |n| n.to_string());
+            let j = m
+                .j_hz
+                .filter(|_| missing.is_none())
+                .map_or_else(|| "—".into(), |v| format!("{v:.3}"));
+            let reading = d.area_reading(m, reference);
+            let value = reading
+                .value
+                .map_or_else(|| "—".into(), |v| crate::work::area_number(v, 2));
+            let mut notes = Vec::new();
+            if let Some(missing) = missing {
+                notes.push(missing.note());
+            }
+            if reading.origin != "Unexplained" {
+                notes.push(reading.origin.to_owned());
+            } else if reading.discrepancy {
+                notes.push(match reading.expected_ratio {
+                Some(ratio) => format!("Area ratio differs by >15% from model ratio {ratio:.2} · check reference, overlap or relaxation"),
+                None => "Differs by >15% from model H · check normalization, overlap or relaxation".into()
+            });
+            }
+            if m.additional_lines > 0 {
+                notes.push(format!(
+                    "{} extra outside main pattern · check overlap before using J or area",
+                    m.additional_lines
+                ));
+            }
+            if reading.combined {
+                notes.push("Combined window · model H sums several fitted sites".into());
+            }
+            if d.picks.below_cutoff(m.interval_ppm) {
+                notes.push("Below auto cutoff for height or prominence · noise and nearby tails can bias the area".into());
+            }
+            if let Some(h) = d.satellite_for(m.ppm) {
+                notes.push(format!(
+                "Possible ¹³C satellite of {:.5} ppm · pair separation {:.3} Hz · midpoint minus parent {:+.3} Hz",
+                d.groups[h.parent].ppm, h.separation_hz, h.midpoint_offset_hz
+            ));
+            }
+            if let Some(issue) = d.signal_issue(m) {
+                notes.push(format!("{issue} · check integral boundaries"));
+            }
+            let note = if notes.is_empty() {
+                "—".into()
+            } else {
+                notes.join(" · ")
+            };
+            let count = reading
+                .model_h
+                .map_or_else(|| "—".into(), |n| n.to_string());
             writeln!(
                 out,
-                "{:.5}\t{}\t{j}\t{:.8e}\t{value}\t{count}\t{note}",
-                m.ppm, m.label, m.area
+                "{:.5}\t{}\t{j}\t{:.8e}\t{value}\t{count}\t{note}\t{:.6}\t{:.6}",
+                m.ppm, pattern, m.area, m.interval_ppm[1], m.interval_ppm[0]
             )
             .unwrap();
         }
+    }
+    if let Some(r) = &d.coupled.result {
+        r.write_report(&mut out, d);
+    }
+    if let Some(m) = molecule {
+        let status = if d
+            .coupled
+            .result
+            .as_ref()
+            .is_some_and(|r| r.model.revision == m.revision)
+        {
+            "Coupled window · see fit status above"
+        } else if d.analysis.is_some() {
+            "Provisional fit"
+        } else {
+            "No active spin fit for this spectrum"
+        };
+        writeln!(
+            out,
+            "\nStructure hypothesis   Revision {}   {status}",
+            m.revision
+        )
+        .unwrap();
+        describe_structure(&mut out, m);
+        let source = source.trim();
+        if !source.starts_with('{') && !source.contains("DRAWING_V1") && source.lines().count() == 1
+        {
+            writeln!(out, "Input   {source}").unwrap();
+        }
+    } else if let Some(a) = &d.analysis {
+        writeln!(
+            out,
+            "\nStructure hypothesis   Revision {}   Fitted drawing unavailable",
+            a.prediction.revision
+        )
+        .unwrap();
     }
     if let Some(a) = &d.analysis {
         let fit = &a.fit;
         let pred = &a.prediction;
         warnings.extend(&pred.warnings);
         warnings.extend(&fit.warnings);
-        writeln!(out, "\nStructure hypothesis   Revision {}", pred.revision).unwrap();
-        let source = source.trim();
-        if let Some(m) = molecule {
-            describe_structure(&mut out, m);
-            if !source.starts_with('{')
-                && !source.contains("DRAWING_V1")
-                && source.lines().count() == 1
-            {
-                writeln!(out, "Input   {source}").unwrap();
-            }
-        }
         out.push_str("Model   Isotropic spin-½ Hamiltonian with full scalar coupling, including second-order effects.\n");
         if let Some(error) = a.local_error {
             writeln!(out,"Fit   Local refinement with a shared Lorentzian linewidth. Residual within ±22 Hz of initial shifts {:.2}% (overlaps counted once). Whole-trace residual includes unmodeled signals. No identity test.",100.*error).unwrap();
+        } else if let Some(widths) = &fit.group_widths {
+            writeln!(out, "Fit   Effective Lorentzian width by group, one area scale. Common-width fit {:.3} Hz, residual {:.2}%.", widths.shared_hz, widths.shared_error*100.).unwrap();
         } else {
             out.push_str(
                 "Fit   Multistart whole-trace optimization with a shared Lorentzian linewidth.\n",
             );
         }
+        if fit.clustered {
+            out.push_str("Cluster approximation. Review J before use. The boundary pairs in the review notes refer to the numbered sites below.\n");
+        }
         writeln!(out, "Initial linewidth {:.4} Hz", a.initial.linewidth_hz).unwrap();
         out.push_str("Loss is dimensionless robust error relative to a blank model plus prior penalties. Lower values favor a fit on the same data.\n");
-        writeln!(out,"Fit loss {:.5}   Full-trace residual {:.2}%   Linewidth {:.3} Hz   Scale {:.6e}   {} evaluations",
-            fit.score,fit.relative_error*100.,fit.system.linewidth_hz,fit.scale,fit.evaluations).unwrap();
+        writeln!(out,"Fit loss {:.5}   Full-trace residual {:.2}%   {} {:.3} Hz   Scale {:.6e}   {} evaluations",
+            fit.score,fit.relative_error*100.,if fit.group_widths.is_some() {"Base width"} else {"Linewidth"},fit.system.linewidth_hz,fit.scale,fit.evaluations).unwrap();
         if let Some(e) = fit.site_error {
             writeln!(out, "Residual in fitted windows (±20 Hz from supported sites, overlaps counted once) {:.2}%",e*100.).unwrap();
         }
@@ -704,8 +1049,13 @@ fn text_report(
                 pair.parent_ppm,100.*pair.abundance, pair.isotope_shift_hz,pair.j_hz,pair.refine_hz,j,
                 if pair.refine_hz == 0. { "none (fixed)" } else if pair.isolated_side > 0 { "higher ppm" } else { "lower ppm" }).unwrap();
         }
-        out.push_str("Local residual is the relative L2 error within ±20 Hz of a site. Overlap can contribute.\n");
-        out.push_str("\nSite\tAtom IDs (parent first)\tCount\tPrior (ppm)\tStart (ppm)\tσ (ppm)\tFit (ppm)\tObserved intensity\tLocal residual\tPinned\n");
+        out.push_str("Local residual compares the total fit to the measured trace within ±20 Hz of a site. Overlap can contribute.\n");
+        let width_header = if fit.group_widths.is_some() {
+            "\tModel FWHM (Hz)"
+        } else {
+            ""
+        };
+        writeln!(out,"\nSite\tAtom IDs (parent first)\tCount\tPrior (ppm)\tStart (ppm)\tσ (ppm)\tFit (ppm)\tObserved intensity\tLocal residual\tPinned{width_header}").unwrap();
         let site = |i: usize| {
             format!(
                 "{}{}",
@@ -720,11 +1070,15 @@ fn text_report(
                 .collect::<Vec<_>>()
                 .join(",");
             let prior = &pred.system.spins[i];
-            writeln!(
+            write!(
                 out,
                 "{}\t{ids}\t{}\t{:.5}\t{:.5}\t{:.4}\t{:.5}\t{:.1}%\t{}\t{}",
                 if s.axes[0].nucleus == "1H" {
-                    format!("H on {}", site(i))
+                    if fit.clustered {
+                        format!("{} · H on {}", i + 1, site(i))
+                    } else {
+                        format!("H on {}", site(i))
+                    }
                 } else {
                     site(i)
                 },
@@ -734,24 +1088,86 @@ fn text_report(
                 prior.sigma_ppm,
                 spin.ppm,
                 fit.support[i] * 100.,
-                d.local_error(spin.ppm)
-                    .map_or_else(|| "—".into(), |e| format!("{:.1}%", 100. * e)),
+                d.site_residual(fit, i),
                 spin.pinned
             )
             .unwrap();
+            if let Some(w) = &fit.group_widths {
+                write!(
+                    out,
+                    "\t{:.3}{}",
+                    w.hz[i],
+                    if w.limited[i] { " (limit)" } else { "" }
+                )
+                .unwrap();
+            }
+            out.push('\n');
+        }
+        if let Some(renmr::spin::MethyleneReview::Split {
+            pooled_error,
+            sensitive_to_singlet,
+            local_residual,
+            relative_signs,
+            diagnostic_dispersion_deg,
+        }) = fit.methylene
+        {
+            writeln!(
+                out,
+                "\nCH₂ test · pooled residual {:.2}% · split residual {:.2}%",
+                pooled_error * 100.,
+                fit.relative_error * 100.
+            )
+            .unwrap();
+            out.push_str("Assumed ²JHH < 0 and ³JHH ≥ 0 for this pair. Magnitudes depend on these assumptions. The fit does not determine the signs.\n");
+            out.push_str("For edges touching the split pair, σ sets search bounds without a quadratic penalty. Other priors are unchanged.\n");
+            use renmr::spin::RelativeSigns;
+            out.push_str(match relative_signs {
+                RelativeSigns::Sensitive => "Relative signs · a different pattern improves the local refit. Review J magnitudes.\n",
+                RelativeSigns::NoPreference => "Relative signs · no clear improvement across eight local trials. The signs remain assumptions.\n",
+                RelativeSigns::PoorProfiles => "Relative signs · excess residual in all eight trials. Check phase, overlap and line shape.\n",
+                RelativeSigns::Skipped => "Relative signs · skipped because the split or the comparison regions were insufficient.\n",
+            });
+            if let Some(angle) = diagnostic_dispersion_deg {
+                writeln!(out,"Diagnostic only · {angle:+.2}° common dispersion estimated outside CH and CH₂. The spectrum and accepted fit are unchanged. Verify phase before interpreting J.").unwrap();
+            }
+            if sensitive_to_singlet
+                || diagnostic_dispersion_deg.is_some()
+                || local_residual
+                || matches!(
+                    relative_signs,
+                    RelativeSigns::PoorProfiles | RelativeSigns::Sensitive
+                )
+            {
+                out.push_str("Candidate J values only. Digits preserve the optimizer output and do not represent measurement precision.\n");
+            }
+            if sensitive_to_singlet {
+                out.push_str("The two initial estimates of singlet intensity did not give consistent accepted solutions.\n");
+            }
+            if local_residual {
+                out.push_str("Check the CH and CH₂ residuals before interpreting J.\n");
+            }
         }
         if !fit.system.couplings.is_empty() {
-            out.push_str("\nCouplings\nSites\tPrior (Hz)\tStart (Hz)\tσ (Hz)\tFit (Hz)\n");
-            for ((j, p), init) in fit
+            out.push_str("\nCouplings\nSites\tPrior (Hz)\tStart (Hz)\tσ (Hz)\tFit (Hz)\tReview\n");
+            for (k, ((j, p), init)) in fit
                 .system
                 .couplings
                 .iter()
                 .zip(&pred.system.couplings)
                 .zip(&a.initial.couplings)
+                .enumerate()
             {
+                let review = match (d.coupling_caution(k), fit.methylene_alternative) {
+                    (Some(reason), Some(alt)) => format!(
+                        "Candidate · {reason} · competing |J| {:.3} Hz",
+                        alt.magnitude_hz[k]
+                    ),
+                    (Some(reason), None) => format!("Candidate · {reason}"),
+                    _ => "—".into(),
+                };
                 writeln!(
                     out,
-                    "{}–{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}",
+                    "{}–{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{review}",
                     site(j.a),
                     site(j.b),
                     p.hz,
@@ -761,6 +1177,54 @@ fn text_report(
                 )
                 .unwrap();
             }
+        }
+        if let Some(m) = molecule.filter(|m| !m.conformers.is_empty()) {
+            let checks = a.geometry_review(m, &s.axes[0]);
+            if !checks.is_empty() {
+                out.push_str("\nKarplus review · vicinal ³JHH (Hz)\nGeometry may have influenced the fit. Compare magnitudes only. A warning requires a supported discrepancy over 4 Hz beyond the supplied conformer range. A missing warning leaves stereochemistry open.\nPair\tFitted |J|\t3D estimate\tDifference\tConformers\tH pairs\tReview\n");
+                for check in checks {
+                    let [i, j] = check.sites;
+                    let value =
+                        |hz: Option<f64>| hz.map_or_else(|| "—".to_string(), |v| format!("{v:.2}"));
+                    writeln!(
+                        out,
+                        "{}–{}\t{:.2}\t{}\t{}\t{}\t{}\t{}{}",
+                        site(i),
+                        site(j),
+                        check.fitted_hz.abs(),
+                        value(check.expected_hz),
+                        value(check.delta_hz),
+                        check.conformers,
+                        check.pairs,
+                        if check.review {
+                            "Check geometry · "
+                        } else {
+                            ""
+                        },
+                        check.note
+                    )
+                    .unwrap();
+                }
+            }
+        } else if s.axes[0].nucleus == "1H" && !fit.system.couplings.is_empty() {
+            out.push_str(
+                "\nKarplus review unavailable · load a matching 3D structure with hydrogen positions.\n",
+            );
+        }
+        if let Some(alt) = fit.methylene_alternative {
+            out.push_str("\nAlternative coupling magnitudes · review only\nFour opposite-vicinal-sign profiles agree. Values come from the best local profile. Current fit unchanged. Absolute signs unresolved.\nSites\tCurrent |J| (Hz)\tTrial |J| (Hz)\n");
+            for (edge, value) in fit.system.couplings.iter().zip(alt.magnitude_hz) {
+                writeln!(
+                    out,
+                    "{}–{}\t{:.3}\t{value:.3}",
+                    site(edge.a),
+                    site(edge.b),
+                    edge.hz.abs()
+                )
+                .unwrap();
+            }
+            writeln!(out, "Local RMS in estimated noise units · assumed signs refit {:.3} · best opposite-sign trial {:.3}. Equal weight for the CH₂ and CH windows. This comparison is separate from the whole-spectrum fit.",alt.profile_rms[0],alt.profile_rms[1]).unwrap();
+            writeln!(out, "Trial FWHM {:.3} Hz · largest within-pair magnitude range {:.3} Hz across four trials. This range measures sensitivity to the tested signs. Shared bias can remain.", alt.linewidth_hz,alt.max_spread_hz).unwrap();
         }
         let residuals = d.residual_peaks();
         if !residuals.is_empty() {
@@ -916,6 +1380,43 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn input_id_is_portable_and_independent_of_the_proposed_structure() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let original = w.docs[0].input_id().to_owned();
+        w.set_structure("COC".into());
+        let report = String::from_utf8(workspace_report(&w).1).unwrap();
+        assert!(report.contains(&original));
+        assert!(report.contains("No active spin fit for this spectrum"));
+        assert!(report.contains("Input   COC"));
+        assert!(report.contains("Formula   C2H6O "));
+        let d = &mut w.docs[0];
+        let mut raw = renmr::Dataset {
+            axes: vec![renmr::Axis {
+                nucleus: "1H".into(),
+                points: 2,
+                width_hz: 3200.,
+                frequency_mhz: 400.,
+                center_ppm: 4.5,
+                delay: 0.25,
+                conjugate: true,
+                ..Default::default()
+            }],
+            data: vec![renmr::C::new(1., -2.), renmr::C::new(3., 4.)],
+            ..Default::default()
+        };
+        // Independent reference vector serialized with Python struct.pack.
+        d.raw = Arc::new(raw.clone());
+        d.input_id = Default::default();
+        let expected = "fb5380a0a5598e4e38539b8e4c4855e369f9d93cc062fe55906cf3293cb85f7c";
+        assert_eq!(d.input_id(), expected);
+        raw.data[0].im = 2.;
+        d.raw = Arc::new(raw);
+        d.input_id = Default::default();
+        assert_ne!(d.input_id(), expected);
+    }
+
+    #[test]
     fn report_identifies_the_packaged_build() {
         let mut w = Workspace::default();
         let _ = w.update(Msg::Demo);
@@ -987,14 +1488,52 @@ mod tests {
         }));
         let quartet = d.groups.iter().find(|g| g.label == "q").unwrap();
         assert_eq!(d.model_h(quartet), Some(2));
+        // Exercise the discrepancy column with an explicitly wrong
+        // normalization, independent of integration-boundary improvements.
+        d.area_units = 4;
         let report = String::from_utf8(encode(d, true, &w.source, None).1).unwrap();
         let relative = quartet.area * d.area_units as f64 / d.area_group().unwrap().area;
         assert!(report.contains(&format!("{relative:.2}\t2\tDiffers by >15%")));
+        assert!(report.contains("Combined window · model H sums several fitted sites"));
+        let mut combined = quartet.clone();
+        assert!(report.contains("Review both sides of each area mismatch"));
+        d.area_units = 1;
+        d.area_basis = crate::work::AreaBasis::Ratio;
+        let reference = d.area_group().unwrap();
+        let expected = 2. / d.model_h(reference).unwrap() as f64;
+        combined.area = 1.19 * expected * reference.area;
+        let r = d.area_reading(&combined, Some(reference));
+        assert!(r.combined && r.discrepancy);
+        assert_eq!(r.expected_ratio, Some(expected));
+        assert!((r.value.unwrap() - 1.19 * expected).abs() < 1e-9);
+        assert!(!d.area_calibrated());
+        combined.area = 1.11 * expected * reference.area;
+        assert!(!d.area_reading(&combined, Some(reference)).discrepancy);
+        assert!(!d.area_reading(&combined, None).discrepancy);
         Arc::get_mut(d.analysis.as_mut().unwrap())
             .unwrap()
             .fit
             .support[b] = 0.1;
         assert_eq!(d.model_h(quartet), None);
+
+        // Isolate a 3H anchor and the other 3H singlet with a deliberately
+        // different measured area. Include only the latter in the audit.
+        let mut anchor = d.group(1.29).unwrap().clone();
+        let mut other = d.group(2.28).unwrap().clone();
+        anchor.area = 10.;
+        other.area = 8.;
+        d.area_reference = Some(anchor.ppm);
+        d.area_units = 3;
+        d.area_basis = crate::work::AreaBasis::Manual(anchor.area);
+        other.additional_lines = 2;
+        d.groups = vec![other, anchor];
+        d.picks.satellite_hints.clear();
+        assert_eq!(d.matched_h(), Some((2.4, 3)));
+        let report = String::from_utf8(encode(d, true, &w.source, None).1).unwrap();
+        assert!(report.contains("2 extra outside main pattern"));
+        assert!(report.contains("excluding the reference   2.40 relative H / 3 model H"));
+        d.groups.remove(0);
+        assert_eq!(d.matched_h(), None);
     }
 
     #[test]
@@ -1030,7 +1569,7 @@ mod tests {
         assert!(name.ends_with(".txt"));
         let center = d.area_group().unwrap().ppm;
         assert!((center - 2.280).abs() < 0.001);
-        assert!(report.contains(&format!("{center:.5} ppm = 3 H")));
+        assert!(report.contains(&format!("(example preset)   {center:.5} ppm = 3 H")));
         for label in [
             "Candidate comparison   2 examined",
             "Processing history",
@@ -1111,6 +1650,75 @@ mod tests {
         assert!(linked.contains("Linked experiments"));
         assert!(linked.contains("¹H residual 4.982"));
         assert!(!linked.contains(&carbon[3]));
+
+        // An automatic reference has unit area even when the fit predicts 3 H.
+        let _ = w.update(Msg::AutoArea);
+        let ratios = String::from_utf8(workspace_report(&w).1).unwrap();
+        assert!(ratios.contains("Area ratio\tModel H"));
+        assert!(ratios.contains("1.00\t3\t—"));
+        assert!(!ratios.contains("ppm = 1 H"));
+        assert!(!ratios.contains("Differs by >15%"));
+        // A count applied from a proposed fit has a traceable origin.
+        let g = w.docs[0].group(2.28).unwrap().ppm;
+        let _ = w.update(Msg::Normalize(g));
+        assert_eq!(w.docs[0].suggested_count(), Ok(3));
+        use crate::{
+            Sheet,
+            plot::{Action, Tool},
+        };
+        let _ = w.update(Msg::Sheet(Sheet::Integrals));
+        let _ = w.update(Msg::UseModelCount);
+        assert_eq!(w.sheet, Sheet::Signals);
+        assert_eq!(w.tool, Tool::Zoom);
+        let _ = w.update(Msg::Sheet(Sheet::Integrals));
+        assert_eq!(w.sheet, Sheet::Integrals);
+        assert_eq!(w.docs[0].integral_units, Some(3));
+        let _ = w.update(Msg::Sheet(Sheet::Signals));
+        let model = String::from_utf8(workspace_report(&w).1).unwrap();
+        assert!(model.contains("count adopted from proposed model"));
+        assert!(model.contains("Matched windows excluding the reference"));
+        assert!(model.contains("ppm = 3 H"));
+        assert!(w.docs[0].suggested_count().is_err());
+        let _ = w.update(Msg::Restore);
+        assert!(!w.docs[0].area_calibrated());
+        let _ = w.update(Msg::Restore);
+        assert_eq!(String::from_utf8(workspace_report(&w).1).unwrap(), ratios);
+        let _ = w.update(Msg::AreaUnits(1));
+        let calibrated = String::from_utf8(workspace_report(&w).1).unwrap();
+        assert!(calibrated.contains("Relative H\tModel H"));
+        assert!(calibrated.contains("ppm = 1 H"));
+        assert!(calibrated.contains("1.00\t3\tDiffers by >15%"));
+        let _ = w.update(Msg::AreaUnits(3));
+        let corrected = String::from_utf8(workspace_report(&w).1).unwrap();
+        assert!(corrected.contains("3.00\t3\t—"));
+        let selected = w.docs[0].area_group().unwrap().ppm;
+        let _ = w.update(Msg::Normalize(selected));
+        let reset = String::from_utf8(workspace_report(&w).1).unwrap();
+        assert_eq!(reset, ratios);
+
+        // Exercise the model-derived custom copy separately. Linked 2D
+        // studies retain only the last three edits in the undo buffer.
+        let _ = w.update(Msg::Normalize(g));
+        let _ = w.update(Msg::UseModelCount);
+        let _ = w.update(Msg::Integration);
+        let i = w.docs[0].region_reference.unwrap();
+        let (hi, lo, _) = w.docs[0].regions[i];
+        let _ = w.update(Msg::Plot(Action::Resize(i, hi + 0.002, lo)));
+        assert!(w.docs[0].custom_ranges);
+        assert_eq!(w.docs[0].integral_units, Some(3));
+        let custom = String::from_utf8(workspace_report(&w).1).unwrap();
+        let _ = w.update(Msg::Candidate("COC".into()));
+        assert!(!w.docs[0].area_calibrated());
+        assert!(w.docs[0].integral_units.is_none());
+        assert!(
+            !String::from_utf8(workspace_report(&w).1)
+                .unwrap()
+                .contains("count adopted from proposed model")
+        );
+        let _ = w.update(Msg::Restore);
+        assert_eq!(String::from_utf8(workspace_report(&w).1).unwrap(), custom);
+        let _ = w.update(Msg::Restore);
+        assert_eq!(String::from_utf8(workspace_report(&w).1).unwrap(), model);
     }
 
     #[test]
@@ -1159,19 +1767,32 @@ mod tests {
             name: "folder/HSQC".into(),
             difference: None,
             raw: s.clone(),
+            input_id: Default::default(),
             spectrum: s,
             settings: Default::default(),
+            coupled: Default::default(),
             estimated_phase: None,
+            review_broadening_hz: None,
+            marker: None,
             history: vec![],
+            picks: Default::default(),
             peaks: vec![],
             groups: vec![],
             cross: vec![],
             secondary_start: 0,
             pick_percent: 2,
             area_units: 1,
+            area_basis: crate::work::AreaBasis::Ratio,
             area_reference: None,
-            integral_units: 1,
+            custom_ranges: false,
+            adjusted_signals: false,
+            integral_units: None,
+            integral_basis: crate::work::AreaBasis::Ratio,
+            region_reference: None,
             regions: vec![],
+            region_checks: vec![],
+            line_review: None,
+            signal_checks: vec![],
             view: Default::default(),
             analysis: None,
             include: false,

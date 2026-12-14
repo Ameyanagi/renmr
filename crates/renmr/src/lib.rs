@@ -2,8 +2,24 @@
 pub use num_complex::Complex64 as C;
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Use the same isotope identifiers for imported axes and structure prediction.
+/// Only match an entire label. A decoupling channel or pulse name is not the
+/// observed nucleus, and an unknown label must stay unknown.
+fn canonical_nucleus(label: &str) -> &str {
+    let name = label.trim().trim_start_matches('^').trim_start();
+    match name.to_ascii_uppercase().as_str() {
+        "1H" | "¹H" | "H" | "H1" | "H-1" | "PROTON" | "HYDROGEN-1" => "1H",
+        "13C" | "¹³C" | "C" | "C13" | "C-13" | "CARBON" | "CARBON13" | "CARBON-13" => "13C",
+        "15N" | "¹⁵N" | "N" | "N15" => "15N",
+        "19F" | "¹⁹F" | "F" | "F19" => "19F",
+        "31P" | "³¹P" | "P" | "P31" => "31P",
+        _ => name,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Axis {
+    /// Canonical isotope label such as `1H` or `13C`, or the unrecognized input.
     pub nucleus: String,
     pub points: usize,
     pub width_hz: f64,
@@ -31,6 +47,8 @@ pub struct Dataset {
     pub solvent: String,
     pub scans: Option<u32>,
     pub receiver_gain: Option<f64>,
+    /// Numeric parameter varied in an individual VNMR 1D array, when present.
+    pub array_step: Option<varian::ArrayStep>,
     pub axes: Vec<Axis>,
     /// Row major, direct axis fastest. Paired indirect modes alternate two rows per increment.
     pub data: Vec<C>,

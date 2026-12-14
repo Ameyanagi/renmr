@@ -36,6 +36,11 @@ pub(crate) fn document(m: &Molecule, positions: &[Option<Point>]) -> Document {
     }
     for bond in &m.bonds {
         let (a, b) = (&m.atoms[bond.a], &m.atoms[bond.b]);
+        // In a focused canvas both ends of an excluded bond are absent.
+        // Only a single missing end represents a collapsed hydrogen.
+        if positions[bond.a].is_none() && positions[bond.b].is_none() {
+            continue;
+        }
         if positions[bond.a].is_none() || positions[bond.b].is_none() {
             let id = if positions[bond.a].is_none() {
                 b.id
@@ -87,7 +92,11 @@ fn outline_labels(primitives: &mut [Primitive]) {
 }
 
 /// Invert the same scale for native scene geometry and annotation hit boxes.
-pub(crate) fn to_world(molecule: &Molecule, positions: &[Option<Point>]) -> (Document, f32) {
+pub(crate) fn to_world(
+    molecule: &Molecule,
+    positions: &[Option<Point>],
+    focused: bool,
+) -> (Document, f32) {
     let mut total = 0.;
     let mut count = 0;
     for b in &molecule.bonds {
@@ -102,6 +111,13 @@ pub(crate) fn to_world(molecule: &Molecule, positions: &[Option<Point>]) -> (Doc
         MAX_BOND
     };
     let scale = (nominal / style::DEFAULT.bond_length_world).max(12. / style::DEFAULT.font_size());
+    // In the enlarged view extra space belongs to bonds. Growing element
+    // symbols proportionally can keep a short labelled bond hidden at any size.
+    let scale = if focused {
+        scale.min(14. / style::DEFAULT.font_size())
+    } else {
+        scale
+    };
     let mut doc = document(molecule, positions);
     for atom in &mut doc.atoms {
         atom.position.x /= scale;
@@ -110,8 +126,8 @@ pub(crate) fn to_world(molecule: &Molecule, positions: &[Option<Point>]) -> (Doc
     (doc, scale)
 }
 
-fn svg(size: Size, molecule: &Molecule, positions: &[Option<Point>]) -> String {
-    let (doc, scale) = to_world(molecule, positions);
+fn svg(size: Size, molecule: &Molecule, positions: &[Option<Point>], focused: bool) -> String {
+    let (doc, scale) = to_world(molecule, positions, focused);
     let mut drawing = scene::primitives(&doc);
     outline_labels(&mut drawing);
     // Keep the entire canvas as the viewBox. Tight cropping shifts hit targets.
@@ -127,6 +143,13 @@ struct Preview {
     size: Size,
     positions: Vec<Option<Point>>,
     handle: Handle,
+    focused: bool,
+}
+
+fn svg_size(size: Size) -> Size {
+    // Iced rounds the SVG texture up but snaps its two screen edges separately.
+    // Nearest-neighbor sampling can then skip an entire one-pixel bond.
+    Size::new(size.width.floor(), size.height.floor())
 }
 
 pub(crate) fn draw(
@@ -134,30 +157,34 @@ pub(crate) fn draw(
     size: Size,
     molecule: &Molecule,
     positions: &[Option<Point>],
+    focused: bool,
 ) -> Vec<Geometry> {
     // Keep just the active inspector's scene across cursor moves and selections.
     thread_local! {
         static PREVIEW: RefCell<Option<Preview>> = const { RefCell::new(None) };
     }
+    let mut frame = Frame::new(renderer, size);
+    frame.fill_rectangle(Point::ORIGIN, size, Color::WHITE);
+    let size = svg_size(size);
     let handle = PREVIEW.with_borrow_mut(|previous| {
         if let Some(old) = previous
             && old.revision == molecule.revision
+            && old.focused == focused
             && old.size == size
             && old.positions == positions
         {
             return old.handle.clone();
         }
-        let handle = Handle::from_memory(svg(size, molecule, positions).into_bytes());
+        let handle = Handle::from_memory(svg(size, molecule, positions, focused).into_bytes());
         *previous = Some(Preview {
             revision: molecule.revision.clone(),
             size,
+            focused,
             positions: positions.to_vec(),
             handle: handle.clone(),
         });
         handle
     });
-    let mut frame = Frame::new(renderer, size);
-    frame.fill_rectangle(Point::ORIGIN, size, Color::WHITE);
     frame.draw_svg(Rectangle::with_size(size), &handle);
     vec![frame.into_geometry()]
 }
@@ -168,6 +195,20 @@ mod tests {
     use renmr::structure::parse;
 
     #[test]
+    fn fractional_inspector_preserves_the_center_bond_column() {
+        // At 1340 × 820 the PGMEA C7–C9 bond occupies the middle column.
+        let size = svg_size(Size::new(310.4, 164.));
+        let pixels = Rectangle::new(Point::new(1009.6, 116.), size)
+            .snap()
+            .unwrap();
+        let texture_width = size.width.ceil();
+        assert!((0..pixels.width).any(|x| {
+            let sample = (x as f32 + 0.5) * texture_width / pixels.width as f32;
+            sample.floor() == (texture_width / 2.).floor()
+        }));
+    }
+
+    #[test]
     fn hydrogen_collapse_keeps_ids_bond_orders_and_positions() {
         let m = parse("[H]C(=O)O").unwrap();
         let positions = [
@@ -176,7 +217,7 @@ mod tests {
             Some(Point::new(140., 54.)),
             Some(Point::new(171., 108.)),
         ];
-        let (doc, scale) = to_world(&m, &positions);
+        let (doc, scale) = to_world(&m, &positions, false);
         assert_eq!(doc.atoms.len(), 3);
         assert_eq!(doc.bonds.len(), 2);
         assert_eq!(doc.bonds[0].order, 2);
@@ -194,7 +235,7 @@ mod tests {
     fn outlined_heteroatom_and_bond_share_the_uncropped_canvas() {
         let m = parse("CO").unwrap();
         let positions = [Some(Point::new(100., 85.)), Some(Point::new(136., 85.))];
-        let image = svg(Size::new(300., 150.), &m, &positions);
+        let image = svg(Size::new(300., 150.), &m, &positions, false);
         assert!(image.contains(r#"viewBox="0 0 350 175""#));
         assert!(image.contains("<path d=\"M"));
         assert!(!image.contains("<text"));

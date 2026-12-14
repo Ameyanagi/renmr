@@ -16,6 +16,14 @@ pub enum SimulationField {
     IsotopeShift(usize),
 }
 
+/// Keep a split pair together in every table without moving the spins.
+/// Couplings, locks, fit results and pending fields use the solver's indices.
+pub(crate) fn site_order(model: &Prediction) -> Vec<usize> {
+    let mut order: Vec<_> = (0..model.atom_ids.len()).collect();
+    order.sort_by_key(|&i| model.spin_for_atom(model.atom_ids[i][0]));
+    order
+}
+
 pub(crate) fn spin_suffix(model: &Prediction, i: usize) -> &'static str {
     let parent = model.atom_ids[i][0];
     if model.atom_ids[..i].iter().any(|ids| ids[0] == parent) {
@@ -128,49 +136,7 @@ impl Model {
     }
 
     pub fn split(&mut self, i: usize) -> Result<()> {
-        let spin = &self.start.spins[i];
-        if spin.count != 2 || spin.pinned {
-            return Err("Select an unlocked pair of equivalent protons.".into());
-        }
-        let b = self.start.spins.len();
-        for system in [&mut self.prediction.system, &mut self.start] {
-            system.spins[i].count = 1;
-            system.spins.push(system.spins[i].clone());
-            // Each proton inherits its own independent J to every former neighbor.
-            for k in 0..system.couplings.len() {
-                let mut j = system.couplings[k].clone();
-                if j.a == i {
-                    j.a = b;
-                } else if j.b == i {
-                    j.b = b;
-                } else {
-                    continue;
-                }
-                system.couplings.push(j);
-            }
-            system.couplings.push(spin::Coupling {
-                a: i,
-                b,
-                hz: -12.,
-                sigma_hz: 4.,
-            });
-        }
-        // Break the symmetry of the start, leaving both shift priors centered
-        // on the pooled prediction. The a/b labels have no stereochemical meaning.
-        self.start.spins[i].ppm -= 0.02;
-        self.start.spins[b].ppm += 0.02;
-        let ids = &mut self.prediction.atom_ids[i];
-        let parent = ids[0];
-        let explicit = ids.split_off(1);
-        self.prediction.atom_ids.push(vec![parent]);
-        let mut warning = format!(
-            "Split parent {parent} into two proton sites. Labels a/b do not assign stereochemistry."
-        );
-        if !explicit.is_empty() {
-            warning.push_str(&format!(" Unassigned proton IDs {explicit:?}."));
-        }
-        self.prediction.warnings.push(warning);
-        Ok(())
+        self.prediction.split_proton_pair(i, &mut self.start)
     }
 
     fn join(&mut self, i: usize, molecule: &Molecule) -> Result<()> {
@@ -649,6 +615,7 @@ mod tests {
         let prediction = &model.prediction;
         assert_eq!(site_label(&w, prediction, 2), "C3a");
         assert_eq!(site_label(&w, prediction, 4), "C3b");
+        assert_eq!(site_order(prediction), [0, 1, 2, 4, 3]);
         assert_eq!(prediction.atom_ids[2], vec![3]);
         assert_eq!(prediction.atom_ids[4], vec![3]);
         assert!(prediction.spin_for_atom(16).is_none());
@@ -689,6 +656,16 @@ mod tests {
             checks: Err(String::new()),
         }));
         let _ = w.update(Msg::ResetStart);
+        let fitted = &w.docs[0].analysis.as_ref().unwrap().fit.system.spins;
+        let [a, b, next] = [2, 4, 3].map(|i| fitted[i].ppm);
+        w.sheet = crate::Sheet::Assignments;
+        w.selected = Some(a);
+        let _ = w.update(Msg::Step(1));
+        assert_eq!(w.selected, Some(b));
+        let _ = w.update(Msg::Step(1));
+        assert_eq!(w.selected, Some(next));
+        let _ = w.update(Msg::Step(-1));
+        assert_eq!(w.selected, Some(b));
         let _ = w.update(Msg::Pin(4));
         let _ = w.update(Msg::Restore);
         let previous = w.docs[0].analysis.as_deref().unwrap();

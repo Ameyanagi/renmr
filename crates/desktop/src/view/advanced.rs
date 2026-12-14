@@ -81,7 +81,19 @@ impl Workspace {
         }
         let mut list = column![top].spacing(8).width(Fill);
         if self.docs.len() > 1 {
-            list = list.push(sub("Include only spectra from the same sample. Folder names alone cannot verify a match."));
+            if let Some(step) = &d.raw.array_step {
+                list = list.push(sub(format!(
+                    "Series · {} of {}   {} = {} {}",
+                    step.number, step.total, step.parameter, step.value, step.unit
+                )));
+                list = list.push(sub(if step.unit == "s" {
+                    "Delays are instrument settings. Verify elapsed time separately. Overlays are normalized."
+                } else {
+                    "The parameter is the decoupler setting. Overlays are normalized."
+                }));
+            } else {
+                list = list.push(sub("Include only spectra from the same sample. Folder names alone cannot verify a match."));
+            }
             if self.results.is_some() || self.docs.iter().any(|doc| doc.analysis.is_some()) {
                 list = list.push(warning("Changing evidence clears fits and rankings."));
             }
@@ -236,15 +248,45 @@ impl Workspace {
                         ),
                     ].spacing(5);
                     if q.issues.is_empty() {
-                        checks = checks.push(sub("Checks clear. Verify weak signals visually."));
+                        checks = checks.push(sub(
+                            "No trace-wide flags. Review weak signals and areas separately.",
+                        ));
                     }
                     for issue in &q.issues {
                         checks = checks.push(warning(issue));
                     }
+                    if let Some(trial) = d.review_broadening_hz {
+                        let original = renmr::process::default_broadening(&d.raw);
+                        let field = self.params[3].trim().parse::<f64>().ok();
+                        let use_default = field.is_some_and(|v| (v - trial).abs() <= 0.005);
+                        let (label, step) = if use_default {
+                            (
+                                format!("Restore {original} Hz"),
+                                Msg::Auto(ProcessStep::Window),
+                            )
+                        } else {
+                            (
+                                format!("Try {trial:.2} Hz"),
+                                Msg::Parameter(3, format!("{trial:.2}")),
+                            )
+                        };
+                        checks = checks.push(
+                            row![
+                                ghost(label, step),
+                                sub(if field != Some(d.settings.lb_hz.unwrap_or(original)) {
+                                    "Apply to update"
+                                } else {
+                                    "Review broad lines"
+                                })
+                            ]
+                            .align_y(Center)
+                            .spacing(4),
+                        );
+                    }
                     body = body.push(checks).push(hair());
                 }
                 if !two && axis.nucleus == "13C" {
-                    body=body.push(tool(Icon::Integral,"Integrate carbon spectrum",Msg::Integration,self.integrate)).push(sub("Routine ¹³C areas may be nonquantitative. Check relaxation and decoupling conditions."));
+                    body=body.push(tool(Icon::Integral,"Integrate carbon spectrum",Msg::Integration,self.tool==Tool::Integrate)).push(sub("Routine ¹³C areas may be nonquantitative. Check relaxation and decoupling conditions."));
                 }
                 let o = &self.opts;
                 let raw = !d.raw.processed;
@@ -470,7 +512,7 @@ impl Workspace {
                                     false
                                 )
                                 .padding(4),
-                                num(format!("{anchors} anchors")),
+                                num(format!("{anchors} intervals")),
                                 tool(
                                     Icon::Plus,
                                     "",
@@ -481,20 +523,49 @@ impl Workspace {
                             ]
                             .spacing(4)
                             .align_y(Center),
-                            "Fewer anchors protect broad peaks. More anchors follow local drift.",
+                            "Fewer intervals protect broad peaks. More intervals follow local drift.",
                         ));
                     }
                     if !two && d.settings.baseline {
-                        options = options.push(check(
-                            "Show trace before baseline correction",
-                            self.preview_before_baseline && self.phase_preview.is_some(),
-                            Msg::BeforeBaseline,
-                            plot::PREVIEW,
-                        ));
+                        let shown =
+                            |mode| self.correction_view == mode && self.phase_preview.is_some();
+                        options = options.push(
+                            row![
+                                hint(
+                                    check(
+                                        "Before correction",
+                                        shown(CorrectionView::BeforeBaseline),
+                                        Msg::BeforeBaseline,
+                                        plot::PREVIEW
+                                    ),
+                                    "Overlay the trace before the applied baseline correction.",
+                                ),
+                                hint(
+                                    check(
+                                        "Removed curve",
+                                        shown(CorrectionView::RemovedBaseline),
+                                        Msg::RemovedBaseline,
+                                        plot::PREVIEW
+                                    ),
+                                    "Overlay the subtracted baseline at the same intensity scale.",
+                                )
+                            ]
+                            .spacing(12),
+                        );
                     }
                     if raw {
                         options = options.push(label(
-                            check("Zero fill ×2", o.zero_fill == 2, Msg::Toggle(3), BLUE),
+                            if two {
+                                check("Zero fill ×2", o.zero_fill == 2, Msg::Toggle(3), BLUE)
+                            } else {
+                                let mut fill = row![sub("Zero fill")].align_y(Center).spacing(3);
+                                for n in [1, 2, 4, 8] {
+                                    let active = o.zero_fill == n;
+                                    fill = fill.push(button(txt(format!("{n}×"),13.,if active {BLUE} else {INK}))
+                                        .padding([5,7]).style(flat(active)).on_press(Msg::ZeroFill(n)));
+                                }
+                                hint(fill, "A finer frequency grid makes line shapes easier to inspect. Acquisition time is unchanged.")
+                            },
                             auto(
                                 ProcessStep::ZeroFill,
                                 o.zero_fill == defaults.zero_fill,
@@ -566,6 +637,14 @@ impl Workspace {
                     } else {
                         let adjust = |i: usize, range: f64| {
                             let value = self.params[i].trim().parse::<f64>().unwrap_or(0.);
+                            // A wideband 19F correction can exceed a turn. Keep a
+                            // stable range when switching from Auto to manual.
+                            let range =
+                                if !o.auto_phase && i == 1 && d.applied_phase()[1].abs() > range {
+                                    range * (d.applied_phase()[1].abs() / range).ceil()
+                                } else {
+                                    range
+                                };
                             let slider = iced::widget::slider(
                                 -range..=range,
                                 value.clamp(-range, range),
@@ -639,34 +718,50 @@ impl Workspace {
             }
             Tab::Reference => {
                 let supported = !two && matches!(axis.nucleus.as_str(), "1H" | "13C");
-                if supported {
-                    body = body.push(sub("Solvent for peak lookup")).push(
-                        entry("e.g. CDCl3", &self.solvent_filter).on_input(Msg::SolventFilter),
-                    );
-                    for a in renmr::reference::anchors(
-                        &self.solvent_filter,
-                        &axis.nucleus,
-                        axis.frequency_mhz,
-                        &d.peaks,
-                    ) {
-                        body = body
-                            .push(sub(format!(
-                                "{} {} at {:.4} ppm · check identity before applying {:+.4} ppm.",
-                                if a.from_metadata {
-                                    "Possible"
-                                } else {
-                                    "Pattern suggests"
-                                },
-                                a.solvent,
-                                a.observed,
-                                a.target - a.observed
-                            )))
-                            .push(tool(
-                                Icon::Target,
-                                &format!("Use {} · {:.2} ppm", a.solvent, a.target),
-                                Msg::SolventReference(a.observed, a.target),
-                                false,
-                            ));
+                if let Some(m) = &d.marker {
+                    let applied = d.settings.shift_ppm != 0.;
+                    body = body
+                        .push(title(format!(
+                            "{} · {}",
+                            m.standard,
+                            if applied {
+                                "offset applied"
+                            } else {
+                                "proposal only"
+                            }
+                        )))
+                        .push(detail(
+                            if applied {
+                                "Original line"
+                            } else {
+                                "Observed line"
+                            },
+                            format!("{:.5} ppm", m.observed),
+                        ))
+                        .push(detail("Target", format!("{:.5} ppm", m.target)))
+                        .push(detail(
+                            if applied {
+                                "Applied offset"
+                            } else {
+                                "Proposed offset"
+                            },
+                            format!("{:+.5} ppm", m.target - m.observed),
+                        ))
+                        .push(sub(&m.evidence))
+                        .push(warning(m.reason));
+                    if !applied {
+                        let staged = self.selected == Some(m.observed)
+                            && self.reference.parse().ok() == Some(m.target);
+                        body = body.push(tool(
+                            Icon::Target,
+                            if staged {
+                                "Selected · confirm below"
+                            } else {
+                                "Select for review"
+                            },
+                            Msg::SolventReference(m.observed, m.target),
+                            staged,
+                        ));
                     }
                     body = body.push(hair());
                 }
@@ -702,6 +797,15 @@ impl Workspace {
                         .trim()
                         .parse::<f64>()
                         .is_ok_and(f64::is_finite);
+                if ready
+                    && (d.analysis.is_some()
+                        || d.mixture.is_some()
+                        || d.custom_ranges
+                        || d.adjusted_signals
+                        || d.picks.edited())
+                {
+                    body = body.push(warning("Referencing clears fits, edited picks and custom ranges. Undo restores the analysis."));
+                }
                 if let Some(ppm) = self.selected {
                     body = body.push(detail("Selected position", format!("{ppm:.4} ppm")));
                 }
@@ -721,12 +825,7 @@ impl Workspace {
                             .on_press_maybe(ready.then_some(Msg::SetReference)),
                     );
                 if !d.history.is_empty() {
-                    body = body.push(tool(
-                        Icon::Undo,
-                        "Undo last processing change",
-                        Msg::Undo,
-                        false,
-                    ));
+                    body = body.push(tool(Icon::Undo, "Undo last change", Msg::Undo, false));
                 }
                 if !two
                     && axis.nucleus == "1H"
@@ -738,12 +837,35 @@ impl Workspace {
                 if two {
                     body = body.push(ghost("Adjust both axes in Process", Msg::Tab(Tab::Process)));
                 }
-                if d.analysis.is_some() || d.mixture.is_some() || !d.regions.is_empty() {
-                    body = body.push(sub(
-                        "Changing the reference clears the current fit and integrals.",
-                    ));
-                }
                 if supported {
+                    body = body.push(hair()).push(sub("Solvent for peak lookup")).push(
+                        entry("e.g. CDCl3", &self.solvent_filter).on_input(Msg::SolventFilter),
+                    );
+                    for a in renmr::reference::anchors(
+                        &self.solvent_filter,
+                        &axis.nucleus,
+                        axis.frequency_mhz,
+                        &d.peaks,
+                    ) {
+                        body = body
+                            .push(sub(format!(
+                                "{} {} at {:.4} ppm · check identity before applying {:+.4} ppm.",
+                                if a.from_metadata {
+                                    "Possible"
+                                } else {
+                                    "Pattern suggests"
+                                },
+                                a.solvent,
+                                a.observed,
+                                a.target - a.observed
+                            )))
+                            .push(tool(
+                                Icon::Target,
+                                &format!("Use {} · {:.2} ppm", a.solvent, a.target),
+                                Msg::SolventReference(a.observed, a.target),
+                                false,
+                            ));
+                    }
                     let tolerance = crate::work::reference_tolerance(&axis.nucleus);
                     body = body.push(hair()).push(title("Local references"))
                         .push(ghost("Open reference file…", Msg::PickReferenceFile))
@@ -819,6 +941,8 @@ impl Workspace {
                     .style(flat(false)),
                 );
                 if self.acquisition {
+                    body=body.push(hint(detail("Input ID",d.input_id()[..16].to_owned()),
+                        "First 16 digits of the decoded input SHA-256. Export the study report for the full ID."));
                     for (label, value) in [
                         ("Vendor", s.vendor.clone()),
                         ("Experiment", s.experiment.clone()),
@@ -1066,7 +1190,9 @@ impl Workspace {
                         },
                         "J",
                     ),
-                    ("Peaks", "P or K"),
+                    ("Pick lines · click or drag a threshold", "P or K"),
+                    ("Remove selected line or range", "Delete"),
+                    ("Split an integral", "Shift + click"),
                     ("Structure", "A"),
                     ("Processing", "B"),
                     ("Reference", "R"),
@@ -1082,6 +1208,7 @@ impl Workspace {
                     ("Paste structure", "V"),
                     ("Fit 1D structure", "Enter"),
                     ("Undo analysis change", "Z"),
+                    ("Redo analysis change", "Shift+Z"),
                     ("Toggle inspector", "B"),
                     ("Save analysis report", "S"),
                 ] {

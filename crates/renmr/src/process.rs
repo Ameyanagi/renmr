@@ -23,7 +23,8 @@ pub struct Options {
     pub mixed_sign: Option<bool>,
     pub baseline: bool,
     pub baseline_method: BaselineMethod,
-    /// Target number of median anchors along the direct axis. The minimum window is 32 samples.
+    /// Smoothing intervals on the direct axis. The robust complex 1D fit
+    /// can sample up to four medians per interval, with at least 32 points each.
     pub baseline_anchors: usize,
     /// Try an isolated near-zero proton reference corroborated by a chloroform line.
     pub auto_reference: bool,
@@ -94,7 +95,22 @@ fn rotate(data: &mut [C], offset: f64, slope: f64) {
     }
 }
 
+mod carbon_reference;
+mod integral;
 mod phase;
+mod ringing;
+pub use carbon_reference::{CarbonReference, CarbonReferenceTier, carbon_reference};
+mod proton_reference;
+pub use integral::{
+    IntegralDiagnostics, IntegralReview, integral_diagnostics, integral_review, integrate,
+    signal_at_cut,
+};
+pub use proton_reference::{ProtonReference, proton_reference};
+pub use ringing::{RingingCheck, RingingStatus, check_ringing, review_ringing};
+mod local_line;
+pub use local_line::{LocalLineArea, local_line_area};
+mod picking;
+pub use picking::{PeakDetection, auto_peaks, detect_peaks, peaks_in_range};
 mod plane;
 
 /// Common polarization-transfer and edited sequences may contain negative peaks.
@@ -285,6 +301,8 @@ fn correct_1d(
     options: &Options,
     automatic: bool,
     phase_source: Option<&[C]>,
+    retained_fraction: Option<f64>,
+    broad_phase: impl FnOnce() -> Option<(f64, f64, usize)>,
 ) -> Result<Option<[f64; 2]>> {
     let manual = options.phase0 != 0. || options.phase1 != 0.;
     let mut estimated = None;
@@ -300,14 +318,33 @@ fn correct_1d(
         } else {
             let (p0, p1) = if automatic && options.auto_phase {
                 let signed = options.mixed_sign.unwrap_or_else(|| phase_sensitive(out));
-                if let Some([p0, p1]) =
-                    phase::estimate(phase_source.unwrap_or(&out.data), signed, &mut out.warnings)?
+                let source = phase_source.unwrap_or(&out.data);
+                let previous = out.warnings.len();
+                if let Some(mut phase) =
+                    phase::estimate(source, signed, retained_fraction, &mut out.warnings)?
                 {
+                    if !signed
+                        && out.axes[0].nucleus == "19F"
+                        && let Some(fraction) = retained_fraction
+                        && let Some(revised) = phase::cluster_phase(source, fraction, phase)
+                    {
+                        phase = revised;
+                        // Replace the superseded estimate's phase warning only.
+                        out.warnings.truncate(previous);
+                        out.warnings.push("Automatic phase revised using separated ¹⁹F multiplets. Check polarity across the sweep, especially outside the strong signals.".into());
+                    }
+                    let [p0, p1] = phase;
                     estimated = Some([p0.to_degrees(), p1.to_degrees()]);
                     if signed {
                         out.warnings.push("Automatic phase retains mixed signs. Verify the absolute polarity against a known line.".into());
                     }
                     (p0, p1)
+                } else if !signed && let Some((angle, lb, lines)) = broad_phase() {
+                    estimated = Some([angle.to_degrees(), 0.]);
+                    out.warnings.push(format!(
+                        "Automatic phase uncertain. Constant estimate from {lines} broad lines. Check polarity and restore full resolution after a {lb:.2} Hz trial."
+                    ));
+                    (angle, 0.)
                 } else {
                     out.warnings.push(
                         "Automatic phase found no reliable lines. Check phase manually.".into(),
@@ -325,7 +362,7 @@ fn correct_1d(
         }
     }
     if automatic && options.baseline {
-        baseline(
+        baseline::spectrum(
             &mut out.data,
             options.baseline_anchors,
             options.baseline_method,
@@ -353,6 +390,9 @@ pub fn process_with_phase(
 pub struct PhaseEstimates {
     /// 1D phase at carrier and ramp across sweep, before manual adjustments.
     pub direct: Option<[f64; 2]>,
+    /// Optional ³¹P / ¹⁹F display trial in Hz. The phase probes leave the
+    /// requested window unchanged, even if only a short probe found lines.
+    pub review_broadening_hz: Option<f64>,
     /// Signed 2D automatic terms in degrees, F2 zero, F2 first, F1 zero, F1 first.
     pub plane: Option<[f64; 4]>,
 }
@@ -431,7 +471,8 @@ pub fn process_with_estimates(
             out.axes[1].center_ppm += options.indirect_shift_ppm;
         }
         if !two {
-            estimated.direct = correct_1d(&mut out, options, options.reprocess_1d, None)?;
+            estimated.direct =
+                correct_1d(&mut out, options, options.reprocess_1d, None, None, || None)?;
         }
         return Ok((out, estimated));
     }
@@ -516,6 +557,7 @@ pub fn process_with_estimates(
         solvent: input.solvent.clone(),
         scans: input.scans,
         receiver_gain: input.receiver_gain,
+        array_step: input.array_step.clone(),
         warnings: input.warnings.clone(),
         axes: axes.clone(),
         processed: true,
@@ -595,7 +637,18 @@ pub fn process_with_estimates(
         } else {
             None
         };
-        estimated.direct = correct_1d(&mut out, options, true, reference.as_deref())?;
+        estimated.direct = correct_1d(
+            &mut out,
+            options,
+            true,
+            reference.as_deref(),
+            Some(count as f64 / width as f64),
+            || {
+                let probe = phase::broad_phase(&input.data, direct, delay, &mut planner)?;
+                estimated.review_broadening_hz = Some(probe.1);
+                Some(probe)
+            },
+        )?;
         if options.auto_reference
             && direct.nucleus == "1H"
             && input.solvent.eq_ignore_ascii_case("CDCl3")
@@ -651,22 +704,31 @@ fn pick_1d(s: &Dataset, relative_threshold: f64, signed: bool) -> Vec<Peak> {
             .iter()
             .map(|z| if signed { z.re.abs() } else { z.re })
             .fold(0., f64::max);
-    let axis = &s.axes[0];
     let mut found = Vec::new();
     for (i, w) in s.data.windows(3).enumerate() {
         let sign = if signed && w[1].re < 0. { -1. } else { 1. };
-        let [l, m, r] = [w[0].re * sign, w[1].re * sign, w[2].re * sign];
-        if m >= threshold && m > l && m >= r && m > 0. {
-            let delta = refine(l, m, r);
-            found.push(Peak {
-                index: i + 1,
-                ppm: axis.ppm(i + 1) - delta * axis.step_ppm(),
-                height: sign * (m + 0.25 * (r - l) * delta),
-            });
+        if w[1].re * sign >= threshold
+            && let Some(peak) = local_peak(s, i + 1, sign, false)
+        {
+            found.push(peak);
         }
     }
     found.sort_unstable_by(|a, b| b.height.abs().total_cmp(&a.height.abs()));
     found
+}
+
+fn local_peak(s: &Dataset, i: usize, sign: f64, strict: bool) -> Option<Peak> {
+    let [l, m, r] = [i - 1, i, i + 1].map(|j| sign * s.data[j].re);
+    if !(m > 0. && m > l && m >= r) || (strict && m == r) {
+        return None;
+    }
+    let axis = &s.axes[0];
+    let delta = refine(l, m, r);
+    Some(Peak {
+        index: i,
+        ppm: axis.ppm(i) - delta * axis.step_ppm(),
+        height: sign * (m + 0.25 * (r - l) * delta),
+    })
 }
 
 /// Find signed extrema in a 3x3 neighbourhood and refine both positions.
@@ -704,23 +766,6 @@ pub fn peaks_2d(s: &Dataset, relative_threshold: f64) -> Vec<Peak2D> {
     }
     found.sort_unstable_by(|a, b| b.height.abs().total_cmp(&a.height.abs()));
     found
-}
-
-/// Trapezoidal integral in intensity × ppm, clipped to the acquired band.
-pub fn integrate(s: &Dataset, a_ppm: f64, b_ppm: f64) -> f64 {
-    if s.axes.len() != 1 || !s.processed || s.data.len() < 2 {
-        return 0.;
-    }
-    let x = &s.axes[0];
-    let index = |ppm: f64| ((x.ppm(0) - ppm) / x.step_ppm()).clamp(0., (s.data.len() - 1) as f64);
-    let (a, b) = (index(a_ppm.max(b_ppm)), index(a_ppm.min(b_ppm)));
-    let mut area = 0.;
-    for i in a.floor() as usize..b.ceil() as usize {
-        let l = (a - i as f64).max(0.);
-        let r = (b - i as f64).min(1.);
-        area += (r - l) * (s.data[i].re + 0.5 * (l + r) * (s.data[i + 1].re - s.data[i].re));
-    }
-    area * x.step_ppm()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

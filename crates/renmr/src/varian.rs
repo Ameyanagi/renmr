@@ -3,6 +3,27 @@
 use crate::{Axis, C, Dataset, Mode, Result};
 use std::collections::HashMap;
 
+/// One acquisition in a one-parameter VNMR series. A delay is the parameter
+/// setting for this FID. It cannot by itself provide the elapsed reaction time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArrayStep {
+    pub number: usize,
+    pub total: usize,
+    pub parameter: String,
+    pub value: f64,
+    pub unit: &'static str,
+}
+
+impl std::fmt::Display for ArrayStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:02} · {} {} {}",
+            self.number, self.parameter, self.value, self.unit
+        )
+    }
+}
+
 // procpar strings can span lines. Read both counted lists (current values and
 // allowed values) so a string containing a parameter name cannot become a key.
 fn token<'a>(input: &mut &'a str) -> Result<&'a str> {
@@ -85,8 +106,18 @@ impl<'a> Params<'a> {
     }
 }
 
-/// Read one .fid directory's binary fid and text procpar in acquisition order.
+/// Read a single acquisition. Use [read_all] for a 1D array.
 pub fn read(fid: &[u8], procpar: &str) -> Result<Dataset> {
+    let mut datasets = read_all(fid, procpar)?;
+    if datasets.len() != 1 {
+        return Err("VNMR series has multiple FIDs. Use varian::read_all or open_all.".into());
+    }
+    Ok(datasets.pop().unwrap())
+}
+
+/// Read a .fid directory in acquisition order. Only explicitly identified
+/// scalar 1D arrays can become separate spectra. Never split a phase cycle.
+pub fn read_all(fid: &[u8], procpar: &str) -> Result<Vec<Dataset>> {
     const DATA: u16 = 1;
     const SPECTRUM: u16 = 2;
     const INT32: u16 = 4;
@@ -128,10 +159,45 @@ pub fn read(fid: &[u8], procpar: &str) -> Result<Dataset> {
     if p.count("np")? != np {
         return Err("VNMR np disagrees with fid header".into());
     }
-    if p.count("ni2")? > 1 || p.count("ni3")? > 1 || !matches!(p.text("array"), "" | "phase") {
-        return Err("Unsupported VNMR higher-dimensional or arrayed experiment".into());
+    if p.count("ni2")? > 1 || p.count("ni3")? > 1 {
+        return Err("VNMR acquisitions above 2D are unsupported".into());
     }
     let ni = p.count("ni")?;
+    let array = p.text("array");
+    let series = !matches!(array, "" | "phase");
+    let mut steps = Vec::new();
+    if series {
+        let unit = match array {
+            "d1" | "d2" | "d3" | "d4" | "pad" => "s",
+            "dof" | "dof2" => "Hz",
+            _ => return Err(format!("Unsupported VNMR array parameter {array}")),
+        };
+        if ni > 1
+            || traces != 1
+            || p.count("arraydim")? != blocks
+            || p.0.get("phase").is_some_and(|v| v.len() > 1)
+        {
+            return Err("Expected a 1D VNMR array with one FID per block".into());
+        }
+        let values =
+            p.0.get(array)
+                .filter(|v| v.len() == blocks)
+                .ok_or("VNMR array values disagree with the FID block count")?;
+        for (i, s) in values.iter().enumerate() {
+            let value = s
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && (unit != "s" || *v >= 0.))
+                .ok_or_else(|| format!("Invalid VNMR {array} at step {}", i + 1))?;
+            steps.push(ArrayStep {
+                number: i + 1,
+                total: blocks,
+                parameter: array.into(),
+                value,
+                unit,
+            });
+        }
+    }
     let phases = p.0.get("phase").map(Vec::as_slice).unwrap_or_default();
     let (mode, rows) = if ni <= 1 {
         (Mode::Direct, 1)
@@ -143,7 +209,10 @@ pub fn read(fid: &[u8], procpar: &str) -> Result<Dataset> {
             _ => return Err("Unsupported VNMR phase cycle".into()),
         }
     };
-    if rows != blocks * traces || (p.0.contains_key("arraydim") && p.count("arraydim")? != blocks) {
+    if !series
+        && (rows != blocks * traces
+            || (p.0.contains_key("arraydim") && p.count("arraydim")? != blocks))
+    {
         return Err("VNMR trace count disagrees with ni, phase or arraydim".into());
     }
     let mut dataset = Dataset {
@@ -179,7 +248,7 @@ pub fn read(fid: &[u8], procpar: &str) -> Result<Dataset> {
         };
         let width_hz = p.number(sw)?;
         let frequency_mhz = p.number(freq)?;
-        let name = p.text(label);
+        let name = crate::canonical_nucleus(p.text(label));
         if width_hz <= 0.0 || frequency_mhz <= 0.0 || name.is_empty() {
             return Err(format!(
                 "Invalid VNMR axis parameters {sw}, {freq}, {label}"
@@ -236,8 +305,12 @@ pub fn read(fid: &[u8], procpar: &str) -> Result<Dataset> {
             "VNMR block scale {scale} is constant. Intensities are in stored units. Check scaling before comparing amplitudes across experiments."
         ));
     }
-    dataset.data.reserve(rows * (np / 2));
-    for block in fid[32..].chunks_exact(block_bytes) {
+    if !series {
+        dataset.data.reserve(rows * (np / 2));
+    }
+    let mut results = Vec::new();
+    let mut steps = steps.into_iter();
+    for (i, block) in fid[32..].chunks_exact(block_bytes).enumerate() {
         let flags = u16::from_be_bytes([block[2], block[3]]);
         if flags & (DATA | SPECTRUM | HYPERCOMPLEX | INT32 | FLOAT)
             != status & (DATA | INT32 | FLOAT)
@@ -246,6 +319,25 @@ pub fn read(fid: &[u8], procpar: &str) -> Result<Dataset> {
         }
         if i16::from_be_bytes([block[0], block[1]]) != scale {
             return Err("VNMR blocks with different scales are unsupported".into());
+        }
+        let row = if let Some(step) = steps.next() {
+            let number = u16::from_be_bytes([block[4], block[5]]) as usize;
+            if number != i + 1 {
+                return Err("VNMR array blocks are out of acquisition order".into());
+            }
+            results.push(Dataset {
+                data: Vec::with_capacity(np / 2),
+                array_step: Some(step),
+                ..dataset.clone()
+            });
+            results.last_mut().unwrap()
+        } else {
+            &mut dataset
+        };
+        if ni <= 1 {
+            let scans = i32::from_be_bytes(block[8..12].try_into().unwrap());
+            row.scans = (scans > 0).then_some(scans as u32);
+            row.receiver_gain = p.number("gain").ok().filter(|g| g.is_finite() && *g >= 0.);
         }
         let sample = |s: &[u8]| -> f64 {
             if status & FLOAT != 0 {
@@ -262,10 +354,13 @@ pub fn read(fid: &[u8], procpar: &str) -> Result<Dataset> {
             if !z.is_finite() {
                 return Err("Non-finite VNMR sample".into());
             }
-            dataset.data.push(z);
+            row.data.push(z);
         }
     }
-    Ok(dataset)
+    if !series {
+        results.push(dataset);
+    }
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -360,7 +455,10 @@ rfl 1 1 1e6 0 0 4 1 0 1 64
     #[test]
     fn signed_short_and_float_fids() {
         let shorts = single_block(0x11, &[0, 1, 255, 254, 128, 0, 127, 255]);
+        let proton = read(&shorts, &PARAMS.replace("H1", "PROTON")).unwrap();
+        assert_eq!(proton.axes[0].nucleus, "1H");
         let d = read(&shorts, PARAMS).unwrap();
+        assert_eq!(d.axes[0].nucleus, "1H");
         assert_eq!(d.data, [C::new(1., -2.), C::new(-32768., 32767.)]);
         assert_eq!(d.axes.len(), 1);
         assert_eq!(d.axes[0].center_ppm, 4.5);

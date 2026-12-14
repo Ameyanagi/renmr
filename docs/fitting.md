@@ -2,15 +2,25 @@
 
 Start from a phased, referenced 1D spectrum. Select the recordings for the same sample in **Experiments** first. Paste your proposed structure under **Structure** or use the bundled example. Choose **Fit & assign**, then open **Simulation**.
 
+**If Fit & assign is missing**, check the nucleus beside the spectrum name. For a 1D proton spectrum, ReNMR recognizes labels such as `proton`, `H1`, `^1H` and `¹H`. Paste a SMILES string under **Structure**. For example, `CC(COC)OC(=O)C` (PGMEA) starts with five proton-bearing sites and twelve protons. **Structure** and **Simulation** show the same explanation if the nucleus is missing or the drawing has no suitable sites. Check the acquisition metadata before correcting a missing label.
+
+To reproduce the import check, run the command below and open the resulting `.dx` file. It is a synthetic 500 MHz example with the two CH₂ protons deliberately pooled. The file contains intensities and an axis labeled `proton`. Only the simulation that creates it uses the known shifts and couplings.
+
+```sh
+cargo run --locked --release -p renmr --example pgmea > PGMEA-proton.dx
+```
+
 ## Does the fit optimize linewidth?
 
-**Yes.** Look for **FWHM · Start → fit** in **Simulation**. Full width at half maximum (FWHM) is the width in Hz of a single transition measured halfway up its peak. ReNMR optimizes one shared Lorentzian width for the whole spin system alongside free shifts and couplings. A quartet's total span includes the coupling and is much wider than the linewidth.
+**Yes.** Look for **FWHM · Start → fit** in **Simulation**. Full width at half maximum (FWHM) is the width in Hz of a single transition measured halfway up its peak. ReNMR first optimizes one shared Lorentzian width alongside free shifts and couplings. In whole-structure ¹H assignment, it can then refine effective widths for separated groups. A quartet's total span includes the coupling and is much wider than the linewidth.
 
 | Setting | What it changes |
 | --- | --- |
 | Process → Line broadening | Weights the measured FID before the Fourier transform. Changing this can broaden every peak. |
 | Simulation → FWHM | Supplies a starting width. The optimizer can move it during fitting. |
 | Simulation → Fit mixture | Fits a separate width for each reference component. Site spacings and J values within a reference stay fixed. |
+
+If **Group widths** appears, inspect **Assignments → FWHM (Hz)** for the widths that actually draw the trace. The number beside the starting width is the fitted base, which individual groups can scale. An asterisk marks a constraint. In **Simulation**, choose **Refit with one width** to compare the original starts with a common fitted width. Undo restores the prior result. See the [recorded triplet example](linewidth-study.md) for both fits.
 
 Compare models on the **same processed trace**. The fitted width includes effects of processing, instrument and sample. It cannot by itself measure relaxation or identify the compound.
 
@@ -33,9 +43,105 @@ The practice trace is a synthetic 500 MHz spectrum with noise and a strong unrel
 
 ### How the automatic fit chooses a model
 
-The usual whole-trace fit pools protons on each parent. For a single connected network of 2–5 carbon-bound CH and CH₂ protons, the automatic path keeps that simpler result when all sites are well supported (at least 70% support, no poor-match flag, at most 25% full residual). Otherwise it tests separate CH₂ sites. Larger or unrelated networks, methyl and exchangeable groups use the whole-trace model.
+The usual whole-trace fit pools protons on each parent. For a single connected network of 2–5 carbon-bound CH and CH₂ protons, the automatic path keeps that simpler result when all sites are well supported (at least 70% support, no poor-match flag, at most 25% full residual). Otherwise it tests separate CH₂ sites. Larger networks and exchangeable groups use the whole-trace model. One additional whole-trace test covers a single coupled CH₃–CH–CH₂ chain with optional singlets.
 
-An explicitly bonded Ru atom can supply ligand connectivity in ReShiki, V2000 or bracketed SMILES. Ru contributes no predicted shifts or couplings. Inspect hydrogen counts when coordination is drawn differently from ordinary single bonds. When a single supported ligand network is present, ReNMR searches it directly and excludes uncoupled parent sites. The search does not model Ru–H signals or simulate the full metal complex.
+When the starting model has at least three sites and automatic placement is available, ReNMR also tries two [area-based starting arrangements](../crates/renmr/src/spin/placement.rs). Each proposed site accounts for part of the available area near measured peaks. This discourages stacking unrelated groups on one tall line. The guesses assume different amounts of broadening and usable signal. They compete with the usual starts under the same quantum fit objective. Your saved integrals, picked lines and reference count stay separate.
+
+One additional test exchanges the positions of two free sites with the same H count on systems with at most 16 sites and at least one coupling. Each shift must fall within the other site's allowed range. The connections and labels stay attached to their original atoms. The fitter refines the best improving exchange. These tests leave manually edited starts and fixed shifts alone.
+
+The empirical starts distinguish protons next to one or two nonaromatic double bonds. See the [discussion of allylic and bis-allylic shifts](https://doi.org/10.3390/molecules22101663) for the chemical motivation. Carboxylic OH starts at 11.5 ppm with a 1 ppm prior width to keep a missing acid proton from moving into the aliphatic signals. These settings are heuristics. Check the solvent, reference, exchange and overlap before interpreting a match.
+
+### How the drawing changes the start
+
+The [structural predictor](../crates/renmr/src/structure/predict.rs) distinguishes an aromatic carbon next to an acyl group or a conjugated alkene–carbonyl chain from one next to an alkyl group. Five- and six-membered conjugated N rings can be drawn with explicit single and double bonds. Eligible CH sites next to N get a broad 7.35 ppm start even when the importer leaves the ring nonaromatic. These rules affect the starting shifts. They leave connectivity and coupling signs intact.
+
+For a neutral saturated methine with one carbon neighbor, ReNMR adds the existing single-substituent increments for O–CH–O or O–CH–N. This gives provisional ¹H starts of 5.60 and 4.75 ppm and ¹³C starts of 109 and 83 ppm, respectively. The widths of these priors grow by √2. The numbers are model heuristics. A sugar's actual shift depends on its environment. For background see [Primary Structure of Glycans by NMR Spectroscopy](https://doi.org/10.1021/acs.chemrev.2c00580).
+
+**Example with a recorded flavonoid.** Load the deposited MOL and raw ¹H experiment from [BMRB bmse001124](https://doi.org/10.13018/BMSE001124). Look at C1 and C2 in Assignments. The old alkyl-like start of 7.20 ppm placed both near 6.93 ppm even though the measured doublet at 7.929 ppm was visible.
+
+![Earlier fit with the two aromatic protons near 6.93 ppm](images/conjugation-before.png)
+
+The conjugated start of 7.75 ppm places both near 7.93 ppm. All seven eligible sites now fall within 0.05 ppm of the reported values, up from four. The whole-trace residual actually rises from 36.55% to 36.83%. The extra signals and the **Poor match** warning still need attention.
+
+![Both aromatic protons now align with the doublet near 7.93 ppm. The poor-match warning remains.](images/conjugation-after.png)
+
+On [5-methyluridine](https://doi.org/10.13018/BMSE000759) the ring CH moves to 7.541 ppm. The proposed DSS correction would move that line to 7.697 ppm. Even with that offset the 1D fit misses the 5.909 ppm sugar proton. Check referencing, exchange and correlations before assigning the sugar.
+
+### Inspect the two methylene protons in PGMEA
+
+1. Run `python3 scripts/sample-measurements.py target/practice` with NumPy installed. Open **PGMEA-overlap.dx**. Paste `CC(COC)OC(=O)C` in **Structure** and select **Fit & assign**. Leave all starts at their defaults.
+2. Zoom around 3.46 ppm. **Assignments** lists two protons on C3 and a methoxy group on C5. The measured area covers all five protons together. A good total area alone cannot separate these sites.
+3. In **Simulation**, compare the estimated starts and the fitted shifts, couplings and width. Use **Offset** to check whether the smaller lines near 3.52 ppm agree. Inspect the methine near 5.04 ppm too. Both regions constrain the vicinal couplings.
+4. Check the report for the pooled and split residuals. In this synthetic 400 MHz example they are 18.65% and 1.25%. The methine couplings to C3a and C3b fit at 3.77 and 6.80 Hz, against 3.80 and 6.80 Hz in the generator. The geminal J fits at −11.10 Hz. **Simulation** and the report show the sign assumptions. The a/b labels do not establish stereochemistry.
+
+The [split test](../crates/renmr/src/spin/fragment/methylene.rs) estimates the overlapping singlet two ways. One uses its measured apex and the other uses the proton count at the pooled signal scale. A methylene line can inflate the apex. Each search uses a temporary subtraction to find candidate parameters and then refits **the original unsubtracted spectrum** with a common intensity scale and width. No peak is removed from the measurement.
+
+A single vicinal estimate for pooled CH₂ protons cannot supply two independent measurements. The split fit uses the prior widths to limit the search, with at least a 4 Hz search scale for the free vicinal couplings. It removes the quadratic J penalty on edges touching the split pair. The methyl coupling retains its ordinary prior. This trial assumes −18 to −5 Hz for the geminal J and 0 to 14 Hz for each vicinal J to the methine. It cannot determine those signs. A different relative sign can also bias the fitted magnitudes.
+
+**Read the cautions.** The trial needs resolved inner lines and at least 70% signal support at every site. The whole-trace residual must fall by at least two percentage points and by at least a quarter of its original value. Both local checks must pass. A singlet sensitivity warning means only one start passed or the accepted shifts or couplings differ by more than half the pooled linewidth after matching a/b by shift. If that happens and significant local intensity remains unexplained, ReNMR keeps the pooled result for review. The warning about a pooled doublet means the data may still support different interpretations.
+
+The independent count screen keeps its original observations and score. Extra centers explained by resolved transitions of the same well-supported, low-residual split fit receive a review note. Separate missing sites, major unexplained lines and conflicts in other experiments remain visible.
+
+For a reproducible stress test, build the `find_fragment` example and run the generated spectra through it.
+
+```sh
+cargo build --release --locked -p renmr --example find_fragment
+python3 scripts/check-methylenes.py target/release/examples/find_fragment --count 120 --seed 29472061
+```
+
+Each random draw produces a resolved split, an equivalent pair, an equivalent pair with impurities and an unresolved pair. The generator and scorer use Python and NumPy. The fitting process receives only an anonymous JCAMP spectrum and one of three SMILES orderings. Errors are maxima across the whole model in Hz. A blank error cell means the split was absent or the control has no resolved split to score.
+
+Add `--keep target/inspect-pgmea` for a new directory of JCAMP inputs, analytic line lists and JSON results. Compare the shift-ordered methylene couplings with the generated truth only after the fit. The generator keeps the answer files out of the fitting process. The four spectra in each `--signs` draw instead use identical shift, width and noise draws with the original signs, all signs reversed, the geminal sign reversed and one vicinal sign reversed. This mode scores **magnitudes** and includes pooled outcomes as missing estimates.
+
+```sh
+python3 scripts/check-methylenes.py target/release/examples/find_fragment --signs --count 64 --seed 2130849
+```
+
+**Can a small residual hide a wrong J?** In the first draw of this sign test, both simulations use the same shifts, noise and line width. Changing a single vicinal J from +8.083 to −8.083 Hz increases the whole-trace residual only from 2.39% to 2.92%. The magnitude of another coupling moves from 5.035 to 3.936 Hz. Its true value stays at 5.035 Hz. Large singlets can obscure this error in the whole-trace number.
+
+After a supported split, ReNMR keeps the methyl–CH sign positive and locally refits the eight sign combinations of the three remaining edges. Each trial starts at the accepted magnitudes, allows shifts within two linewidths and shares the same linewidth and coupling bounds. These are local checks. The displayed fit keeps its original signs. Inspect the CH₂ and CH residuals, confirm the phase and check the drawing before interpreting any difference.
+
+- **Other J signs fit better** means an alternative reduced the sum of the CH₂ and CH mean squared residuals by more than one third and by more than one estimated noise variance. Its RMS residual was within 1.5 estimated noise standard deviations in each region, including the remaining comparison windows. These thresholds are review heuristics.
+- **Check phase and overlap** means every trial left substantial residual in at least one region. The test cannot attribute that residual to a sign change. Noise is estimated from the median absolute residual about zero, divided by 0.6745. A bad baseline or correlated noise can compromise that estimate.
+- The check skips unstable singlet removal, excess local intensity and insufficient window coverage. A skipped or inconclusive comparison leaves the same sign assumptions in place.
+
+#### When phase and sign compete
+
+Residual dispersion on a large singlet can make every sign trial fail. If that happens, the check estimates one dispersion coefficient on control peaks outside the ±22 Hz CH and CH₂ windows. Projecting out the line-center derivative limits confusion with a small shift. The check requires residual RMS above 1.5 noise SD, a projection above five times its estimated noise and a dispersion magnitude at most 5°. These are screening thresholds.
+
+The eight profiles are then compared on a copy. A sign alert still requires the original improvement tests. A phase-only explanation also requires a satisfactory profile with the assumed signs and every J within one quarter linewidth of the displayed value. The phase link opens **Process**. With a complex trace, preview a phase adjustment before reprocessing. For a real-only import, reload the complex spectrum or original FID to make that comparison. The angle in the sign test describes dispersion with positive values on the high-ppm side. It is separate from the phase setting.
+
+[![A 2° phase perturbation on synthetic PGMEA produces a link to phase review and a separate warning for a competing sign pattern.](images/phase-and-sign.png)](images/phase-and-sign.png)
+
+In this example a vicinal coupling was also reversed. A small full-trace residual alone cannot confirm its magnitude. The spectrum, assignments and fitted J values stay unchanged during the check. First-order phase, contaminants, line-shape differences and correlated baseline errors can still confound it.
+
+To regenerate paired sign trials with uniform dispersion, append `--phase 2` to the `check-methylenes.py --signs` command above. Compare with the same seed and `--phase 0`.
+
+In this isotropic homonuclear model, reversing every J and flipping all spin projections takes the Hamiltonian to its negative. The reversed transitions have the same frequencies and intensities. A comparison can therefore probe some **relative** signs, while absolute signs require independent evidence. [Bax and Freeman (1981)](https://doi.org/10.1016/0022-2364(81)90113-X) discuss relative signs and describe a separate 2D experiment.
+
+#### Compare coupling magnitudes
+
+Open **Compare coupling magnitudes** in the fit inspector when ReNMR offers it. Read across a pair in the table. **Current** uses the displayed fit. **Trial** uses the best local refit among four sign patterns. The overlay, assignment and signed values stay unchanged. The analysis export includes the same comparison. The affected coupling rows carry a caution even when you inspect just one signal. A model that depends on the assumed signs or singlet intensity can produce misleading coupling magnitudes despite a small residual.
+
+[![A selected C3b assignment with a sign-sensitive coupling and its competing magnitude.](images/coupling-caution.png)](images/coupling-caution.png)
+
+A change of at least one quarter of the fitted linewidth gets the **sign-sensitive** label. The smaller changes are marked **sign trial**. This is a display rule for one set of trials. It gives no bound on the true coupling. An **unstable split** means the two starting estimates for the overlapping singlet did not lead to consistent accepted fits.
+
+**Local RMS** compares two local refits, first with the assumed signs and then with the best competing signs. Each value is the square root of the mean of the CH₂ and CH regional mean squared errors, divided by the estimated noise scale. The noise scale uses 1.4826 times the median absolute residual of the original fitted spectrum with a floor of 10⁻⁵ times its peak. This is a diagnostic for that comparison. The plotted fit and its full-trace residual stay unchanged.
+
+[![Synthetic PGMEA. The fitted C2–C3b coupling magnitude is 3.42 Hz. The trial gives 4.86 Hz.](images/compare-magnitude.png)](images/compare-magnitude.png)
+
+This example starts with a drawing and a simulated trace. The generator used 4.86 Hz for that pair. The largest spread (0.07 Hz) is the largest within-pair range across the four refits. It measures sensitivity to these sign choices. All trials can share a bias.
+
+The comparison requires all four opposite-vicinal-sign profiles to meet the residual checks and all four same-sign profiles to fail. Each trial must keep the two methylene sites resolved and in order, sample the linewidth with at least four intervals and avoid coupling limits. Shift differences between trials, differences from the original linewidth and within-pair magnitude spreads must stay within one quarter of the fitted linewidth. At least one magnitude must change by that much. A missing comparison leaves the original warnings in force. Absolute signs remain undetermined.
+
+To reproduce the figure, use the build above, then open `trace-0000-one_vicinal_flipped.dx` and paste `CC(COC)OC(=O)C`. The JSON file contains the generator values for checking after fitting.
+
+```sh
+python3 scripts/check-methylenes.py target/release/examples/find_fragment --signs --seed 1441823 --count 1 --phase 2 --keep target/inspect-alt
+```
+
+Explicitly bonded metals such as Fe, Ru, Rh, Pd and Pt can supply ligand connectivity in ReShiki, V2000 or bracketed SMILES. The ligand predictor stops at metals and supplies no metal shifts or couplings. Inspect hydrogen counts when coordination is drawn differently from ordinary single bonds. When a single supported ligand network is present, ReNMR searches it directly and excludes uncoupled parent sites. Use the separate [heteronuclear fit](heteronuclear.md) for an isolated phosphorus-coupled metal hydride, a phosphorus multiplet or a fluorine multiplet. Neither procedure simulates the full metal complex.
 
 The local search considers up to 24 multiplet envelopes. It combines splitting patterns, intensities, approximate areas per proton and broad structural shift predictions to shortlist up to 20 placements. One envelope may contain two sites. First-order spacings propose starting magnitudes. Differential evolution scores exact spin-Hamiltonian transitions on a reduced grid with decreasing broadening. It tests alternative placements of the splittings, restarts candidates and refines up to four finalists at full resolution. A broad J prior helps distinguish similar placements. The search assumes negative geminal and positive intercarbon couplings. It cannot resolve all sign combinations, especially for weak coupling, alkenes and small rings.
 
@@ -116,11 +222,62 @@ ReNMR removes a straight local baseline from a ±5 Hz copy of the parent and sca
 3. Compare the full-trace residual with the residual inside the fitted windows. The latter counts the union of ±20 Hz windows around supported sites. A low local error can coexist with missing components elsewhere.
 4. Check **Residuals** for both lines near fitted sites and unassigned signals. Look for evidence in other experiments before proposing another species.
 
+### Compare vicinal ³J with a 3D model
+
+When the loaded structure includes populated 3D conformers with explicit or attached hydrogen coordinates, ReNMR compares each fitted vicinal `|³JHH|` against the generic Karplus estimate from the [3D geometry review](../crates/renmr/src/structure/stereo.rs). The check is advisory only: it leaves the fitted shifts, couplings, residuals and scores unchanged.
+
+A **Check ³J** prompt appears in **Structure** only when a resolved single H–C–C–H pair differs by more than 4 Hz outside the supplied conformer range and passes quality checks. Choosing **Karplus…** opens **Fit review** with the fitted magnitude, 3D estimate and caveats.
+
+[![A synthetic 3.55 Hz doublet fitted against an anti 180° 3D conformer triggers Check ³J · C1–C5 and the Karplus… link.](images/karplus-mismatch.png)](images/karplus-mismatch.png)
+
+[![Fit review compares the fitted 3.55 Hz magnitude with the 14.00 Hz estimate from the supplied anti conformer.](images/karplus-review.png)](images/karplus-review.png)
+
+Loading the 60° gauche conformer for the same 3.55 Hz spectrum clears the warning (`3.55 vs 3.50 Hz`, within the 4 Hz review scale).
+
+[![The same 3.55 Hz spectrum compared against the 60° gauche 3D conformer stays within the 4 Hz review scale.](images/karplus-consistent.png)](images/karplus-consistent.png)
+
+**When ReNMR declines to flag a discrepancy.** The check abstains—and records the exclusion in **Fit review** and the analysis export—whenever the measurement or model cannot support a stereochemical comparison:
+
+- Flat drawings, SMILES, alkenes, metal-bonded carbons, stale revisions or incomplete/non-tetrahedral 3D coordinates.
+- Geminal pairs, methyl averages, pooled CH₂ groups or split `a`/`b` labels whose 3D hydrogens are not uniquely mapped.
+- Fixed couplings, values outside or within one digital bin of the optimizer's search bounds, or search intervals narrower than twice the effective linewidth.
+- Approximate cluster fits, poor overall or per-site ±20 Hz residuals (> 35%), low site support (< 70%), broad or under-sampled lines, overlapping/strongly coupled multiplets or ambiguous multi-coupling fragment placements.
+
+**Interpretation limits.** The 3D geometry may already have informed the starting prior, so agreement cannot independently establish a configuration. A single 3D model can miss conformational averaging in solution, and electronegative substituent effects (such as those modeled by [Haasnoot et al., 1980](https://doi.org/10.1016/0040-4020(80)80155-4)) lie outside the generic [Karplus (1963)](https://doi.org/10.1021/ja00901a059) curve. Never invert a coupling alone to assign a torsion or absolute configuration. Run `cargo test --locked -p renmr --test stereo` to replay the unit and guardrail checks.
+
 ## Integrate and refine
 
-Under **Signals**, set the target icon on an isolated signal and choose its proton count. Check that overlap or solvent does not bias this reference. For manual regions, press **I** and drag across each group. Set the count in **Integrals**. Relative areas depend on acquisition, phase and baseline.
+Imported ¹H spectra start with **Area ratio**. An area of 1.00 is the current reference. For a signal with integrated area A and a reference with area R and known count n, **Relative H** is n × A/R. The built-in teaching example declares its own reference.
+
+1. Under **Signals**, click the target on an isolated line group and choose a count. Selecting **1 H** explicitly matters. The count buttons include 6 H and 9 H. Use − or + for other counts. **Auto** returns to ratios.
+2. After fitting, compare **Relative H** with **Model H**. A split site's counts add within a single window. A difference above 15% gets an asterisk. Select either shift next to a mismatch to inspect the signal or its reference. **Excl. ref** sums the other supported model windows. It excludes the calibration window and suspected references and solvents. A ratio alone cannot tell which window is biased. Unmodeled lines inside those windows can still bias the sum.
+3. The pattern column shows how many extra lines were picked outside the main pattern. Check for overlap before interpreting the spacing or area. The extra lines remain in the group.
+4. **Use model count** is optional. It sets the reference from a single supported site in a clean window of a whole-trace fit. The suggestion requires a local residual at most 15%, at least 80% site support and clear structure checks. Accept it only if you recognize the group. The report records this choice. The resulting scale depends on the proposed structure and cannot independently confirm it.
+5. For manual regions, press **I** and drag across each group. Set the count in **Integrals**. Relaxation, overlap, phase and baseline can bias areas. Verify that the acquisition supports quantitative use.
+
+For a check with known areas, run `python3 scripts/sample-areas.py target/area-demo`. Open `ethyl-acetate.dx`, paste `CCOC(=O)C`, and choose **Fit & assign**. Set the 1.255 ppm triplet to 3 H. Expect about 2, 3 and 3 H in descending ppm order. Repeat with `biased-singlet.dx`. The synthetic singlet has only 1.8 H of intensity. Calibrating the triplet should expose this difference.
 
 If one chemical shift is reliable, lock it under **Assignments** after the first fit. Change one parameter or assumption at a time under **Simulation**, then choose **Fit spectrum**. The last fitted trace remains visible while edits are pending. **Restore previous fit** recovers the preceding result when offered. Export each trial separately to keep a record.
+
+### Which site contributes to an overlapping peak?
+
+In **Assignments**, click a row in a crowded region. The inset shows the observation in black, the total fit in blue and the selected site's calculated contribution in purple. The three curves share one vertical scale. In this synthetic PGMEA example the nearby methoxy singlet dominates the window around C3b.
+
+[![The C3b model contribution under the measured PGMEA envelope, using the overlay scale.](images/pgmea-site-pair.png)](images/pgmea-site-pair.png)
+
+Choose **C3b only** to expand the purple trace. **Signed site · auto Y** indicates that the inset has its own intensity scale. Spin mixing can give negative contributions on this projection. The residual in the inspector always evaluates the total fit within ±20 Hz of the selected site. Click another overlapping assignment to compare its pattern, then choose **Overlay** to recover the common scale. The main trace, fit, integrals and export stay fixed.
+
+[![The C3b contribution alone. Notice the shallow negative lobes near C3a.](images/pgmea-site-solo.png)](images/pgmea-site-solo.png)
+
+Coupled spins can share a transition. For each transition let `aᵢ` be the raising amplitude on site i and `A = Σᵢ aᵢ`. With ReNMR's real Hamiltonian and uniform excitation, the site contribution is `w A aᵢ` for block weight w. Summing the contributions gives `w A²`, the fitted intensity. A negative lobe can come from terms of opposing sign. It does not indicate a negative concentration or a phase error. The breakdown describes the chosen model and cannot by itself establish a unique assignment. External satellite corrections are separate.
+
+### When two CH signals share a region
+
+The independent ¹H screen looks for an observed group for each expected site. A weak outer line can disappear from a 4% peak list after a small phase change. A broad multiplet then counts as a single group even when two neighboring CH sites could contribute.
+
+**Check ¹H overlap** means one such site lacks an independent group. To suggest overlap the screen needs two resolved lines above the cutoff on each side of its 18 Hz counting boundary, compatible shift ranges for both neighboring CH sites, and an isolated methyl singlet consistent with a 2:3 area ratio. The missing prediction stays in the evidence and score. The line-shape fit and any disagreement with other experiments still apply. Inspect the residual, vary the integration limits, and check COSY or HSQC. Relaxation, impurities and an incorrect reference can distort this ratio.
+
+Try `python3 scripts/sample-overlap.py overlap-example` with the drawing `Cc1ccc(Cl)c(Cl)c1Cl`. These artificial spectra test signal counting. They do not predict this compound’s chemical shifts or couplings. Open `two-protons.dx` and use **Fit & assign → Review fit**. Repeat with `one-proton.dx`, which has half the envelope area. The first should request an overlap check and the second should retain a conflict.
 
 ## When the model looks wrong
 
@@ -128,5 +285,11 @@ If one chemical shift is reliable, lock it under **Assignments** after the first
 - **The fit misses one side of many lines.** Check [phase and baseline](processing.md). A larger linewidth can hide a phase problem.
 - **A proton pair needs separate environments.** Use **Edit model** to test a split only if chemically plausible. The a/b labels carry no stereochemical assignment.
 - **Several signals remain.** Try **Compare…** with alternative structures, or [fit a mixture](validation.md) if you have reference systems. Every candidate may be wrong.
+
+### When the drawing contains a large coupled network
+
+**Fit & assign** can now process a network too large for exact diagonalization using [local quantum clusters](spin.md#larger-spin-networks). Open **Review fit** to map the numbered boundary pairs back to the drawing. Check the residual and the highlighted strong-mixing risks before using a fitted J. Exact simulation still stops at its size limit.
+
+Run the [recorded-sample check](../crates/renmr/examples/natural_products.rs) with `cargo run --locked --release -p renmr --example natural_products -- --sites sites.tsv fixtures`. Only the raw ¹H data and the molecular connection table enter the fit. After every fit finishes, the scorer opens the deposited NMR-STAR assignments. It counts each uncontested carbon-bound proton shift (ambiguity code 1) once, requires support of at least 0.4 and a shift error up to 0.05 ppm on the same parent, and includes missing sites in the denominator. Multiple possibilities are reported separately. A low residual by itself cannot confirm atom identity. [L-menthone](https://doi.org/10.13018/BMSE000375) has no uncontested shifts under this rule. Use it to inspect line shapes and the cluster warning, and [jasmonic acid](https://doi.org/10.13018/BMSE000525) to check for misplaced assignments.
 
 See [spin equations and numerical limits](spin.md) for strong coupling, expected line shapes and fitting assumptions.

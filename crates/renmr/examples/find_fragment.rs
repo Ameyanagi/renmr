@@ -37,7 +37,8 @@ fn main() -> Result<()> {
         .map(|(i, s)| {
             json!({
                 "site": i+1, "parent":initial.atom_ids[i][0],
-                "initial_ppm": initial.system.spins[i].ppm, "fit_ppm": s.ppm
+                "count":s.count, "prior_ppm":initial.system.spins[i].ppm,
+                "initial_ppm": fit.initial.spins[i].ppm, "fit_ppm": s.ppm
             })
         })
         .collect();
@@ -45,13 +46,36 @@ fn main() -> Result<()> {
         .system
         .couplings
         .iter()
-        .map(|j| {
+        .enumerate()
+        .map(|(i, j)| {
             json!({
-                "sites":[j.a+1,j.b+1], "j_hz":j.hz
+                "sites":[j.a+1,j.b+1], "prior_hz":initial.system.couplings[i].hz,
+                "initial_hz":fit.initial.couplings[i].hz, "j_hz":j.hz
             })
         })
         .collect();
+    let magnitude_comparison = fit.methylene_alternative.map(|alt| {
+        let pairs: Vec<_> = fit
+            .system
+            .couplings
+            .iter()
+            .zip(alt.magnitude_hz)
+            .map(|(edge, value)| json!({"sites":[edge.a+1,edge.b+1], "alternative_abs_hz":value}))
+            .collect();
+        json!({"pairs":pairs,"max_spread_hz":alt.max_spread_hz,
+            "linewidth_hz":alt.linewidth_hz})
+    });
+    let methylene = fit.methylene.map(|review| match review {
+        spin::MethyleneReview::Unresolved => json!({"decision":"review_pooled"}),
+        spin::MethyleneReview::Split {
+            pooled_error, sensitive_to_singlet, local_residual, relative_signs, diagnostic_dispersion_deg
+        } => json!({
+            "decision":"split", "magnitude_comparison":magnitude_comparison, "diagnostic_dispersion_deg":diagnostic_dispersion_deg, "relative_sign_check":format!("{relative_signs:?}"), "assumed_j_signs":{"geminal":"negative","vicinal":"nonnegative"},
+            "pooled_error":pooled_error, "sensitive_to_singlet":sensitive_to_singlet, "local_residual":local_residual
+        }),
+    });
     let report = json!({
+        "methylene":methylene,
         "structure":args[1], "frequency_mhz":mhz, "mode":mode, "ambiguous":alternative.is_some(),
         "alternative":alternative.map(|a|json!({"shifts_ppm":a.shifts_ppm,"window_error_before_satellites":a.window_error})), "poor_match":fit.poor_match,
         "sites":sites, "couplings":edges, "fwhm_hz":fit.system.linewidth_hz,

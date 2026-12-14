@@ -1,10 +1,32 @@
 # Why the fit undershoots the 1.290 ppm triplet
 
-**The first change worth testing in ReNMR is a separate effective linewidth for each resolved proton group.** Keep the calculated transition weights and one intensity scale per compound. On the bundled ethyl acetoacetate spectrum, this nearly halves the prediction error for the triplet. Changing a single shared Lorentzian into a single shared Voigt does little for the same lines.
+**The fitted triplet was too broad.** In this recording the narrower model raises all three peaks while leaving the coupling at 7.145 Hz. ReNMR keeps the same calculated area ratios across groups. Red is the measured trace minus the calculation, plotted here at the same scale.
 
-This is a research comparison. [Fit & assign](fitting.md) still uses a shared Lorentzian width for a single structure. The experiments below use a separate optimizer and do not change a user's spectrum or saved assignments.
+## Reproduce the comparison
 
-## What the data can tell us
+Open the bundled [ethyl acetoacetate recording](https://doi.org/10.13018/BMSE000944) and its MOL drawing. Keep processing fixed. Choose **Fit & assign** and zoom to C1 at 1.290 ppm. The fit uses the drawing and spectrum, with no supplied shifts or couplings.
+
+![Group widths on the recorded C1 triplet. The 0.87 Hz row has a 9.3% local residual.](images/width-groups.png)
+
+The effective C1 width is **0.866 Hz**. The full-trace residual is **13.88%**. The area-ratio warning and four unassigned lines remain relevant.
+
+In **Simulation**, choose **Refit with one width**. This repeats the search with the original starts. The width is still fitted.
+
+![The shared-width replay button in Simulation](images/width-choice.png)
+
+![A common width leaves three positive residual peaks and an 18.5% local residual.](images/width-shared.png)
+
+The common width is **1.108 Hz** and the full residual is **16.60%**. The C1 residual in the ±20 Hz window rises from 9.3% to 18.5%. Choose **Undo** to return to the group fit. The [model description](spin.md) gives the acceptance checks.
+
+## When to doubt a width
+
+On [γ-terpinene](https://doi.org/10.13018/BMSE000778), C5 and C6 reach the same 6.004 Hz limit. Check for unresolved structure, overlap or a wrong placement before interpreting a broad line. This result remains a poor match.
+
+![γ-Terpinene. Asterisks beside C5 and C6 mark the width limit.](images/width-terpinene.png)
+
+## Separate research comparison with a Voigt model
+
+The experiment below predates the group-width option. Its separate optimizer and scoring windows give slightly different numbers from the app. Only this research comparison tests a Voigt profile.
 
 The raw [BMRB bmse000944](https://doi.org/10.13018/BMSE000944) ¹H recording was processed with ReNMR defaults. The ketone structure gives a fitted common width of 1.109 Hz and J of 7.145 Hz. The C1 triplet has a local residual of 18.71%. All three calculated apex heights are about 23% low. Their interpolated positions agree closely, but the displayed grid interval is 0.245 Hz. Sub-grid agreement between two fits to the same data gives no independent measure of frequency accuracy.
 

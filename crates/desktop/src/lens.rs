@@ -6,6 +6,7 @@ use iced::{
 };
 use renmr::{Dataset, process};
 
+pub const SITE: Color = color!(0x872ba3);
 pub const SATELLITE: Color = color!(0x008477);
 const BLUE: Color = color!(0x245eea);
 const INK: Color = color!(0x202939);
@@ -14,7 +15,13 @@ const MUTED: Color = color!(0x536075);
 pub struct Lens<'a> {
     pub data: &'a Dataset,
     pub center: f64,
+    /// Equal endpoints mark an individual line. A span marks an integral.
+    pub highlight: Option<[f64; 2]>,
+    pub endpoint_line: Option<[f64; 2]>,
+    pub line_model: Option<process::LocalLineArea>,
     pub simulation: Option<&'a [f64]>,
+    /// A site without the total simulation is displayed on its own scale.
+    pub site: Option<std::sync::Arc<[f64]>>,
     pub satellites: Option<&'a [f64]>,
     pub span_hz: f64,
     pub j: Option<f64>,
@@ -23,6 +30,31 @@ pub struct Lens<'a> {
 }
 
 impl Lens<'_> {
+    // Each side reaches at most halfway to the next picked line, except
+    // when that would leave too few samples to inspect the local shape.
+    pub(crate) fn line_span_hz(axis: &renmr::Axis, peaks: &[f64], ppm: f64, usual: f64) -> f64 {
+        if axis.nucleus != "1H" {
+            return usual;
+        }
+        let nearest = peaks
+            .iter()
+            .filter(|&&p| p != ppm)
+            .map(|&p| (p - ppm).abs() * axis.frequency_mhz)
+            .fold(usual, f64::min);
+        nearest
+            .max(12. * axis.step_ppm() * axis.frequency_mhz)
+            .min(usual)
+    }
+
+    fn trace_scale(&self, height: f32, min: f64, max: f64) -> f64 {
+        if max <= min {
+            return 0.;
+        }
+        // Keep the stroke inside the highlight, with one scale for all layers.
+        let inset = if self.highlight.is_some() { 8. } else { 0. };
+        f64::from((height - inset).max(1.)) / (max - min)
+    }
+
     // Shift the window at a sweep boundary instead of padding it with zeros.
     fn window(&self) -> Option<(usize, usize)> {
         let [axis] = self.data.axes.as_slice() else {
@@ -108,8 +140,51 @@ impl canvas::Program<()> for Lens<'_> {
             );
         };
         let mut top = if self.mini { 2. } else { 8. };
+        if self.mini
+            && let Some([ppm, _]) = self.highlight
+        {
+            line(
+                &mut frame,
+                at(ppm),
+                top,
+                at(ppm),
+                bounds.height - bottom,
+                BLUE.scale_alpha(0.6),
+            );
+        }
         if !self.mini {
             frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::WHITE);
+            if let Some([high, low]) = self.highlight {
+                let left = at(high).clamp(side, side + width);
+                let right = at(low).clamp(side, side + width);
+                if high > low {
+                    let green = color!(0x137669);
+                    frame.fill_rectangle(
+                        Point::new(left, top),
+                        iced::Size::new(right - left, bounds.height - bottom - top),
+                        green.scale_alpha(0.075),
+                    );
+                    for x in [left, right] {
+                        line(
+                            &mut frame,
+                            x,
+                            top,
+                            x,
+                            bounds.height - bottom,
+                            green.scale_alpha(0.6),
+                        );
+                    }
+                } else {
+                    line(
+                        &mut frame,
+                        left,
+                        top,
+                        left,
+                        bounds.height - bottom,
+                        BLUE.scale_alpha(0.4),
+                    );
+                }
+            }
             if let Some((lines, j)) = self.bracket(first, last) {
                 let a = at(lines[0]);
                 let b = at(lines[lines.len() - 1]);
@@ -155,29 +230,25 @@ impl canvas::Program<()> for Lens<'_> {
         }
         let simulation = self.simulation.filter(|_| !self.mini);
         let value = |i: usize| self.residual.map_or_else(|| self.data.data[i].re, |r| r[i]);
+        let site = self.site.as_deref();
+        let solo = site.is_some() && simulation.is_none();
         let (min, max) = (first..=last)
-            .flat_map(|i| [value(i), simulation.map_or(0., |s| s[i])])
+            .flat_map(|i| {
+                [
+                    if solo { 0. } else { value(i) },
+                    simulation.map_or(0., |s| s[i]),
+                    site.map_or(0., |s| s[i]),
+                    self.satellites.map_or(0., |s| s[i]),
+                ]
+            })
             .fold((0_f64, 0_f64), |(lo, hi), value| {
                 (lo.min(value), hi.max(value))
             });
         let height = (bounds.height - bottom - top).max(1.);
-        let scale = if max > min {
-            f64::from(height) / (max - min)
-        } else {
-            0.
-        };
+        let scale = self.trace_scale(height, min, max);
         let zero = top + height + (min * scale) as f32;
         let sample = |i, v: f64| Point::new(at(axis.ppm(i)), zero - (v * scale) as f32);
         let measured = |i: usize| sample(i, value(i));
-        let fill = Path::new(|p| {
-            p.move_to(Point::new(side, zero));
-            for i in first..=last {
-                let point = measured(i);
-                p.line_to(Point::new(point.x, point.y.min(zero)));
-            }
-            p.line_to(Point::new(side + width, zero));
-            p.close();
-        });
         let ink = if self.residual.is_some() {
             line(&mut frame, side, zero, side + width, zero, color!(0xc5cbd7));
             line(
@@ -190,7 +261,28 @@ impl canvas::Program<()> for Lens<'_> {
             );
             color!(0xb43145)
         } else {
-            frame.fill(&fill, BLUE.scale_alpha(0.12));
+            let fill = Path::new(|p| {
+                p.move_to(Point::new(side, zero));
+                for i in first..=last {
+                    let point = site.map_or_else(
+                        || {
+                            let mut point = measured(i);
+                            point.y = point.y.min(zero);
+                            point
+                        },
+                        |signal| sample(i, signal[i]),
+                    );
+                    p.line_to(point);
+                }
+                p.line_to(Point::new(side + width, zero));
+                p.close();
+            });
+            if site.is_some() {
+                frame.fill(&fill, SITE.scale_alpha(0.20));
+                line(&mut frame, side, zero, side + width, zero, color!(0xc5cbd7));
+            } else {
+                frame.fill(&fill, BLUE.scale_alpha(0.12));
+            }
             INK
         };
         let mut trace = |point: &dyn Fn(usize) -> Point, color, weight| {
@@ -212,9 +304,52 @@ impl canvas::Program<()> for Lens<'_> {
             trace(&|i| sample(i, sat[i]), SATELLITE, 1.35);
         }
         if let Some(sim) = simulation {
-            trace(&|i| sample(i, sim[i]), BLUE, 1.15);
+            trace(
+                &|i| sample(i, sim[i]),
+                BLUE,
+                if site.is_some() { 3.0 } else { 1.15 },
+            );
         }
-        trace(&measured, ink, if self.mini { 1.1 } else { 1.55 });
+        if !solo {
+            trace(&measured, ink, if self.mini { 1.1 } else { 1.55 });
+        }
+        if let Some(projection) = site {
+            trace(&|i| sample(i, projection[i]), SITE, 1.55);
+        }
+        if let Some(m) = self.line_model {
+            // Display the actual fit interval. Extrapolation to both box
+            // edges contributes to the area but is not fitted there.
+            let [high, low] = m.support_ppm;
+            let point = |ppm: f64, profile: bool| {
+                let delta = ppm - m.center_ppm;
+                let mut v = m.background + m.slope * delta;
+                if profile {
+                    v += m.height / (1. + (2. * delta / m.fwhm_ppm).powi(2));
+                }
+                Point::new(
+                    at(ppm),
+                    (zero - (v * scale) as f32).clamp(top, top + height),
+                )
+            };
+            let base = Path::line(point(high, false), point(low, false));
+            frame.stroke(&base, Stroke::default().with_color(SITE).with_width(1.2));
+            let shape = Path::new(|p| {
+                p.move_to(point(high, true));
+                for i in 1..=120 {
+                    p.line_to(point(high + (low - high) * i as f64 / 120., true));
+                }
+            });
+            frame.stroke(&shape, Stroke::default().with_color(SITE).with_width(1.4));
+        }
+        if let (Some([high, low]), Some([a, b])) = (self.highlight, self.endpoint_line) {
+            let amber = color!(0x994400);
+            let left = Point::new(at(high), zero - (a * scale) as f32);
+            let right = Point::new(at(low), zero - (b * scale) as f32);
+            line(&mut frame, left.x, left.y, right.x, right.y, amber);
+            for point in [left, right] {
+                frame.fill(&Path::circle(point, 2.4), amber);
+            }
+        }
         vec![frame.into_geometry()]
     }
 }
@@ -223,6 +358,54 @@ impl canvas::Program<()> for Lens<'_> {
 mod tests {
     use super::*;
     use renmr::{Axis, C};
+
+    #[test]
+    fn highlighted_quartet_leaves_room_above_both_apices() {
+        let data = Dataset::default();
+        let lens = Lens {
+            data: &data,
+            center: 4.123,
+            line_model: None,
+            endpoint_line: None,
+            highlight: Some([4.2008, 4.0453]),
+            simulation: None,
+            site: None,
+            satellites: None,
+            span_hz: 72.15,
+            j: None,
+            mini: false,
+            residual: None,
+        };
+        let (min, max) = (-4e-7, 0.7525964);
+        let scale = lens.trace_scale(112., min, max);
+        let zero = 112. + min * scale;
+        for peak in [max, 0.7521] {
+            assert!((7.99..8.1).contains(&(zero - peak * scale)));
+        }
+        assert_eq!(lens.trace_scale(112., 0., 0.), 0.);
+    }
+
+    #[test]
+    fn weak_line_window_omits_the_stronger_neighbor_and_keeps_local_context() {
+        let axis = Axis {
+            points: 32001,
+            width_hz: 4000.125,
+            frequency_mhz: 500.,
+            center_ppm: 4.,
+            nucleus: "1H".into(),
+            ..Axis::default()
+        };
+        let peaks = [3.64591, 3.62268];
+        for usual in [40., 44.] {
+            let span = Lens::line_span_hz(&axis, &peaks, peaks[0], usual);
+            assert!((span - 11.615).abs() < 1e-8);
+            assert_eq!(
+                Lens::line_span_hz(&axis, &peaks[..1], peaks[0], usual),
+                usual
+            );
+        }
+        assert_eq!(Lens::line_span_hz(&axis, &[3., 3.0005], 3., 44.), 1.5);
+    }
 
     #[test]
     fn zoom_uses_hertz_and_preserves_span_at_the_sweep_edges() {
@@ -239,7 +422,11 @@ mod tests {
         let mut lens = Lens {
             data: &data,
             center: 4.2,
+            line_model: None,
+            endpoint_line: None,
+            highlight: None,
             simulation: None,
+            site: None,
             satellites: None,
             span_hz: 40.,
             j: None,
@@ -276,7 +463,11 @@ mod tests {
                 data,
                 j,
                 center: 0.,
+                line_model: None,
+                endpoint_line: None,
+                highlight: None,
                 simulation: None,
+                site: None,
                 satellites: None,
                 span_hz: 40.,
                 mini: false,

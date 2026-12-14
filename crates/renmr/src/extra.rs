@@ -36,16 +36,7 @@ pub fn read(files: &[(&str, &[u8])]) -> Result<Dataset> {
 
 fn label(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes.split(|&b| b == 0).next().unwrap_or_default());
-    let name = text.trim().trim_start_matches('^');
-    match name {
-        "H" | "H1" => "1H",
-        "C" | "C13" => "13C",
-        "N" | "N15" => "15N",
-        "F" | "F19" => "19F",
-        "P" | "P31" => "31P",
-        _ => name,
-    }
-    .into()
+    crate::canonical_nucleus(&text).to_owned()
 }
 
 // https://www.cgl.ucsf.edu/home/sparky/manual/files.html#UCSFFormat

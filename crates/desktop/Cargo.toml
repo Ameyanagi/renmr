@@ -8,6 +8,7 @@ description = "Iced workspace for ReNMR spectrum analysis and assignment"
 version.workspace = true
 
 [dependencies]
+sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reshiki-model = { git = "https://github.com/Ameyanagi/ReShiki", rev = "590f0618d4bee968e4e95df8c7cc3dadf1500bff" }

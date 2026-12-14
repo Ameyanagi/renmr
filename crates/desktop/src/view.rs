@@ -1,4 +1,5 @@
 //! The measured trace stays in place as the chemist changes tools.
+use crate::plot::Tool;
 use crate::{
     NUM_FONT, UI_FONT,
     icons::{Icon, IconArt},
@@ -14,6 +15,7 @@ use iced::{
     },
 };
 mod advanced;
+mod coupled;
 mod inspector;
 mod recording;
 mod sheet;
@@ -38,6 +40,8 @@ const BOLD: Font = Font {
     ..UI_FONT
 };
 type El<'a> = Element<'a, Msg>;
+// Both panes must show the same prediction or the same reason it failed.
+type ModelView<'a> = Result<Option<&'a renmr::structure::Prediction>, &'a str>;
 fn txt<'a>(v: impl Into<String>, size: f32, c: Color) -> iced::widget::Text<'a> {
     text(v.into()).font(UI_FONT).size(size).color(c)
 }
@@ -313,11 +317,16 @@ impl Workspace {
             if let Some(busy) = self.busy {
                 head = head.push(sub(busy)).push(ghost("Cancel", Msg::Cancel));
             }
-            if self.can_restore() {
-                head = head.push(hint(
-                    tool(Icon::Undo, "Undo", Msg::Restore, false),
-                    "Undo analysis change   Cmd+Z / Ctrl+Z",
-                ))
+            for (redo, icon, verb, msg) in [
+                (false, Icon::Undo, "Undo", Msg::Restore),
+                (true, Icon::Redo, "Redo", Msg::Redo),
+            ] {
+                if let Some(tip) = self.history_tip(redo) {
+                    head = head.push(hint(
+                        tool(icon, if size.width > 1210. { verb } else { "" }, msg, false),
+                        tip,
+                    ));
+                }
             }
             head = head
                 .push(hint(
@@ -369,6 +378,11 @@ impl Workspace {
         if let Some(d) = current {
             let side = if self.closed {
                 0.
+            } else if self.large_structure && self.molecule.is_some() && self.tab == Tab::Structure
+            {
+                (size.width * 0.4)
+                    .clamp(295., 628.)
+                    .min((size.width - 760.).max(295.))
             } else {
                 (size.width * 0.26).clamp(295., 386.)
             };
@@ -387,13 +401,22 @@ impl Workspace {
             let part = mixture
                 .zip(self.component)
                 .filter(|_| preview.is_none() && !self.hide_simulation);
-            let traces = mixture
-                .map(|m| (&m.fit.simulated, &m.fit.residual))
-                .or_else(|| {
-                    d.analysis
-                        .as_ref()
-                        .map(|a| (&a.fit.simulated, &a.fit.residual))
-                });
+            let coupled = d
+                .coupled
+                .result
+                .as_ref()
+                .filter(|_| self.sheet == Sheet::Couplings);
+            let traces = if self.sheet == Sheet::Couplings {
+                coupled.and_then(|x| x.traces(d))
+            } else {
+                mixture
+                    .map(|m| (&m.fit.simulated, &m.fit.residual))
+                    .or_else(|| {
+                        d.analysis
+                            .as_ref()
+                            .map(|a| (&a.fit.simulated, &a.fit.residual))
+                    })
+            };
             // Reserve the legend while phasing so the first preview does not
             // move or recreate the canvas under an active drag.
             if phase_mode
@@ -425,7 +448,9 @@ impl Workspace {
                 if traces.is_some() && preview.is_none() {
                     layers = layers
                         .push(check(
-                            if mixture.is_some() {
+                            if coupled.is_some() {
+                                "Window fit"
+                            } else if mixture.is_some() {
                                 "Mixture fit"
                             } else {
                                 "Fitted trace"
@@ -459,10 +484,12 @@ impl Workspace {
                         )
                         .push(
                             txt(
-                                if self.preview_before_baseline {
-                                    "Before baseline correction"
-                                } else {
-                                    "Correction preview · current grid"
+                                match self.correction_view {
+                                    CorrectionView::Pending => "Correction preview · current grid",
+                                    CorrectionView::BeforeBaseline => "Before baseline correction",
+                                    CorrectionView::RemovedBaseline => {
+                                        "Removed baseline · same scale"
+                                    }
                                 },
                                 12.,
                                 plot::PREVIEW,
@@ -525,8 +552,7 @@ impl Workspace {
                     }
                 }
                 if phase_mode
-                    && !self.pan
-                    && !self.integrate
+                    && self.tool == Tool::Zoom
                     && traces.is_none()
                     && preview.is_none()
                     && w > 585.
@@ -588,6 +614,7 @@ impl Workspace {
                 assignments: d
                     .analysis
                     .iter()
+                    .filter(|_| self.sheet != Sheet::Couplings)
                     .filter(|_| mixture.is_none())
                     .flat_map(|a| {
                         a.fit
@@ -597,13 +624,26 @@ impl Workspace {
                             .enumerate()
                             .filter(|(i, _)| a.fit.support[*i] >= 0.4)
                             .map(|(i, x)| {
-                                (x.ppm, crate::simulation::site_label(self, &a.prediction, i))
+                                let mut label =
+                                    crate::simulation::site_label(self, &a.prediction, i);
+                                if a.conflict() {
+                                    label.push('?');
+                                }
+                                (x.ppm, label)
                             })
                     })
                     .collect(),
                 peaks: if self.hide_labels { &[] } else { &d.peaks },
-                regions: &d.regions,
+                auto_cutoff: d.picks.threshold,
+                peak_percent: d.picks.percent,
+                regions: if self.sheet == Sheet::Integrals {
+                    &d.regions
+                } else {
+                    &[]
+                },
                 integral_scale: d.integral_scale(),
+                checks: &d.region_checks,
+                compare_integral: self.compare_integral,
                 selected: self.focus(),
                 pivot: phase_mode.then_some(self.phase_pivot.unwrap_or(s.axes[0].center_ppm)),
                 phase_angles: if phase_mode {
@@ -614,14 +654,13 @@ impl Workspace {
                 indirect_selected: self.indirect_selected,
                 cache: &self.cache,
                 view: d.view,
-                integrate: self.integrate,
-                pan: self.pan,
+                tool: self.tool,
             };
             let recording = self.tab == Tab::Process && !self.closed && !d.raw.processed;
             let sheet_height = if self.sheet_hidden && !recording {
                 39.
             } else {
-                (size.height * 0.29).clamp(166., 248.)
+                sheet::table_height(size.height)
             };
             let shared = if s.axes.len() == 2 && !self.closed {
                 plot.clusters(Size::new(w - 1., size.height - 158. - sheet_height))
@@ -637,6 +676,19 @@ impl Workspace {
                 vec![]
             };
             let chart: Element<'_, plot::Action> = canvas(plot).width(Fill).height(Fill).into();
+            let prediction = self
+                .molecule
+                .as_ref()
+                .filter(|_| {
+                    d.analysis.is_none()
+                        && (s.axes.len() == 1 || (!self.closed && self.tab == Tab::Structure))
+                })
+                .map(|m| m.predict(&s.axes[0].nucleus));
+            let model = match &prediction {
+                Some(Ok(p)) => Ok(Some(p)),
+                Some(Err(reason)) => Err(reason.as_str()),
+                None => Ok(d.analysis.as_ref().map(|a| &a.prediction)),
+            };
             work = work
                 .push(chart.map(|action| match action {
                     plot::Action::CrossPeak(..) | plot::Action::Select(_) => Msg::Locate(action),
@@ -646,17 +698,25 @@ impl Workspace {
                 .push(if recording {
                     self.recording(d, w, sheet_height)
                 } else {
-                    self.sheet_view(d, w, size.height)
+                    self.sheet_view(d, w, size.height, model)
                 });
             let mut body = row![work.width(Fill).height(Fill)];
             if !self.closed {
-                body = body
-                    .push(divider(Fill))
-                    .push(self.inspector(d, side, size.height, &shared))
+                body = body.push(divider(Fill)).push(self.inspector(
+                    d,
+                    side,
+                    size.height,
+                    &shared,
+                    model,
+                ))
             }
-            let mode = if self.integrate {
-                "Drag across a signal to integrate   ·   Esc to finish"
-            } else if self.pan {
+            let mode = if self.tool == Tool::Pick {
+                "Click a peak   ·   Drag at a threshold   ·   Delete removes   ·   Esc to finish"
+            } else if self.tool == Tool::Split {
+                "Click inside an integral to divide its area   ·   Esc to cancel"
+            } else if self.tool == Tool::Integrate {
+                "Drag a range or its edge   ·   Shift-click to split   ·   Delete removes   ·   Esc to finish"
+            } else if self.tool == Tool::Pan {
                 "Drag to pan   ·   Esc to zoom"
             } else if phase_mode {
                 "Vertical drag    ·    Left = zero order    ·    Right = first order    ·    Alt / Option for fine control"
@@ -686,8 +746,13 @@ impl Workspace {
             }
             foot = foot.push(gap());
             if let Some(q) = &d.quality {
-                let (mark, label, color) = if q.issues.is_empty() {
-                    (Icon::Check, "Checks clear", MUTED)
+                let (mark, label, color) = if matches!(
+                    d.picks.ringing,
+                    renmr::process::RingingStatus::CoherentWings { .. }
+                ) {
+                    (Icon::Warning, "Check ripples", WARN)
+                } else if q.issues.is_empty() {
+                    (Icon::Adjust, "Trace checks", MUTED)
                 } else {
                     (Icon::Warning, "Review signal", WARN)
                 };
@@ -700,10 +765,9 @@ impl Workspace {
                     .padding([3, 6])
                     .style(flat(false))
                     .on_press(Msg::Tab(Tab::Process)),
-                    q.issues
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "View signal checks for the applied spectrum".into()),
+                    q.issues.first().cloned().unwrap_or_else(|| {
+                        "View processing checks. Inspect weak lines and areas separately.".into()
+                    }),
                 ));
             }
             if size.width > 1040. || (d.quality.is_none() && size.width > 900.) {
@@ -851,7 +915,7 @@ impl Workspace {
                     Icon::Zoom,
                     if short { "" } else { "Zoom" },
                     Msg::Zoom,
-                    !self.pan && !self.integrate
+                    self.tool == Tool::Zoom
                 ),
                 "Drag to zoom   Z"
             ),
@@ -860,20 +924,31 @@ impl Workspace {
                     Icon::Hand,
                     if short { "" } else { "Pan" },
                     Msg::Pan,
-                    self.pan
+                    self.tool == Tool::Pan
                 ),
                 "Drag to pan   H"
             )
         ]
         .spacing(3)
         .align_y(Center);
-        if one && (d.spectrum.axes[0].nucleus != "13C" || self.integrate) {
+        if one {
+            r = r.push(hint(
+                tool(
+                    Icon::Peak,
+                    if short { "" } else { "Pick" },
+                    Msg::PeakPicking,
+                    self.tool == Tool::Pick,
+                ),
+                "Click an apex or drag a threshold across peaks   P or K",
+            ));
+        }
+        if one && (d.spectrum.axes[0].nucleus != "13C" || self.sheet == Sheet::Integrals) {
             r = r.push(hint(
                 tool(
                     Icon::Integral,
                     if short { "" } else { "Integrate" },
                     Msg::Integration,
-                    self.integrate,
+                    self.tool == Tool::Integrate,
                 ),
                 if d.spectrum.axes[0].nucleus == "13C" {
                     "Integrate · routine ¹³C areas may be nonquantitative   I"
@@ -925,7 +1000,7 @@ impl Workspace {
             r = r.push(hint(
                 tool(
                     Icon::Label,
-                    if short { "" } else { "Labels" },
+                    if w < 1010. { "" } else { "Labels" },
                     Msg::ShowPeaks,
                     !self.hide_labels,
                 ),
@@ -940,7 +1015,9 @@ impl Workspace {
         ));
         if w > 460. {
             let tms = d.spectrum.assumed_tms_ppm.is_some();
-            let auto = tms || d.carbon_solvent().is_some();
+            let proposal = d.marker.as_ref().filter(|_| d.settings.shift_ppm == 0.);
+            let solvent = d.settings.shift_ppm == 0. && d.carbon_solvent().is_some();
+            let auto = tms || proposal.is_some() || solvent;
             r = r.push(sep()).push(hint(
                 button(
                     row![
@@ -948,8 +1025,17 @@ impl Workspace {
                         txt(
                             if tms {
                                 "Assumed TMS"
-                            } else if auto {
+                            } else if let Some(m) = proposal {
+                                match m.standard {
+                                    "DSS candidate" => "Check DSS",
+                                    "TMS candidate" => "Check TMS",
+                                    "CDCl₃" => "Check CDCl₃",
+                                    _ => "Check reference",
+                                }
+                            } else if solvent {
                                 "Check CDCl₃"
+                            } else if d.settings.shift_ppm != 0. {
+                                "Referenced"
                             } else {
                                 "Reference"
                             },

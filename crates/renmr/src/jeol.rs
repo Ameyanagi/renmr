@@ -140,6 +140,7 @@ pub fn read(bytes: &[u8]) -> Result<Dataset> {
             return Err(format!("Invalid JDF {label} point range or tile size"));
         }
         let nucleus = text(&format!("{label}_DOMAIN"));
+        let nucleus = crate::canonical_nucleus(&nucleus);
         let width_hz = number(&format!("{label}_SWEEP"), 13)?;
         let frequency_mhz = number(&format!("{label}_FREQ"), 13)? / 1e6;
         let center_ppm = number(&format!("{label}_OFFSET"), 26)?;
@@ -153,7 +154,7 @@ pub fn read(bytes: &[u8]) -> Result<Dataset> {
             return Err(format!("Invalid JDF {label} acquisition parameters"));
         }
         axes.push(Axis {
-            nucleus,
+            nucleus: nucleus.to_owned(),
             points: last - start[i] + 1,
             width_hz,
             frequency_mhz,
@@ -315,8 +316,8 @@ mod tests {
             record[36..36 + name.len()].copy_from_slice(name.as_bytes());
             let text = match name {
                 "experiment" => "hsqc_dec_en.jxp",
-                "X_DOMAIN" => "1H",
-                "Y_DOMAIN" => "13C",
+                "X_DOMAIN" => "proton",
+                "Y_DOMAIN" => "Carbon13",
                 _ => {
                     record[6] = 1;
                     record[7] = if name.ends_with("OFFSET") { 26 } else { 13 };
@@ -331,6 +332,7 @@ mod tests {
             b.extend_from_slice(&(j as f32).to_be_bytes());
         }
         let d = read(&b).unwrap();
+        assert_eq!(d.axes[0].nucleus, "1H");
         assert_eq!(d.axes[1].mode, Mode::EchoAntiecho);
         assert_eq!(d.axes[1].points, 2);
         assert_eq!(d.axes[1].nucleus, "13C");

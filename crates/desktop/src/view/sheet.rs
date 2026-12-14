@@ -1,21 +1,52 @@
 use super::*;
 use iced::widget::column;
 
-fn shift(p: f64) -> String {
+pub(super) fn table_height(height: f32) -> f32 {
+    (height * 0.32).clamp(172., 272.)
+}
+
+pub(super) fn shift(p: f64) -> String {
     format!("{:.3}", if p.abs() < 0.0005 { 0. } else { p })
 }
 fn cell<'a>(v: impl Into<String>) -> El<'a> {
     num(v).width(Fill).align_x(Right).into()
 }
+fn area_cell<'a>(value: Option<f64>, places: usize, issue: Option<&str>) -> El<'a> {
+    let Some(v) = value else {
+        return cell("—");
+    };
+    let text = crate::work::area_number(v, places);
+    match issue {
+        Some(note) => hint(
+            num(format!("≈{text}"))
+                .width(Fill)
+                .align_x(Right)
+                .color(WARN),
+            format!("{note}. Inspect both edges in Integrals."),
+        ),
+        None => cell(text),
+    }
+}
 fn label<'a>(v: &str) -> El<'a> {
     txt(v, 13., INK).width(Fill).into()
 }
-fn mini(d: &Document, p: f64, residual: bool) -> El<'_> {
+fn mini(d: &Document, p: f64, sheet: Sheet) -> El<'_> {
+    let window = if sheet == Sheet::Assignments {
+        d.fitted_window(p, 44.)
+    } else {
+        None
+    };
     let lens: Element<'_, ()> = canvas(Lens {
+        line_model: None,
+        endpoint_line: None,
+        highlight: window.map(|_| [p, p]),
+        site: None,
         satellites: None,
         data: &d.spectrum,
-        center: p,
-        span_hz: if d.origin(p) == "Possible CDCl₃" {
+        center: window.map_or(p, |(center, _)| center),
+        span_hz: if let Some((_, span)) = window {
+            span
+        } else if d.origin(p) == "Possible CDCl₃" {
             120.
         } else if d.spectrum.axes[0].nucleus == "13C" {
             let mhz = d.spectrum.axes[0].frequency_mhz;
@@ -24,6 +55,8 @@ fn mini(d: &Document, p: f64, residual: bool) -> El<'_> {
                 .filter(|&&other| other != p)
                 .map(|&other| (p - other).abs() * mhz)
                 .fold(36., f64::min)
+        } else if sheet == Sheet::Peaks || sheet == Sheet::Signals && d.picks.below_cutoff([p, p]) {
+            Lens::line_span_hz(&d.spectrum.axes[0], &d.peaks, p, 44.)
         } else {
             44.
         },
@@ -31,7 +64,7 @@ fn mini(d: &Document, p: f64, residual: bool) -> El<'_> {
         residual: d
             .analysis
             .as_ref()
-            .filter(|_| residual)
+            .filter(|_| sheet == Sheet::Residual)
             .map(|a| a.fit.residual.as_slice()),
         j: None,
         mini: true,
@@ -42,21 +75,26 @@ fn mini(d: &Document, p: f64, residual: bool) -> El<'_> {
     lens.map(move |_| Msg::Inspect(p))
 }
 impl Workspace {
-    pub(super) fn sheet_view<'a>(&'a self, d: &'a Document, w: f32, height: f32) -> El<'a> {
+    pub(super) fn sheet_view<'a>(
+        &'a self,
+        d: &'a Document,
+        w: f32,
+        height: f32,
+        prediction: ModelView<'_>,
+    ) -> El<'a> {
         use Sheet::*;
         let one = d.spectrum.axes.len() == 1;
         let fitted = d.analysis.as_ref();
-        let predictions = if one && fitted.is_none() {
-            self.molecule
-                .as_ref()
-                .and_then(|m| m.predict(&d.spectrum.axes[0].nucleus).ok())
-        } else {
-            None
-        };
-        let model = fitted.map(|a| &a.prediction).or(predictions.as_ref());
+        let proton = one && d.spectrum.axes[0].nucleus == "1H";
+        let peak_list = one && (self.sheet == Peaks || self.sheet == Signals && !proton);
+        let model = prediction.ok().flatten();
         let mut tabs = row![].spacing(4).align_y(Center);
         let mut tab = |s, name: &str| {
-            let on = self.sheet == s;
+            let on = if peak_list {
+                s == Peaks
+            } else {
+                self.sheet == s
+            };
             let t = button(txt(name, 13., if on { BLUE } else { MUTED }).font(MED))
                 .padding([10, 8])
                 .on_press(Msg::Sheet(s))
@@ -72,25 +110,29 @@ impl Workspace {
                 .width(Length::Shrink),
             );
         };
-        tab(
-            Signals,
-            if !one {
-                "Cross-peaks"
-            } else if d.groups.is_empty() {
-                "Peaks"
-            } else {
-                "Signals"
-            },
-        );
+        if !one {
+            tab(Signals, "Cross-peaks");
+        }
         if one {
-            if !d.groups.is_empty() {
-                tab(Peaks, "Peaks")
+            if proton {
+                tab(Signals, "Signals");
+            }
+            tab(Peaks, "Peaks");
+            if !d.picks.ripples.is_empty() {
+                tab(Ripples, &format!("Ripples ({})", d.picks.ripples.len()));
             }
             if d.spectrum.axes[0].nucleus != "13C"
                 || self.sheet == Integrals
                 || !d.regions.is_empty()
             {
-                tab(Integrals, "Integrals");
+                tab(
+                    Integrals,
+                    if d.custom_ranges && !d.regions.is_empty() {
+                        "Integrals · custom"
+                    } else {
+                        "Integrals"
+                    },
+                );
             }
             if model.is_some() {
                 tab(
@@ -105,7 +147,14 @@ impl Workspace {
             if fitted.is_some() {
                 tab(Residual, "Residuals")
             }
-            tab(Simulation, "Simulation")
+            if d.coupling_channel() {
+                tab(Couplings, "Simulation")
+            } else {
+                if self.molecule.as_ref().is_some_and(|m| d.has_hydride(m)) {
+                    tab(Couplings, "Hydride")
+                }
+                tab(Simulation, "Simulation")
+            }
         }
         tabs = tabs.push(gap());
         if !one {
@@ -172,55 +221,56 @@ impl Workspace {
                 }));
             }
         } else if !self.sheet_hidden && w > if fitted.is_some() { 880. } else { 780. } {
-            if self.sheet == Signals
-                && let Some(g) = d.area_group()
+            if matches!(self.sheet, Peaks | Signals)
+                && let Some(note) = d.picks.missing_notice()
             {
-                tabs = tabs
-                    .push(hint(
-                        sub(format!(
-                            "{} · {} ppm =",
-                            if d.area_reference.is_none() {
-                                "Auto ref"
-                            } else {
-                                "Ref"
-                            },
-                            shift(g.ppm)
-                        )),
-                        "Set the H count here. Use a target in the table to choose another signal.",
-                    ))
-                    .push(tool(
-                        Icon::Minus,
-                        "",
-                        Msg::AreaUnits(d.area_units.saturating_sub(1).max(1)),
-                        false,
-                    ))
-                    .push(num(format!("{} H", d.area_units)))
-                    .push(tool(
-                        Icon::Plus,
-                        "",
-                        Msg::AreaUnits(d.area_units + 1),
-                        false,
-                    ));
-                if let Some(ppm) = d.area_reference {
-                    tabs = tabs.push(auto_icon(
-                        Msg::Normalize(ppm),
-                        false,
-                        "Auto · choose the integral reference again and set it to 1 H",
-                    ));
-                }
+                tabs = tabs.push(hint(sub(if w < 990. {note.split(" · ").next().unwrap().to_owned()} else {note.clone()}).color(WARN),format!("{note}. Signals and integrals may be incomplete. Reset to auto in Peaks to restore the original list.")));
             } else {
                 tabs = tabs.push(sub(match self.sheet {
-                    Signals | Peaks => format!("{} picked lines", d.peaks.len()),
+                    Signals if d.adjusted_signals => "Edited area bounds".into(),
+                    Signals | Peaks => format!(
+                        "{} {} · {}",
+                        d.peaks.len(),
+                        if d.peaks.len() == 1 { "line" } else { "lines" },
+                        if d.picks.edited() {
+                            "edited"
+                        } else {
+                            "automatic"
+                        }
+                    ),
+                    Ripples => "Possible truncation · trace unchanged".into(),
+                    Assignments
+                        if fitted.is_some_and(|a| {
+                            a.fit
+                                .group_widths
+                                .as_ref()
+                                .is_some_and(|g| g.limited.contains(&true))
+                        }) =>
+                    {
+                        "* Width limit · residual ±20 Hz".into()
+                    }
                     Assignments if fitted.is_some() => "Local residual · ±20 Hz".into(),
                     Assignments => "Select a site to locate its prediction".into(),
                     Residual => "Height relative to measured maximum".into(),
                     Simulation if self.simulation.model.is_some() => {
                         "Pending model · last fit still shown".into()
                     }
+                    Simulation if fitted.is_some_and(|a| a.fit.clustered) => {
+                        "Cluster approximation · last fit".into()
+                    }
                     Simulation if fitted.is_some() => "Quantum fit · last result".into(),
                     Simulation if model.is_some() => "Quantum fit · starting estimates".into(),
+                    Couplings => "Single site · visible range".into(),
                     Simulation => String::new(),
-                    Integrals => "Relative to region 1".into(),
+                    Integrals if d.regions.is_empty() => {
+                        "Drag across a signal to measure it".into()
+                    }
+                    Integrals if !d.custom_ranges && d.adjusted_signals => {
+                        "Edited · linked to Signals".into()
+                    }
+                    Integrals if !d.custom_ranges => "Linked to Signals".into(),
+                    Integrals if d.groups.is_empty() => "Custom ranges".into(),
+                    Integrals => "Custom · Signals unchanged".into(),
                 }));
             }
         }
@@ -241,12 +291,60 @@ impl Workspace {
         if self.sheet_hidden {
             return sheet.into();
         }
-        let sheet_height = (height * 0.29).clamp(166., 248.);
+        let sheet_height = table_height(height);
+        if peak_list {
+            let mut controls = row![tool(
+                Icon::Peak,
+                if self.tool == Tool::Pick {
+                    "Picking"
+                } else {
+                    "Pick peaks"
+                },
+                Msg::PeakPicking,
+                self.tool == Tool::Pick
+            ),]
+            .align_y(Center)
+            .spacing(5)
+            .padding([0, 12]);
+            if d.picks.edited() {
+                controls = controls.push(hint(
+                    tool(Icon::Auto, "Reset to auto", Msg::AutoPeaks, false),
+                    "Replace manual picks and signal ranges. Undo restores edits.",
+                ));
+            }
+            if w > 610. {
+                let instruction = if d.picks.total > 500 {
+                    format!("Auto limit · 500 of {} peaks", d.picks.total)
+                } else if self.tool == Tool::Pick {
+                    "Click a line or drag above (+) or below (−) zero".into()
+                } else {
+                    format!(
+                        "Auto · ≥6σ and ≥0.1% · cutoff {:.3}% of max",
+                        d.picks.percent * d.picks.threshold
+                    )
+                };
+                controls = controls.push(sub(instruction));
+            }
+            if !d.peaks.is_empty() {
+                controls = controls.push(gap()).push(hint(
+                    ghost("Clear peaks", Msg::ClearPeaks),
+                    "Clear peaks and grouped signals. Retain integrals and fits.",
+                ));
+            }
+            sheet = sheet.push(controls);
+        }
         let mut rows: Vec<El> = Vec::new();
         let mut head: Vec<&str>;
         let mut waveform = one;
         let mut pinned = false;
-        let mut right_from = 0;
+        let right_from = 1;
+        // The plot can select a fitted position or an individual line.
+        // Keep the original coordinate for Peaks and the inspector.
+        let focus = if self.sheet == Signals && !d.groups.is_empty() {
+            self.focus().and_then(|p| d.group(p)).map(|g| g.ppm)
+        } else {
+            self.focus()
+        };
         let mut record =
             |p: f64, id: Option<u64>, content: Row<'a, Msg>, lock: Option<(usize, bool)>| {
                 let msg = if self.sheet == Residual {
@@ -261,7 +359,7 @@ impl Workspace {
                 } else if let Some(id) = id {
                     self.focused_atom() == Some(id)
                 } else {
-                    self.focus().is_some_and(|x| (p - x).abs() < 0.0005)
+                    focus.is_some_and(|x| (p - x).abs() < 0.0005)
                 };
                 let body = button(content.align_y(Center).spacing(14).height(28))
                     .style(flat(active))
@@ -299,9 +397,37 @@ impl Workspace {
                         controls = controls.push(Space::new().width(32))
                     }
                 }
+                if peak_list {
+                    controls = controls.push(hint(
+                        tool(Icon::Remove, "", Msg::DeletePeak(p), false),
+                        "Remove this peak",
+                    ));
+                }
+                if self.sheet == Integrals
+                    && let Some(i) = d.region_at(p)
+                {
+                    controls = controls
+                        .push(hint(
+                            tool(
+                                Icon::Target,
+                                "",
+                                Msg::RegionReference(i),
+                                Some(i) == d.region_reference,
+                            ),
+                            "Set this region as the area reference",
+                        ))
+                        .push(hint(
+                            tool(Icon::Remove, "", Msg::RemoveRegion(i), false),
+                            "Remove this integral",
+                        ));
+                }
                 controls = controls.push(hint(
                     tool(Icon::Focus, "", Msg::Inspect(p), false),
-                    "Zoom to signal",
+                    if self.sheet == Integrals {
+                        "Zoom to integral"
+                    } else {
+                        "Zoom to signal"
+                    },
                 ));
                 rows.push(
                     mouse_area(controls)
@@ -317,7 +443,7 @@ impl Workspace {
                 head.push("Opposite (%)");
                 head[3] = "Apex (%)";
             }
-            right_from = 1;
+
             let max = d.cross.first().map_or(1., |c| c.height.abs());
             for (index, c) in d.cross.iter().enumerate() {
                 if index == d.secondary_start {
@@ -407,83 +533,231 @@ impl Workspace {
             }
         } else {
             match self.sheet {
-                Simulation => {
+                Ripples => {
+                    waveform = false;
+                    head = vec!["Line (ppm)", "Height (%)", "Parent (ppm)", "Mismatch (%)"];
+                    let p = &d.picks;
+                    let n = Picks::PAGE_SIZE;
+                    let start = n * p.page;
+                    let count = p.ripples.len();
+                    let spacing = p.ripples.first().map_or(0., |r| r.spacing_hz);
+                    let mut info = row![hint(sub(format!("FID ripple spacing {spacing:.2} Hz · Keep restores a peak")), "A real line can overlap a ripple. Mismatch measures the unexplained complex amplitude relative to the modeled ripple."),gap()].spacing(4).align_y(Center);
+                    if count > n {
+                        if p.page > 0 {
+                            info = info.push(ghost("Previous", Msg::RipplePage(p.page - 1)));
+                        }
+                        info = info.push(sub(format!(
+                            "{}–{} of {}",
+                            start + 1,
+                            (start + n).min(count),
+                            count
+                        )));
+                        if start + n < count {
+                            info = info.push(ghost("Next", Msg::RipplePage(p.page + 1)));
+                        }
+                    }
+                    sheet = sheet.push(container(info).padding([2, 19]));
+                    for (i, r) in p.ripples.iter().enumerate().skip(start).take(n) {
+                        let x = r.peak.ppm;
+                        let kept = p.kept(r.peak);
+                        let body = button(
+                            row![
+                                label(&format!("{x:.5}")),
+                                cell(format!(
+                                    "{:+.3}",
+                                    d.spectrum.data[r.peak.index].re * p.percent
+                                )),
+                                cell(format!("{:.5}", r.parent)),
+                                cell(format!("{:.1}", 100. * r.residual_fraction)),
+                            ]
+                            .spacing(14)
+                            .align_y(Center),
+                        )
+                        .padding([6, 10])
+                        .style(flat(self.selected == Some(x)))
+                        .width(Fill)
+                        .on_press(Msg::Inspect(x));
+                        rows.push(
+                            row![
+                                body,
+                                hint(
+                                    button(txt(if kept { "Kept" } else { "Keep" }, 13., BLUE))
+                                        .style(flat(kept))
+                                        .padding([6, 10])
+                                        .width(64.)
+                                        .on_press(Msg::KeepRipple(i)),
+                                    if kept {
+                                        "Return this line to ripple review"
+                                    } else {
+                                        "Include this line in Peaks and regroup Signals"
+                                    }
+                                )
+                            ]
+                            .align_y(Center)
+                            .into(),
+                        );
+                    }
+                }
+                Couplings => {
                     return sheet
-                        .push(self.simulation_view(d, model, w))
+                        .push(self.coupled_view(d, w))
                         .height(sheet_height)
                         .width(Fill)
                         .into();
                 }
-                Signals if !d.groups.is_empty() => {
-                    right_from = 1;
-                    if let Some(g) = d.area_group().filter(|g| g.additional_lines > 0) {
-                        let flag = if fitted.is_some() {
-                            "   * Over 15% from model H."
-                        } else {
-                            ""
-                        };
-                        sheet=sheet.push(container(txt(format!("Reference at {:.3} ppm includes {} extra line(s). Check overlap or choose another target.{flag}",g.ppm,g.additional_lines),12.,WARN)).padding([4,20]));
-                    } else if fitted.is_some() {
-                        sheet=sheet.push(container(sub("* Over 15% from model H in this window. Split sites add together. A dash means no reliable comparison.")).padding([4,20]));
+                Simulation => {
+                    return sheet
+                        .push(self.simulation_view(d, prediction, w))
+                        .height(sheet_height)
+                        .width(Fill)
+                        .into();
+                }
+                Signals if proton => {
+                    let reference = d.area_group();
+                    if let Some(g) = reference {
+                        let automatic = d.area_reference.is_none() && !d.area_calibrated();
+                        let mut controls = row![
+                            hint(
+                                sub(format!("{} · {} ppm", if automatic { "Auto ref" } else if matches!(d.area_basis, AreaBasis::Model(_)) { "Model ref" } else { "Ref" }, shift(g.ppm))).width(155),
+                                "Set a known H count for this signal. Use a target in the table to choose another signal.",
+                            )
+                        ].align_y(Center).spacing(4).padding([1, 16]);
+                        for n in [1, 2, 3, 4, 6, 9] {
+                            let selected = d.area_calibrated() && d.area_units == n;
+                            controls = controls.push(
+                                button(txt(format!("{n} H"), 13., BLUE).font(MED))
+                                    .padding([5, 7])
+                                    .style(flat(selected))
+                                    .on_press(Msg::AreaUnits(n)),
+                            );
+                        }
+                        if d.area_calibrated() {
+                            controls = controls
+                                .push(tool(
+                                    Icon::Minus,
+                                    "",
+                                    Msg::AreaUnits(d.area_units.saturating_sub(1)),
+                                    false,
+                                ))
+                                .push(num(format!("{} H", d.area_units)))
+                                .push(tool(
+                                    Icon::Plus,
+                                    "",
+                                    Msg::AreaUnits(d.area_units.saturating_add(1)),
+                                    false,
+                                ));
+                        }
+                        controls = controls.push(auto_icon(
+                            Msg::AutoArea,
+                            automatic,
+                            "Auto · choose a reference automatically and return to area ratios",
+                        ));
+                        if w > 795. {
+                            controls = controls.push(gap());
+                            if let Some((value, count)) = d.matched_h() {
+                                controls = controls.push(hint(sub(format!("Excl. ref · {value:.2} / {count} H")),
+                                    "Supported model windows excluding the calibration signal. An asterisk marks a difference above 15%."));
+                            } else if !d.area_calibrated() {
+                                controls=match d.suggested_count(){
+                                    Ok(n)=>controls.push(ghost(format!("Use model count · {n} H"),Msg::UseModelCount)),
+                                    Err(why) if d.analysis.is_some()=>controls.push(hint(sub(why).color(WARN),
+                                    "Use model count requires one isolated, supported site with a local residual of at most 15%. You can always set a known count manually.")),
+                                    Err(_)=>controls.push(sub("Set a known H count for this signal")),
+                                };
+                            }
+                        }
+                        sheet = sheet.push(controls);
+                        if let Some(missing) = d.picks.omission(g.interval_ppm) {
+                            sheet = sheet.push(
+                                container(
+                                    sub(format!(
+                                        "Reference pattern incomplete. {}",
+                                        missing.note()
+                                    ))
+                                    .color(WARN),
+                                )
+                                .padding([4, 20]),
+                            );
+                        } else if g.additional_lines > 0 {
+                            sheet=sheet.push(container(txt(format!("Reference at {:.3} ppm includes {} extra line(s). Check overlap or choose another target.",g.ppm,g.additional_lines),12.,WARN)).padding([4,20]));
+                        }
+                    } else if !d.groups.is_empty() {
+                        sheet = sheet.push(container(sub("No automatic reference · choose a reliable signal with its target icon").color(WARN)).padding([5,16]));
                     }
-                    head = vec![
-                        "Pattern",
-                        "Center (ppm)",
-                        "J (Hz)",
-                        if fitted.is_some() {
-                            "Relative H / model"
-                        } else {
-                            "Relative H"
-                        },
-                    ];
-                    let reference = d.area_group().map(|g| g.area);
+                    waveform = w > 600.;
+                    head = vec!["Pattern", "Center (ppm)", "J (Hz)", d.area_label()];
+                    if fitted.is_some() {
+                        head.push("Model H");
+                    }
                     for g in &d.groups {
                         let p = g.ppm;
-                        let note = match d.origin(p) {
+                        let reading = d.area_reading(g, reference);
+                        let missing = d.picks.omission(g.interval_ppm);
+                        let satellite;
+                        let note = match reading.origin {
+                            "Unexplained" if d.satellite_for(p).is_some() => {
+                                satellite = format!("{} · ¹³C satellite?", g.label);
+                                &satellite
+                            }
                             "Unexplained" => inspector::pattern(&g.label),
                             s => s,
                         };
-                        record(
-                            p,
-                            None,
-                            row![
-                                mini(d, p, false),
-                                label(note),
-                                cell(shift(p)),
-                                cell(g.j_hz.map_or_else(|| "–".into(), |j| format!("{j:.2}"))),
-                                cell(reference.map_or_else(
-                                    || "–".into(),
-                                    |area| {
-                                        let value = g.area * d.area_units as f64 / area;
-                                        if let Some(n) = d.model_h(g) {
-                                            format!(
-                                                "{value:.2} / {n}{}",
-                                                if (value - n as f64).abs() > 0.15 * n as f64 {
-                                                    " *"
-                                                } else {
-                                                    ""
-                                                }
-                                            )
-                                        } else {
-                                            if fitted.is_some() {
-                                                format!("{value:.2} / —")
-                                            } else {
-                                                format!("{value:.2}")
-                                            }
-                                        }
-                                    }
-                                ))
-                            ],
-                            None,
-                        )
+                        let weak = d.picks.below_cutoff(g.interval_ppm);
+                        let mut content = row![];
+                        if waveform {
+                            content = content.push(mini(d, p, self.sheet));
+                        }
+                        content = content
+                            .push(if let Some(missing) = missing {
+                                hint(txt("Incomplete", 13., WARN).width(Fill), missing.note())
+                            } else if g.additional_lines > 0 {
+                                let suffix = if weak {" · weak"} else {""};
+                                hint(txt(format!("{note} +{} extra{suffix}",g.additional_lines),13.,WARN).width(Fill),
+                                 "Additional lines outside the main pattern. Check overlap before using the spacing or area.")
+                            } else if weak {
+                                hint(txt(format!("{note} · weak"),13.,WARN).width(Fill), "Weak or unresolved after smoothing. Check noise, baseline and nearby tails.")
+                            } else {
+                                label(note)
+                            })
+                            .push(cell(shift(p)))
+                            .push(cell(
+                                g.j_hz.filter(|_| missing.is_none()).map_or_else(|| "–".into(), |j| format!("{j:.2}")),
+                            ))
+                            .push(area_cell(reading.value, 2, d.signal_issue(g)));
+                        if fitted.is_some() {
+                            let count = reading
+                                .model_h
+                                .map_or_else(|| "—".into(), |n| n.to_string());
+                            let count = if reading.combined {
+                                format!("{count} total")
+                            } else {
+                                count
+                            };
+                            content = content.push(if reading.discrepancy {
+                            let tip = reading.expected_ratio.map_or_else(
+                                || "Relative H differs from model H by over 15%. Check the reference, overlap or relaxation.".into(),
+                                |ratio| format!("Model area ratio {ratio:.2}. Difference above 15%. Check the reference, overlap or relaxation.")
+                            );
+                            hint(num(format!("{count} *")).width(Fill).align_x(Right).color(WARN), tip)
+                        } else if reading.combined {
+                            hint(cell(count), "Combined window. Several fitted sites contribute to this area.")
+                        } else {
+                            cell(count)
+                        });
+                        }
+                        record(p, None, content, None);
                     }
                 }
-                Signals | Peaks if d.spectrum.axes[0].nucleus == "13C" => {
+                Signals | Peaks
+                    if self.tool != Tool::Pick && d.spectrum.axes[0].nucleus == "13C" =>
+                {
                     head = vec!["Observation", "Shift (ppm)", "Height (%)"];
-                    right_from = 1;
+
                     let solvent = d.carbon_solvent();
                     for &p in &d.peaks {
-                        let note = if d.origin(p) == "Possible CDCl₃" {
+                        let note = if d.weak_flank_parent(p).is_some() {
+                            "Weak flank pair".into()
+                        } else if d.origin(p) == "Possible CDCl₃" {
                             if solvent.is_some_and(|c| c != p) {
                                 continue;
                             }
@@ -517,7 +791,7 @@ impl Workspace {
                             p,
                             None,
                             row![
-                                mini(d, p, false),
+                                mini(d, p, self.sheet),
                                 label(&note),
                                 cell(shift(p)),
                                 cell(format!("{:.1}", d.carbon_height(p)))
@@ -531,7 +805,7 @@ impl Workspace {
                         sheet = sheet.push(container(txt(note, 12., WARN)).padding([4, 20]));
                     }
                     head = vec!["Source", "Position (ppm)", "HSQC · ¹³C (ppm)", "Height (%)"];
-                    right_from = 1;
+
                     let max = d
                         .spectrum
                         .data
@@ -560,7 +834,7 @@ impl Workspace {
                             p,
                             None,
                             row![
-                                mini(d, p, true),
+                                mini(d, p, self.sheet),
                                 label(&if source != "Unexplained" {
                                     source.into()
                                 } else if let Some(id) = d.near_fit(p) {
@@ -606,25 +880,35 @@ impl Workspace {
                     }
                 }
                 Signals | Peaks => {
-                    head = vec!["Source", "Position (ppm)", "Offset (Hz)", "Height (a.u.)"];
-                    right_from = 1;
+                    head = vec!["Source", "Line (ppm)", "Hz from 0 ppm", "Height (%)"];
+
                     let axis = &d.spectrum.axes[0];
-                    for &p in &d.peaks {
-                        let i = (((axis.ppm(0) - p) / axis.step_ppm()).round() as usize)
-                            .min(axis.points - 1);
-                        let source = match d.origin(p) {
-                            "Unexplained" => "Measured",
-                            s => s,
+                    for peak in d.picks.lines() {
+                        let p = peak.ppm;
+                        let source = if d.picks.below_cutoff([p, p]) {
+                            "Manual · weak"
+                        } else if d.picks.manual(p) {
+                            "Manual"
+                        } else if d.satellite_for(p).is_some() {
+                            "Auto · ¹³C satellite?"
+                        } else {
+                            match d.origin(p) {
+                                "Unexplained" => "Auto",
+                                s => s,
+                            }
                         };
                         record(
                             p,
                             None,
                             row![
-                                mini(d, p, false),
+                                mini(d, p, self.sheet),
                                 label(source),
-                                cell(shift(p)),
+                                cell(d.line_shift(p)),
                                 cell(format!("{:.2}", p * axis.frequency_mhz)),
-                                cell(format!("{:.2e}", d.spectrum.data[i].re))
+                                cell(format!(
+                                    "{:.3}",
+                                    d.spectrum.data[peak.index].re * d.picks.percent
+                                ))
                             ],
                             None,
                         );
@@ -638,18 +922,23 @@ impl Workspace {
                         "Pred. (ppm)"
                     };
                     head = vec!["Site", if proton { "nH" } else { "Nuclei" }, prior];
-                    right_from = 1;
+
                     pinned = fitted.is_some();
+                    let widths = fitted.is_some_and(|a| a.fit.group_widths.is_some());
                     if pinned {
-                        head.extend(["Fit (ppm)", "Local residual"])
+                        head.extend(["Fit (ppm)", "Local residual"]);
+                        if widths {
+                            head.push("FWHM (Hz)");
+                        }
                     }
                     if let Some(a) = model {
-                        for (i, s) in a.system.spins.iter().enumerate() {
+                        for i in crate::simulation::site_order(a) {
+                            let s = &a.system.spins[i];
                             let id = a.atom_ids[i][0];
                             let spin = fitted.map(|f| &f.fit.system.spins[i]);
                             let p = spin.unwrap_or(s).ppm;
                             let mut content = row![
-                                mini(d, p, false),
+                                mini(d, p, self.sheet),
                                 label(&if proton {
                                     format!("H on {}", crate::simulation::site_label(self, a, i))
                                 } else {
@@ -658,13 +947,24 @@ impl Workspace {
                                 cell(s.count.to_string()),
                                 cell(shift(s.ppm))
                             ];
-                            if fitted.is_some() {
-                                content = content.push(cell(shift(p))).push(cell(
-                                    d.local_error(p).map_or_else(
-                                        || "–".to_string(),
-                                        |e| format!("{:.1}%", 100. * e),
-                                    ),
-                                ))
+                            if let Some(result) = fitted {
+                                let fit = &result.fit;
+                                content = content
+                                    .push(cell(shift(p)))
+                                    .push(cell(d.site_residual(fit, i)));
+                                if widths {
+                                    content = content.push(cell(if fit.support[i] < 0.4 {
+                                        "—".to_string()
+                                    } else {
+                                        let at_bound =
+                                            fit.group_widths.as_ref().is_some_and(|w| w.limited[i]);
+                                        format!(
+                                            "{:.2}{}",
+                                            fit.width_hz(i),
+                                            if at_bound { " *" } else { "" }
+                                        )
+                                    }));
+                                }
                             }
                             record(p, Some(id), content, spin.map(|s| (i, s.pinned)));
                         }
@@ -672,38 +972,148 @@ impl Workspace {
                 }
                 Integrals => {
                     waveform = false;
-                    head = vec!["Region", "From (ppm)", "To (ppm)", "Relative area"];
+                    let proton = d.spectrum.axes[0].nucleus == "1H";
+                    let unit = if proton { " H" } else { "" };
+                    let mut controls = row![].align_y(Center).spacing(4).padding([0, 12]);
+                    if d.regions.is_empty() {
+                        controls = controls.push(tool(
+                            Icon::Integral,
+                            "Drag to integrate",
+                            Msg::Integration,
+                            self.tool == Tool::Integrate,
+                        ));
+                    } else if let Some(reference) = d.region_reference {
+                        let label = if !d.custom_ranges && w > 915. {
+                            format!("Ref {} ppm", shift(d.groups[reference].ppm))
+                        } else {
+                            format!("Ref #{}", reference + 1)
+                        };
+                        controls = controls.push(sub(label));
+                        for n in [1, 2, 3, 4, 6, 9] {
+                            if n > 3 && w < 845. {
+                                continue;
+                            }
+                            controls = controls.push(
+                                button(txt(format!("{n}{unit}"), 13., BLUE).font(MED))
+                                    .padding([5, 6])
+                                    .style(flat(d.integral_units == Some(n)))
+                                    .on_press(Msg::Units(n)),
+                            );
+                        }
+                        if let Some(n) = d.integral_units {
+                            controls = controls
+                                .push(tool(
+                                    Icon::Minus,
+                                    "",
+                                    Msg::Units(n.saturating_sub(1)),
+                                    false,
+                                ))
+                                .push(num(format!("{n}{unit}")))
+                                .push(tool(Icon::Plus, "", Msg::Units(n.saturating_add(1)), false))
+                                .push(auto_icon(
+                                    Msg::Units(0),
+                                    false,
+                                    "Clear calibration and show area ratios",
+                                ));
+                        }
+                    } else {
+                        controls = controls.push(
+                            sub("Choose a reference with the target icon to show ratios")
+                                .color(WARN),
+                        );
+                    }
+                    controls = controls.push(gap());
+                    if d.custom_ranges && !d.regions.is_empty() && !d.groups.is_empty() {
+                        let label = if w < 820. {
+                            "Apply"
+                        } else {
+                            "Apply to Signals"
+                        };
+                        controls=controls.push(match d.matching_ranges() {
+                        Ok(_) => hint(tool(Icon::Right, label,Msg::ApplySignalRanges,true),
+                            "Copy limits, areas and calibration to Signals. Picked lines and fit stay fixed. Undo restores both lists."),
+                        Err(reason) => hint(row![icon(Icon::Right, MUTED,16.),txt(label,13.,MUTED)].align_y(Center).spacing(6).padding([5,8]),reason)
+                    });
+                    }
+                    if !d.regions.is_empty() {
+                        controls = controls.push(hint(button(txt(if self.tool == Tool::Split {"Click to split"} else {"Split"},13.,BLUE).font(MED))
+                            .padding([5,8]).style(flat(self.tool==Tool::Split)).on_press(Msg::SplitIntegral),
+                            "Click inside a region to divide it. Shortcut · Shift-click while integrating."));
+                    }
+                    if !d.custom_ranges && d.adjusted_signals {
+                        controls = controls.push(hint(
+                            tool(
+                                Icon::Auto,
+                                if w > 835. { "Auto ranges" } else { "" },
+                                Msg::AutoIntegrals,
+                                false,
+                            ),
+                            "Recalculate signal ranges and clear the H count. Undo restores them.",
+                        ));
+                    }
+                    if !d.groups.is_empty() && d.custom_ranges {
+                        controls=controls.push(hint(tool(Icon::Auto, if w>785. {"Reset to Signals"}else{""},Msg::AutoIntegrals,false),
+                            "Replace these integrals with the current signal ranges and calibration. Undo restores custom bounds."));
+                    }
+                    if !d.regions.is_empty() {
+                        controls = controls.push(hint(ghost(if d.custom_ranges || w<690. {"Clear"}else{"Start blank"}, Msg::Clear), "Clear only this integral list and draw custom ranges. Undo restores it."));
+                    }
+                    sheet = sheet.push(controls);
+                    if let Some(warning) = d.integral_reference_warning() {
+                        sheet = sheet.push(container(sub(warning).color(WARN)).padding([3, 16]));
+                    }
+                    head = vec![
+                        "Region",
+                        "From (ppm)",
+                        "To (ppm)",
+                        "Area (a.u. × ppm)",
+                        if d.integral_units.is_none() {
+                            "Area ratio"
+                        } else if proton {
+                            "Relative H"
+                        } else {
+                            "Relative area"
+                        },
+                    ];
+
                     for (i, &(a, b, v)) in d.regions.iter().enumerate() {
                         record(
                             (a + b) * 0.5,
                             None,
                             row![
-                                cell((i + 1).to_string()),
-                                cell(shift(a.max(b))),
-                                cell(shift(a.min(b))),
-                                cell(format!("{:.2}", v * d.integral_scale()))
+                                {
+                                    let name = if Some(i) == d.region_reference {
+                                        format!("{} · ref", i + 1)
+                                    } else {
+                                        (i + 1).to_string()
+                                    };
+                                    if d.split_multiplet(i) {
+                                        hint(
+                                            txt(format!("{name} · partial"), 13., WARN).width(Fill),
+                                            "Partial multiplet. A shared cut divides one picked pattern. Review both regions.",
+                                        )
+                                    } else if let Some(note) = d.region_issue(i) {
+                                        let why = if d.region_checks[i]
+                                            .is_some_and(|c| c.high_edges.contains(&true))
+                                        {
+                                            "edge"
+                                        } else {
+                                            "baseline"
+                                        };
+                                        hint(
+                                            txt(format!("{name} · {why}"), 13., WARN).width(Fill),
+                                            note,
+                                        )
+                                    } else {
+                                        label(&name)
+                                    }
+                                },
+                                cell(format!("{a:.4}")),
+                                cell(format!("{b:.4}")),
+                                cell(format!("{v:.3e}")),
+                                area_cell(d.relative_integral(i), 3, d.region_issue(i))
                             ],
                             None,
-                        )
-                    }
-                    if !d.regions.is_empty() {
-                        sheet = sheet.push(
-                            row![
-                                sub("Region 1"),
-                                tool(
-                                    Icon::Minus,
-                                    "",
-                                    Msg::Units(d.integral_units.saturating_sub(1).max(1)),
-                                    false
-                                ),
-                                num(d.integral_units.to_string()),
-                                tool(Icon::Plus, "", Msg::Units(d.integral_units + 1), false),
-                                gap(),
-                                ghost("Remove last", Msg::UndoRegion),
-                                ghost("Clear", Msg::Clear)
-                            ]
-                            .align_y(Center)
-                            .padding([0, 12]),
                         );
                     }
                 }
@@ -727,7 +1137,13 @@ impl Workspace {
                 Right
             }));
         }
-        let pad = if pinned || self.sheet == Signals && !d.groups.is_empty() {
+        let pad = if self.sheet == Integrals {
+            96.
+        } else if peak_list
+            || self.sheet == Ripples
+            || pinned
+            || self.sheet == Signals && !d.groups.is_empty()
+        {
             64.
         } else {
             32.
@@ -741,9 +1157,9 @@ impl Workspace {
         if rows.is_empty() {
             rows.push(
                 container(sub(if self.sheet == Integrals {
-                    "Choose Integrate (I), then drag across a signal."
+                    "Drag across the trace in either direction. Drag an edge to resize. Shift-click inside to split."
                 } else {
-                    "No signals in this list."
+                    if peak_list {"Choose Pick peaks, then click a line or drag at the minimum height."}else if self.sheet == Signals {"No grouped signals. Pick positive lines or reset to auto on Peaks."}else{"No signals in this list."}
                 }))
                 .padding(14)
                 .into(),

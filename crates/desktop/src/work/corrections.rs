@@ -1,5 +1,5 @@
 //! Processing controls and previews on the applied spectrum grid.
-use super::{Document, ProcessStep, Workspace};
+use super::{CorrectionView, Document, ProcessStep, Workspace};
 use renmr::process;
 
 pub(super) fn angle(value: f64) -> String {
@@ -150,20 +150,20 @@ impl Workspace {
         }
         if !self.processing_changed(d) {
             self.phase_preview = None;
-            self.preview_before_baseline = false;
+            self.correction_view = CorrectionView::Pending;
             self.cache.clear();
         } else if matches!(
             step,
             ProcessStep::Phase | ProcessStep::Signs | ProcessStep::Baseline
         ) {
-            self.preview_corrections(false);
+            self.preview_corrections(CorrectionView::Pending);
         }
     }
 
-    pub(super) fn preview_corrections(&mut self, before_baseline: bool) {
+    pub(super) fn preview_corrections(&mut self, view: CorrectionView) {
         self.cache.clear();
         self.phase_preview = None;
-        self.preview_before_baseline = before_baseline;
+        self.correction_view = view;
         let d = &self.docs[self.active];
         if d.raw.axes.len() != 1 {
             return;
@@ -173,7 +173,7 @@ impl Workspace {
         let mut opt = d.settings.clone();
         opt.auto_reference = false;
         opt.shift_ppm = d.spectrum.axes[0].center_ppm - d.raw.axes[0].center_ppm;
-        if before_baseline {
+        if view != CorrectionView::Pending {
             opt.baseline = false;
         } else {
             let Some([p0, p1]) = self.draft_phase(d) else {
@@ -197,7 +197,15 @@ impl Workspace {
             opt.phase1 += p1;
         }
         match process::process(&d.raw, &opt) {
-            Ok(s) => self.phase_preview = Some(s.data.iter().map(|v| v.re).collect()),
+            Ok(s) => {
+                let mut trace: Vec<_> = s.data.iter().map(|v| v.re).collect();
+                if view == CorrectionView::RemovedBaseline {
+                    for (y, corrected) in trace.iter_mut().zip(&d.spectrum.data) {
+                        *y -= corrected.re;
+                    }
+                }
+                self.phase_preview = Some(trace);
+            }
             Err(e) => self.status = e,
         }
     }

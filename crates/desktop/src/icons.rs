@@ -13,9 +13,12 @@ pub enum Icon {
     Upload,
     Zoom,
     Hand,
+    Peak,
+    Remove,
     Integral,
     Expand,
     Undo,
+    Redo,
     Back,
     Auto,
     Adjust,
@@ -60,6 +63,7 @@ impl<M> canvas::Program<M> for IconArt {
             frame.stroke(
                 &Path::new(|b| {
                     for (i, &(x, y)) in p.iter().enumerate() {
+                        let x = if matches!(self.0, Redo) { 18. - x } else { x };
                         if i == 0 {
                             b.move_to(Point::new(x, y))
                         } else {
@@ -130,6 +134,15 @@ impl<M> canvas::Program<M> for IconArt {
                 (3.5, 8.8),
                 (5., 10.),
             ]),
+            Peak => {
+                lines(&[(1., 15.), (5., 15.), (9., 6.), (13., 15.), (17., 15.)]);
+                lines(&[(5., 2.), (13., 2.)]);
+                lines(&[(9., 2.), (9., 4.)]);
+            }
+            Remove => {
+                lines(&[(4., 4.), (14., 14.)]);
+                lines(&[(4., 14.), (14., 4.)]);
+            }
             Integral => {
                 lines(&[
                     (1., 13.),
@@ -166,7 +179,7 @@ impl<M> canvas::Program<M> for IconArt {
                     stroke,
                 );
             }
-            Undo => {
+            Undo | Redo => {
                 lines(&[(6., 3.), (2., 7.), (6., 11.)]);
                 lines(&[
                     (2., 7.),

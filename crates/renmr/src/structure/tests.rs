@@ -1,6 +1,39 @@
 use super::*;
 
 #[test]
+fn distinguish_allylic_and_exchangeable_environments() {
+    let h = |smiles: &str, parent| {
+        let p = parse(smiles).unwrap().predict("1H").unwrap();
+        p.system.spins[p.spin_for_atom(parent).unwrap()].ppm
+    };
+    assert!((1.5..=1.9).contains(&h("CC=CC", 1)));
+    assert!((1.9..=2.3).contains(&h("CCC=CC", 2)));
+    assert!((2.5..=3.0).contains(&h("C=CCC=C", 3)));
+    assert!(h("CCC=CC", 1) < 1.2);
+    let acid = parse("CC(=O)O").unwrap().predict("1H").unwrap();
+    let oh = &acid.system.spins[acid.spin_for_atom(4).unwrap()];
+    assert!(oh.ppm - 3.5 * oh.sigma_ppm >= 8.);
+    assert!(h("Oc1ccccc1", 1) > 6.);
+    assert_eq!(h("CO", 2), 4.);
+    assert_eq!(h("Cc1ccccc1", 1), 2.35);
+}
+
+#[test]
+fn secondary_ester_methines_are_distinct_from_ester_methylenes_and_ethers() {
+    let shift = |smiles: &str, parent| {
+        let p = parse(smiles).unwrap().predict("1H").unwrap();
+        p.system.spins[p.spin_for_atom(parent).unwrap()].ppm
+    };
+    for s in ["CC(C)OC(=O)C", "CC(CC)OC(=O)CC", "CC([H])(C)OC(=O)C"] {
+        assert!((4.7..=5.1).contains(&shift(s, 2)), "{s}");
+    }
+    assert_eq!(shift("COC(=O)C", 1), 3.75);
+    assert_eq!(shift("CCOC(=O)C", 2), 4.1);
+    assert_eq!(shift("CC(C)OC", 2), 3.65);
+    assert_eq!(shift("CC(C)O", 2), 3.65);
+}
+
+#[test]
 fn fixture_preserves_hydrogen_assignments_and_uses_geometry() {
     let m = parse(include_str!(
         "../../../../fixtures/bmse000944/bmse000944.mol"
@@ -168,7 +201,7 @@ fn invalid_input_is_rejected() {
         "C11",
         "C@F",
         "RuC",
-        "[Fe]C",
+        "[Xe]C",
         "[Ru]:c1ccccc1",
         "[Ru]C(C)(C)(C)C",
         r#"{"atoms":[{"id":5,"element":"O"}],"bonds":[{"a":5,"b":9,"order":1}]}"#,

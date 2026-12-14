@@ -1,19 +1,26 @@
 //! Isotropic, liquid-state spin-½ spectra and whole-trace or local refinement.
-//! Frequencies are positive offsets in Hz from 0 ppm. A single, common
-//! Lorentzian full width at half maximum is fitted to an absorptive trace.
+//! Frequencies are positive offsets in Hz from 0 ppm. A common Lorentzian
+//! width is fitted first. Full proton assignment can also resolve distinct
+//! effective widths across separated groups with one shared area scale.
 
 use crate::Result;
 use std::ops::Range;
 
 mod detect;
 mod fragment;
+pub mod heteronuclear;
+mod linewidth;
+mod placement;
+pub use linewidth::GroupWidths;
 mod regions;
 mod splittings;
 pub use detect::{LocalReview, WeakTrial};
 pub use fragment::{
     FragmentAlternative, FragmentFit, ProtonAssignment, assign_protons, find_fragment,
 };
+mod satellite_review;
 mod satellites;
+pub use satellite_review::{SatelliteHint, check_satellites};
 pub use satellites::{SatellitePair, satellite_trace};
 mod mixture;
 mod quantum;
@@ -22,7 +29,7 @@ use quantum::Hamiltonian;
 mod compare;
 pub use compare::{CandidateFit, Comparison, compare, compare_with_cancel};
 mod report;
-pub use report::{Multiplet, multiplets};
+pub use report::{Multiplet, multiplets, multiplets_from_peaks};
 
 #[derive(Clone, Debug)]
 pub struct Spin {
@@ -62,8 +69,63 @@ pub struct Line {
     pub spin: usize,
 }
 
+/// Diagnostic on locally refitted relative signs of a CH₃–CH–CH₂ pattern.
+/// The accepted model and its assumptions are left intact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelativeSigns {
+    /// The initial split or one of the comparison regions was insufficient.
+    Skipped,
+    /// No tested alternative passed both the improvement and residual checks.
+    NoPreference,
+    /// Every sign pattern had excess residual in at least one region.
+    PoorProfiles,
+    /// An alternative fitted the data substantially better.
+    Sensitive,
+}
+
+/// Evidence from testing a saturated CH₃–CH–CH₂ pattern against its pooled fit.
+#[derive(Clone, Copy, Debug)]
+pub enum MethyleneReview {
+    /// A pooled fit left weak support or appreciable unexplained signal here.
+    Unresolved,
+    /// Both proton environments are retained. The signs are assumptions.
+    Split {
+        pooled_error: f64,
+        sensitive_to_singlet: bool,
+        local_residual: bool,
+        relative_signs: RelativeSigns,
+        /// Optional dispersion angle used only on a copy for the sign check.
+        /// Positive dispersion here is on the high-ppm side of a line.
+        diagnostic_dispersion_deg: Option<f64>,
+    },
+}
+
+/// Separate local refit for review only. The reported system is unchanged.
+/// Agreement of the four sign patterns cannot determine absolute signs.
+#[derive(Clone, Copy, Debug)]
+pub struct MethyleneAlternative {
+    /// Residual RMS in noise units after refitting the assumed signs and
+    /// the best alternative, equally weighting the CH₂ and CH regions.
+    pub profile_rms: [f64; 2],
+    /// Magnitudes of the best competing profile in Fit::system.couplings order.
+    pub magnitude_hz: [f64; 4],
+    /// Largest within-edge magnitude range across those four profiles.
+    pub max_spread_hz: f64,
+    /// Common fitted FWHM in that profile.
+    pub linewidth_hz: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Fit {
+    /// The starting system passed to the optimizer, before any internal restarts.
+    /// A structure-driven search may have estimated this from the trace.
+    pub initial: System,
+    /// Final transitions from the actual fit engine, excluding external satellites.
+    pub lines: Vec<Line>,
+    /// Static boundary splittings were required for an oversized component.
+    pub clustered: bool,
+    /// Present only if distinct effective widths improved the common-width fit.
+    pub group_widths: Option<GroupWidths>,
     pub system: System,
     /// Combined spin-system trace and any external satellite contributions.
     pub simulated: Vec<f64>,
@@ -72,6 +134,9 @@ pub struct Fit {
     /// External satellite contribution in measured units, empty when disabled.
     pub satellite_signal: Vec<f64>,
     pub local_review: Option<LocalReview>,
+    pub methylene: Option<MethyleneReview>,
+    /// A sign-sensitive split can admit concordant alternative magnitudes.
+    pub methylene_alternative: Option<MethyleneAlternative>,
     /// Measured minus simulated, including unassigned peaks.
     pub residual: Vec<f64>,
     pub scale: f64,
@@ -80,6 +145,12 @@ pub struct Fit {
     /// Relative L2 error within ±20 Hz of supported spin centers. Each
     /// measured point counts once, including any unresolved overlapping lines.
     pub site_error: Option<f64>,
+    /// Per-site ±20 Hz sample ranges on the grid actually fitted. These
+    /// can overlap and preserve the input order on cropped or reversed grids.
+    pub site_windows: Vec<Range<usize>>,
+    /// Signed search limits in coupling order. Equal limits denote fixed J.
+    /// The optimizer's prior can differ from both the start and the drawing.
+    pub coupling_bounds_hz: Vec<[f64; 2]>,
     /// Robust residual loss relative to a blank model plus prior penalties.
     /// Smaller is better. This is neither a probability nor an identity test.
     pub score: f64,
@@ -90,6 +161,24 @@ pub struct Fit {
     pub poor_match: bool,
     pub warnings: Vec<String>,
     pub evaluations: usize,
+}
+
+impl Fit {
+    /// Measure a single resolved doublet from the input samples. The grid
+    /// origin and direction cancel in the absolute separation.
+    pub(crate) fn observed_doublet_hz(&self, i: usize, axis: &crate::Axis) -> Option<f64> {
+        let r = self.site_windows[i].clone();
+        let ppm: Vec<_> = r.clone().map(|k| axis.ppm(k)).collect();
+        let y: Vec<_> = r.map(|k| self.simulated[k] + self.residual[k]).collect();
+        let groups = regions::discover(&ppm, &y, axis.frequency_mhz);
+        let [group] = groups.as_slice() else {
+            return None;
+        };
+        let &[(a, u), (b, v)] = group.peaks.as_slice() else {
+            return None;
+        };
+        (u.max(v) <= 2. * u.min(v)).then_some((a - b).abs() * axis.frequency_mhz)
+    }
 }
 
 // Descriptive warnings shared by comparisons of fit starts and structures.
@@ -287,11 +376,16 @@ impl Grid {
     }
 
     fn render(&self, lines: &[Line], linewidth: f64, y: &mut [f64]) {
-        let half = 0.5 * linewidth / self.hz;
-        // Truncate distant Lorentzian tails below 0.025% of line height.
-        let radius = (64.0 * half).ceil() as usize;
+        self.render_profile(lines, linewidth, &[], y);
+    }
+
+    fn render_profile(&self, lines: &[Line], base: f64, factors: &[f64], y: &mut [f64]) {
         y.fill(0.0);
         for line in lines {
+            let linewidth = base * factors.get(line.spin).copied().unwrap_or(1.);
+            let half = 0.5 * linewidth / self.hz;
+            // Truncate distant Lorentzian tails below 0.025% of line height.
+            let radius = (64.0 * half).ceil() as usize;
             let x = self.index(line.ppm);
             // Include exactly the samples within the symmetric tail cutoff,
             // regardless of whether shifts run high-to-low or low-to-high.
@@ -420,6 +514,7 @@ struct Trace<'a> {
     blank: f64,
     peaks: Vec<usize>,
     model: Vec<f64>,
+    width_factors: Vec<f64>,
     evaluations: usize,
 }
 
@@ -529,10 +624,45 @@ impl Trace<'_> {
     }
 
     fn evaluate(&mut self, system: &System) -> Result<(f64, f64)> {
-        self.evaluations += 1;
         let sticks = self.quantum.lines(system, self.mhz)?;
-        self.grid
-            .render(&sticks, system.linewidth_hz, &mut self.model);
+        Ok(self.evaluate_lines(system, &sticks))
+    }
+
+    fn line_support(
+        &self,
+        lines: &[Line],
+        scale: f64,
+        observed: impl Fn(usize) -> f64,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let mut support = vec![0.0; self.prior.spins.len()];
+        let mut totals = vec![0.0; support.len()];
+        for l in lines {
+            totals[l.spin] += l.intensity;
+            let x = self.grid.index(l.ppm).round();
+            if x >= 0.0 && x < self.model.len() as f64 {
+                let i = x as usize;
+                let signal = scale * self.model[i];
+                if signal > 0. {
+                    support[l.spin] += l.intensity * (observed(i) / signal).clamp(0.0, 1.0);
+                }
+            }
+        }
+        for (value, &total) in support.iter_mut().zip(&totals) {
+            if total > 0. {
+                *value /= total;
+            }
+        }
+        (support, totals)
+    }
+
+    fn evaluate_lines(&mut self, system: &System, sticks: &[Line]) -> (f64, f64) {
+        self.evaluations += 1;
+        self.grid.render_profile(
+            sticks,
+            system.linewidth_hz,
+            &self.width_factors,
+            &mut self.model,
+        );
         // Eliminate a single common nonnegative amplitude by iteratively
         // reweighted projection. Relative site integrals remain constrained.
         let mut scale = 0.0;
@@ -565,7 +695,15 @@ impl Trace<'_> {
             .iter()
             .map(|c| c.penalty * (c.parameter.value(system) - c.center).powi(2))
             .sum();
-        Ok((error + penalty, scale))
+        let broadening = self
+            .width_factors
+            .iter()
+            .map(|w| w.ln().powi(2))
+            .sum::<f64>();
+        (
+            error + penalty + 0.012 * broadening / system.spins.len() as f64,
+            scale,
+        )
     }
 
     fn refine(
@@ -810,7 +948,15 @@ pub fn fit_near_with_satellites(
 ) -> Result<Fit> {
     validate(initial, mhz)?;
     let prior = local_prior(initial);
-    let mut fit = fit_trace(&prior, &prior, ppm, measured, mhz, Some(pairs), &cancelled)?;
+    let mut fit = fit_trace(
+        &prior,
+        &prior,
+        ppm,
+        measured,
+        mhz,
+        FitModel::Local(pairs),
+        &cancelled,
+    )?;
     let trial = detect::check_edges(initial, ppm, measured, mhz, pairs, &fit, cancelled)?;
     if let Some(review) = &mut fit.local_review {
         review.weak_trial = trial;
@@ -830,19 +976,49 @@ pub fn fit_from_with_cancel(
     cancelled: impl Fn() -> bool,
 ) -> Result<Fit> {
     validate(system, mhz)?;
-    fit_trace(system, initial, ppm, measured, mhz, None, cancelled)
+    fit_trace(
+        system,
+        initial,
+        ppm,
+        measured,
+        mhz,
+        FitModel::Exact,
+        cancelled,
+    )
 }
 
-fn fit_trace(
+/// Full-trace structure assignment and subsequent refits. Components above
+/// the exact basis cap are partitioned into quantum clusters. Inspect
+/// Fit::clustered and the pair-specific warnings before interpreting J values.
+/// Use fit_from_with_cancel to require exact diagonalization throughout.
+pub fn refine_assignment_with_cancel(
     system: &System,
     initial: &System,
     ppm: &[f64],
     measured: &[f64],
     mhz: f64,
-    local_pairs: Option<&[SatellitePair]>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Fit> {
-    let local = local_pairs.is_some();
+    validate(system, mhz)?;
+    fit_trace(
+        system,
+        initial,
+        ppm,
+        measured,
+        mhz,
+        FitModel::Assignment { common_only: false },
+        cancelled,
+    )
+}
+
+enum FitModel<'a> {
+    Split([usize; 2]),
+    Exact,
+    Assignment { common_only: bool },
+    Local(&'a [SatellitePair]),
+}
+
+fn fit_start(system: &System, initial: &System, mhz: f64) -> Result<(System, bool)> {
     if !system
         .spins
         .iter()
@@ -874,6 +1050,20 @@ fn fit_trace(
     if edited {
         validate(&start, mhz)?;
     }
+    Ok((start, edited))
+}
+
+fn fit_trace(
+    system: &System,
+    initial: &System,
+    ppm: &[f64],
+    measured: &[f64],
+    mhz: f64,
+    mode: FitModel<'_>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Fit> {
+    let local = matches!(mode, FitModel::Local(_));
+    let (mut start, edited) = fit_start(system, initial, mhz)?;
     let grid = Grid::new(ppm, mhz)?;
     let full_max = measured.iter().copied().fold(0.0_f64, f64::max);
     if measured.len() != ppm.len()
@@ -890,7 +1080,11 @@ fn fit_trace(
     } else {
         std::iter::once(0..ppm.len()).collect()
     };
-    let pairs = local_pairs.unwrap_or_default();
+    let pairs = if let FitModel::Local(pairs) = mode {
+        pairs
+    } else {
+        &[]
+    };
     let (satellite_signal, calibrated) = if pairs.is_empty() {
         (Vec::new(), Vec::new())
     } else {
@@ -956,7 +1150,13 @@ fn fit_trace(
             parameter: Parameter::Coupling(i),
             center: j.hz,
             radius: 3.5 * j.sigma_hz,
-            penalty: penalty / j.sigma_hz.powi(2),
+            // The pooled vicinal estimate is not two independent J measurements.
+            // Leave the split experiment bounded, without pulling J values to the priors.
+            penalty: if matches!(mode, FitModel::Split(pair) if pair.contains(&j.a) || pair.contains(&j.b)) {
+                0.
+            } else {
+                penalty / j.sigma_hz.powi(2)
+            },
         });
     }
     coordinates.push(Coordinate {
@@ -968,7 +1168,11 @@ fn fit_trace(
     let mut trace = Trace {
         prior: system,
         coordinates,
-        quantum: Hamiltonian::new(system, true)?,
+        quantum: if matches!(mode, FitModel::Assignment { .. }) {
+            Hamiltonian::for_assignment(&start, mhz)?
+        } else {
+            Hamiltonian::new(system, true)?
+        },
         mhz,
         grid,
         windows,
@@ -976,6 +1180,7 @@ fn fit_trace(
         peaks,
         blank,
         model: vec![0.0; ppm.len()],
+        width_factors: Vec::new(),
         evaluations: 0,
     };
     let mut starts = vec![start.clone()];
@@ -997,6 +1202,14 @@ fn fit_trace(
             starts.push(trace.seed(reverse, 2. * system.linewidth_hz, &cancelled)?);
         }
     }
+    let volume_search = matches!(mode, FitModel::Assignment { .. })
+        && !edited
+        && system.spins.len() >= 3
+        && !trace.peaks.is_empty();
+    if volume_search {
+        starts.push(trace.area_start(2.5, 1., &cancelled)?);
+        starts.push(trace.area_start(1., 0.85, &cancelled)?);
+    }
     let mut ranked = Vec::new();
     for (i, candidate) in starts.into_iter().enumerate() {
         let score = trace.evaluate(&candidate)?.0;
@@ -1004,7 +1217,11 @@ fn fit_trace(
     }
     ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.total_cmp(&b.1)));
     let mut finalists = Vec::new();
-    for (candidate, score, _) in ranked.into_iter().take(if edited { 3 } else { 2 }) {
+    for (candidate, score, _) in
+        ranked
+            .into_iter()
+            .take(if edited || volume_search { 3 } else { 2 })
+    {
         finalists.push(trace.refine(candidate, score, &cancelled)?);
     }
     let (best, score) = finalists
@@ -1021,7 +1238,22 @@ fn fit_trace(
         finalists.push((start, score));
     }
     finalists.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let (system, _) = finalists.pop().unwrap();
+    let (mut system, shared_score) = finalists.pop().unwrap();
+    // Resolve competing assignments before adding width parameters. Otherwise a
+    // broad line can absorb the residual that motivates a better placement.
+    if volume_search
+        && let Some((swapped, cost)) = trace.exchange(&system, shared_score, &cancelled)?
+    {
+        let (mut trial, _) = trace.refine(swapped, cost, &cancelled)?;
+        trace.polish(&mut trial, &cancelled)?;
+        finalists.push((system, shared_score));
+        system = trial;
+    }
+    let group_widths = if matches!(mode, FitModel::Assignment { common_only: false }) {
+        trace.test_widths(&mut system, &cancelled)?
+    } else {
+        None
+    };
     let (score, unit_scale) = trace.evaluate(&system)?;
     let scale = unit_scale * max;
     let mut simulated: Vec<_> = trace.model.iter().map(|&x| scale * x).collect();
@@ -1036,37 +1268,42 @@ fn fit_trace(
     let relative_error = (residual.iter().map(|x| x * x).sum::<f64>()
         / measured.iter().map(|x| x * x).sum::<f64>())
     .sqrt();
-    let mut support = vec![0.0; system.spins.len()];
-    let mut totals = vec![0.0; support.len()];
-    for l in trace.quantum.lines(&system, mhz)? {
-        totals[l.spin] += l.intensity;
-        let x = trace.grid.index(l.ppm).round();
-        if x >= 0.0 && x < ppm.len() as f64 {
-            let i = x as usize;
-            let signal = scale * trace.model[i];
-            if signal > 0. {
-                support[l.spin] += l.intensity * (clean(i) / signal).clamp(0.0, 1.0);
-            }
+    let lines = trace.quantum.lines(&system, mhz)?;
+    let (support, totals) = trace.line_support(&lines, scale, clean);
+    let approximation = trace.quantum.warning(&system, mhz, group_widths.as_ref());
+    let clustered = approximation.is_some();
+    let mut warnings: Vec<_> = approximation.into_iter().collect();
+    if let Some(widths) = &group_widths {
+        warnings.push(format!(
+            "Effective widths by group. One area scale. With a common {:.2} Hz width the full residual was {:.1}%. Check overlap and unresolved couplings before interpreting linewidths.",
+            widths.shared_hz, 100. * widths.shared_error
+        ));
+        if widths.limited.contains(&true) {
+            warnings.push("A group reached the width search limit. Check for missing splittings or unresolved lines before interpreting its FWHM.".into());
         }
     }
-    let mut warnings = vec![];
     if local {
         warnings.push(format!(
             "Local fit within ±{LOCAL_WINDOW_HZ} Hz of starting shifts. Signed J priors preserve the supplied signs."
         ));
     }
     if finalists.iter().any(|(alternative, other_score)| {
-        (other_score - score).abs() < CLOSE_SCORE
-            && alternative
-                .spins
-                .iter()
-                .zip(&system.spins)
-                .any(|(a, b)| (a.ppm - b.ppm).abs() * mhz > system.linewidth_hz)
+        if (other_score - score).abs() >= CLOSE_SCORE {
+            return false;
+        }
+        let differs = |i: usize, k: usize| {
+            (alternative.spins[i].ppm - system.spins[k].ppm).abs() * mhz > system.linewidth_hz
+        };
+        // Exchanging the two protons of one parent is the same site assignment.
+        let swapped = matches!(mode, FitModel::Split([a,b]) if !differs(a,b) && !differs(b,a));
+        system.spins.iter().enumerate().any(|(i, _)| {
+            differs(i, i) && !matches!(mode,FitModel::Split(pair) if swapped && pair.contains(&i))
+        })
     }) {
         warnings.push("Another fit with different site assignments has a similar score".into());
     }
     let mut missing = 0;
-    for (i, (value, total)) in support.iter_mut().zip(totals).enumerate() {
+    for (i, (value, total)) in support.iter().zip(totals).enumerate() {
         if total == 0.0 {
             warnings.push(format!(
                 "Site {} has no separately resolved transitions",
@@ -1074,7 +1311,6 @@ fn fit_trace(
             ));
             continue;
         }
-        *value /= total;
         if *value < 0.4 {
             warnings.push(format!(
                 "Weak or missing signal for site {} near {:.3} ppm",
@@ -1129,24 +1365,34 @@ fn fit_trace(
     // Union of the same windows used in the assignment table, in sample
     // order so the result is independent of axis direction and site order.
     let radius = 20. / trace.grid.hz;
-    let mut centers: Vec<_> = system
-        .spins
+    let window = |s: &Spin| {
+        let center = trace.grid.index(s.ppm);
+        let bound = |v: f64| (v.round() as usize).min(measured.len());
+        bound(center - radius)..bound(center + radius)
+    };
+    let site_windows: Vec<_> = system.spins.iter().map(window).collect();
+    let mut supported: Vec<_> = site_windows
         .iter()
         .zip(&support)
         .filter(|(_, fraction)| **fraction >= 0.4)
-        .map(|(spin, _)| trace.grid.index(spin.ppm))
+        .map(|(range, _)| range)
         .collect();
-    centers.sort_unstable_by(f64::total_cmp);
+    supported.sort_unstable_by_key(|r| r.start);
     let (mut end, mut error, mut power) = (0, 0., 0.);
-    for center in centers {
-        let start = end.max((center - radius).round() as usize);
-        end = ((center + radius).round() as usize).min(measured.len());
-        for i in start..end {
+    for range in supported {
+        for i in end.max(range.start)..range.end {
             error += residual[i].powi(2);
             power += measured[i].powi(2);
         }
+        end = end.max(range.end);
     }
     let site_error = (power > 0.).then(|| (error / power).sqrt());
+    let mut coupling_bounds_hz: Vec<_> = system.couplings.iter().map(|j| [j.hz; 2]).collect();
+    for c in &trace.coordinates {
+        if let Parameter::Coupling(i) = c.parameter {
+            coupling_bounds_hz[i] = [c.center - c.radius, c.center + c.radius];
+        }
+    }
     let satellites: Vec<_> = pairs.iter().cloned().zip(calibrated).collect();
     let local_review = local.then(|| {
         detect::review(
@@ -1160,7 +1406,13 @@ fn fit_trace(
         )
     });
     Ok(Fit {
+        group_widths,
+        initial: initial.clone(),
+        lines,
+        clustered,
         local_review,
+        methylene: None,
+        methylene_alternative: None,
         satellites,
         satellite_signal,
         system,
@@ -1169,6 +1421,8 @@ fn fit_trace(
         scale,
         relative_error,
         site_error,
+        site_windows,
+        coupling_bounds_hz,
         score,
         support,
         unexplained_ppm,

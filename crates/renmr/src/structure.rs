@@ -4,8 +4,11 @@
 use crate::{Result, spin::System};
 use std::collections::{BTreeMap, HashSet};
 
+pub mod heteronuclear;
 mod predict;
 mod read;
+mod stereo;
+pub use stereo::KarplusCheck;
 #[cfg(test)]
 mod tests;
 
@@ -75,9 +78,31 @@ impl Prediction {
     }
 }
 
+/// Metal boundaries supported in ligand graphs. Symbols are case-sensitive.
+/// This classifies connectivity, without assigning oxidation states or geometry.
+pub fn is_metal(element: &str) -> bool {
+    matches!(
+        element,
+        "Li" | "Na" | "K" | "Rb" | "Cs" | "Be" | "Mg" | "Ca" | "Sr" | "Ba"
+    ) || matches!(
+        element,
+        "Sc" | "Ti" | "V" | "Cr" | "Mn" | "Fe" | "Co" | "Ni" | "Cu" | "Zn"
+    ) || matches!(
+        element,
+        "Y" | "Zr" | "Nb" | "Mo" | "Tc" | "Ru" | "Rh" | "Pd" | "Ag" | "Cd"
+    ) || matches!(
+        element,
+        "La" | "Ce" | "Pr" | "Nd" | "Pm" | "Sm" | "Eu" | "Gd"
+    ) || matches!(element, "Tb" | "Dy" | "Ho" | "Er" | "Tm" | "Yb" | "Lu")
+        || matches!(
+            element,
+            "Hf" | "Ta" | "W" | "Re" | "Os" | "Ir" | "Pt" | "Au" | "Hg"
+        )
+        || matches!(element, "Al" | "Ga" | "In" | "Tl" | "Sn" | "Pb" | "Bi")
+}
+
 /// Paste a ReShiki clipboard string, native JSON document, MDL V2000
-/// molecule, or small organic SMILES. Explicit Ru supplies connectivity
-/// only. Drawing coordinates use y down.
+/// molecule, or small SMILES with bracketed metals. Drawing coordinates use y down.
 pub fn parse(text: &str) -> Result<Molecule> {
     let mut m = parse_unlaid(text)?;
     if m.atoms.iter().all(|a| a.xy == [0.; 2]) {
@@ -114,15 +139,15 @@ pub fn parse_unlaid(text: &str) -> Result<Molecule> {
 
 type Neighbors = Vec<Vec<(usize, u8)>>;
 impl Molecule {
-    // A ligand sees its bond to Ru for valence and substitution, but
-    // ring and shift analysis must never traverse Ru to another ligand.
+    // Count metal substitution locally. Ring and shift analysis must never
+    // traverse a metal to another ligand.
     fn ligand_neighbors(&self) -> Neighbors {
         let mut graph = vec![vec![]; self.atoms.len()];
         for &Bond { a, b, order, .. } in &self.bonds {
-            if self.atoms[a].element != "Ru" {
+            if !is_metal(&self.atoms[a].element) {
                 graph[a].push((b, order));
             }
-            if self.atoms[b].element != "Ru" {
+            if !is_metal(&self.atoms[b].element) {
                 graph[b].push((a, order));
             }
         }
@@ -152,7 +177,8 @@ impl Molecule {
             }
         }
         let graph = self.ligand_neighbors();
-        let mut has_ru = false;
+        let metal: Vec<_> = self.atoms.iter().map(|a| is_metal(&a.element)).collect();
+        let mut hydrides = Vec::new();
         for (i, atom) in self.atoms.iter_mut().enumerate() {
             let q = atom.charge as i32;
             if q.abs() > 3 {
@@ -161,11 +187,14 @@ impl Molecule {
             if atom.hydrogens > 6 {
                 return Err(format!("Invalid valence at {}{}", atom.element, atom.id));
             }
-            if atom.element == "Ru" {
+            if metal[i] {
                 if atom.aromatic {
-                    return Err("Aromatic Ru bonds are unsupported".into());
+                    return Err(format!("Aromatic {} bonds are unsupported", atom.element));
                 }
-                has_ru = true;
+                let label = format!("{}–H", atom.element);
+                if !hydrides.contains(&label) {
+                    hydrides.push(label);
+                }
                 continue;
             }
             let mut valence = match atom.element.as_str() {
@@ -178,18 +207,40 @@ impl Molecule {
             };
             let edges = &graph[i];
             let aromatic = edges.iter().any(|&(_, order)| order == 4);
-            let used = edges
+            let mut used = edges
                 .iter()
                 .map(|&(_, order)| if order == 4 { 1 } else { order as i32 })
                 .sum::<i32>()
                 + i32::from(
                     aromatic && (atom.element == "C" || (atom.element == "N" && !fixed[i])),
                 );
+            // A saturated lone-pair donor may have one extra single bond to
+            // a metal. In particular, a bound trialkylphosphine is still
+            // trivalent. Keep the actual bond in the drawing and graph.
+            let occupied = used + atom.hydrogens as i32;
+            let donor = match (atom.element.as_str(), q) {
+                ("N" | "O" | "P" | "S", 0) => true,
+                ("H" | "F" | "Cl" | "Br" | "I" | "O" | "S", -1) => true,
+                // Charge-separated CO or cyanide drawn as M–[C-]≡X.
+                ("C", -1) => edges.iter().any(|&(_, order)| order == 3),
+                _ => false,
+            };
+            if donor
+                && occupied == valence + 1
+                && edges.iter().any(|&(j, order)| metal[j] && order == 1)
+            {
+                used -= 1;
+            }
             if atom.element == "S" && used > 2 {
                 valence = if used <= 4 { 4 } else { 6 };
             }
-            if atom.element == "P" && used > 3 {
-                valence = 5;
+            if atom.element == "P" {
+                valence = match (q, used + atom.hydrogens as i32) {
+                    (0, 4 | 5) => 5,
+                    (-1, 4) => 4,
+                    (-1, 6) if edges.iter().all(|&(_, order)| order == 1) => 6,
+                    _ => valence,
+                };
             }
             if !fixed[i] && atom.element != "H" {
                 atom.hydrogens = (valence - used).max(0) as usize;
@@ -198,8 +249,11 @@ impl Molecule {
                 return Err(format!("Invalid valence at {}{}", atom.element, atom.id));
             }
         }
-        if has_ru {
-            self.warnings.push("Ru provides connectivity only. Ru–H signals, metal couplings and metal-induced shifts are omitted. Check ligand hydrogen counts and shifts.".into());
+        if !hydrides.is_empty() {
+            self.warnings.push(format!(
+                "Review coordination, ligand hydrogen counts, metal-induced shifts, metal couplings and any hydride signals ({}).",
+                hydrides.join(", ")
+            ));
         }
 
         // Drawn benzene and pyridine rings often use alternating orders.

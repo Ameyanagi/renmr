@@ -5,6 +5,8 @@ use crate::{C, Dataset};
 pub struct Quality {
     /// Largest absolute excursion from background / quiet-region noise SD.
     pub snr: f64,
+    /// Robust quiet-window estimate on the unfiltered real spectrum.
+    pub noise_sd: f64,
     /// Largest downward excursion as a percentage of the absolute maximum.
     pub negative_percent: f64,
     /// 80th percentile absolute quiet-window level relative to the absolute maximum.
@@ -13,12 +15,14 @@ pub struct Quality {
     pub issues: Vec<String>,
 }
 
+pub(super) const MIN_TAIL_POINTS: usize = 512;
+
 /// Restrict the check to the unfiltered part of the FID. A coherent oscillation
 /// near the end of acquisition can be weak compared with the initial signal
 /// and still produce visible termination ripples. Compare the strongest tail
 /// Fourier bin against the median power and the early time-domain RMS.
 pub(super) fn truncated(fid: &[C]) -> bool {
-    if fid.len() < 512 {
+    if fid.len() < MIN_TAIL_POINTS {
         return false;
     }
     let n = (fid.len() / 8).min(1024);
@@ -36,21 +40,19 @@ pub(super) fn truncated(fid: &[C]) -> bool {
     max > median * 40. && max > early * n as f64 * 0.00005
 }
 
-/// Measure the displayed real channel, including any manual corrections.
-/// The quiet-window estimate avoids scoring a spectrum against a proposed molecule.
-pub fn quality(trace: &Dataset) -> Option<Quality> {
-    let mixed_sign = super::phase_sensitive(trace);
-    let data = &trace.data;
-    if !trace.processed || trace.axes.len() != 1 || data.len() < 64 {
-        return None;
-    }
-    let n = (data.len() / 32).min(64);
+pub(super) fn window_count(points: usize) -> usize {
+    (points / 32).clamp(1, 64)
+}
+
+/// Quiet-window noise SD, background level and baseline drift, in signal units.
+pub(super) fn background<T>(data: &[T], signal: impl Fn(&T) -> f64) -> (f64, f64, f64) {
+    let n = window_count(data.len());
     let mut scratch = Vec::with_capacity(data.len().div_ceil(n));
     let mut windows = Vec::with_capacity(n);
     for i in 0..n {
         let block = &data[i * data.len() / n..(i + 1) * data.len() / n];
         scratch.clear();
-        scratch.extend(block.iter().map(|z| z.re));
+        scratch.extend(block.iter().map(&signal));
         let mid = block.len() / 2;
         let level = *scratch.select_nth_unstable_by(mid, f64::total_cmp).1;
         for v in &mut scratch {
@@ -66,6 +68,18 @@ pub fn quality(trace: &Dataset) -> Option<Quality> {
     let level = quiet[quiet.len() / 2].1;
     quiet.sort_unstable_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
     let drift = quiet[quiet.len() * 4 / 5].1.abs();
+    (noise, level, drift)
+}
+
+/// Measure the displayed real channel, including any manual corrections.
+/// The quiet-window estimate avoids scoring a spectrum against a proposed molecule.
+pub fn quality(trace: &Dataset) -> Option<Quality> {
+    let mixed_sign = super::phase_sensitive(trace);
+    let data = &trace.data;
+    if !trace.processed || trace.axes.len() != 1 || data.len() < 64 {
+        return None;
+    }
+    let (noise, level, drift) = background(data, |z| z.re);
     let min = data.iter().map(|z| z.re).fold(f64::INFINITY, f64::min);
     let max = data.iter().map(|z| z.re).fold(f64::NEG_INFINITY, f64::max);
     let height = (max - level).max(level - min);
@@ -106,6 +120,7 @@ pub fn quality(trace: &Dataset) -> Option<Quality> {
     }
     Some(Quality {
         snr,
+        noise_sd: noise,
         negative_percent,
         baseline_percent,
         issues,

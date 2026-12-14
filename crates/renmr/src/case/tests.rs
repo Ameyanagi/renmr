@@ -112,6 +112,73 @@ fn positional_isomer_ranking_and_conflicts() {
     }
 }
 
+#[test]
+fn conflict_and_a_lead_depending_on_one_spectrum_require_review() {
+    let proton = spectrum("1H", &["1H"], &[(1.25, 0.), (3.65, 0.), (4., 0.)]);
+    let conflicting = spectrum("13C", &["13C"], &[(210., 0.)]);
+    let r = rank(&["CCO", "COC"], &[&proton, &conflicting]).unwrap();
+    assert!(r.candidates[0].poor_match);
+    assert!(r.candidates[0].score - r.candidates[1].score > 0.05);
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("Ambiguous without ¹H"))
+    );
+    assert!(!r.warnings.iter().any(|w| w.contains("Ambiguous ranking")));
+    let carbon = spectrum("13C", &["13C"], &[(14., 0.), (62., 0.)]);
+    let r = rank(&["CCO", "COC"], &[&proton, &carbon]).unwrap();
+    assert!(!r.candidates[0].poor_match);
+    assert!(!r.warnings.iter().any(|w| w.contains("Ambiguous")));
+}
+
+#[test]
+fn unresolved_adjacent_protons_need_both_wings_and_area_evidence() {
+    let axis = Axis {
+        nucleus: "1H".into(),
+        points: 20000,
+        width_hz: 4000.,
+        frequency_mhz: 400.,
+        center_ppm: 5.,
+        ..Axis::default()
+    };
+    let source = "Cc1ccc(Cl)c(Cl)c1Cl";
+    for (scale, wing, conflict) in [(1., true, false), (0.5, true, true), (1., false, true)] {
+        let data = (0..axis.points)
+            .map(|i| {
+                let line = |ppm: f64| (1. + (800. * (axis.ppm(i) - ppm)).powi(2)).recip();
+                let shape = [
+                    (-8., 0.25),
+                    (-6., 0.25),
+                    (0., 0.5),
+                    (2., 0.5),
+                    (8., 0.4),
+                    (14., if wing { 0.1 } else { 0. }),
+                ];
+                C::from(
+                    3. * line(2.35)
+                        + scale
+                            * shape
+                                .iter()
+                                .map(|(hz, h)| h * line(7.25 + hz / 400.))
+                                .sum::<f64>(),
+                )
+            })
+            .collect();
+        let d = Dataset {
+            axes: vec![axis.clone()],
+            data,
+            processed: true,
+            ..Dataset::default()
+        };
+        let result = check(source, &[&d]).unwrap();
+        assert_eq!(result.evidence[0].missing.len(), 1);
+        assert_eq!(result.poor_match, conflict, "{:?}", result.warnings);
+        if !conflict {
+            assert!(result.warnings.iter().any(|w| w.contains("overlap")));
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn bruker_spectra() -> Vec<Dataset> {
     use std::path::Path;

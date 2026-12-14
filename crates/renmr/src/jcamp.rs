@@ -248,7 +248,7 @@ pub fn read(text: &str) -> Result<Dataset> {
     let mut axis = Axis {
         points,
         frequency_mhz,
-        nucleus: get(".OBSERVENUCLEUS").trim_start_matches('^').to_owned(),
+        nucleus: crate::canonical_nucleus(get(".OBSERVENUCLEUS")).to_owned(),
         ..Axis::default()
     };
     let units = x("UNITS", "XUNITS").to_ascii_uppercase();
@@ -305,6 +305,7 @@ pub fn read(text: &str) -> Result<Dataset> {
         processed,
         assumed_tms_ppm: None,
         mixed_sign: None,
+        array_step: None,
         scans: get("$NS").parse::<u32>().ok().filter(|&v| v > 0),
         receiver_gain: get("$RG")
             .parse::<f64>()
@@ -379,6 +380,51 @@ mod tests {
 0 1.0e+1 -0.2E1 $$ comment
 2+3-4
 ##END=";
+
+    #[test]
+    fn nucleus_aliases_are_shared_by_import_and_prediction() {
+        let mol = crate::structure::parse("CO").unwrap();
+        for (label, canonical) in [
+            ("proton", "1H"),
+            ("PROTON", "1H"),
+            ("Proton", "1H"),
+            ("^1H", "1H"),
+            ("H1", "1H"),
+            ("¹H", "1H"),
+            ("H", "1H"),
+            ("Carbon13", "13C"),
+            ("^13C", "13C"),
+            ("C13", "13C"),
+            ("¹³C", "13C"),
+            ("C", "13C"),
+        ] {
+            let d = read(&SPECTRUM.replace("^1H", label)).unwrap();
+            assert_eq!(d.axes[0].nucleus, canonical, "{label}");
+            assert_eq!(
+                mol.predict(label).unwrap().system.spins[0].count,
+                if canonical == "1H" { 3 } else { 1 }
+            );
+        }
+        for label in ["2H", "H2", "12C", "19F", "31P", "proton-decoupled", ""] {
+            let d = read(&SPECTRUM.replace("^1H", label)).unwrap();
+            assert_eq!(d.axes[0].nucleus, label);
+            assert!(mol.predict(label).is_err());
+        }
+    }
+
+    #[test]
+    fn pgmea_smiles_selects_the_five_parent_proton_model() {
+        let record = read(&SPECTRUM.replace("^1H", "proton")).unwrap();
+        let pgmea = crate::structure::parse("CC(COC)OC(=O)C").unwrap();
+        let model = pgmea.predict(&record.axes[0].nucleus).unwrap();
+        assert_eq!(
+            model.atom_ids,
+            [vec![1], vec![2], vec![3], vec![5], vec![9]]
+        );
+        let counts: Vec<_> = model.system.spins.iter().map(|s| s.count).collect();
+        assert_eq!(counts, [3, 1, 2, 3, 3]);
+        assert!(pgmea.predict("").unwrap_err().contains("Missing nucleus"));
+    }
 
     #[test]
     fn ascending_hz_spectrum() {

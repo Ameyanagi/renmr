@@ -1,5 +1,7 @@
 //! Shared desktop and browser spectrum canvas.
+mod callouts;
 use crate::{NUM_FONT, UI_FONT};
+use callouts::{Caption, Placement};
 use iced::{
     Color, Point, Rectangle, Renderer, Size, Theme, color, mouse,
     time::Instant,
@@ -40,6 +42,16 @@ impl Default for View {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tool {
+    #[default]
+    Zoom,
+    Pan,
+    Pick,
+    Integrate,
+    Split,
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     View(View),
@@ -48,7 +60,11 @@ pub enum Action {
     Phase(usize, f64),
     Hover(Option<f64>),
     CrossPeak(f64, f64),
+    /// Click takes one apex. A drag sets a signed threshold in trace units.
+    Pick(f64, f64, Option<f64>),
     Integrate(f64, f64),
+    Resize(usize, f64, f64),
+    Split(f64),
 }
 
 pub struct Plot<'a> {
@@ -61,11 +77,15 @@ pub struct Plot<'a> {
     pub preview: Option<&'a [f64]>,
     pub residual: Option<&'a [f64]>,
     pub peaks: &'a [f64],
+    pub auto_cutoff: f64,
+    pub peak_percent: f64,
     pub secondary_start: usize,
     pub cross: &'a [Peak2D],
     pub groups: &'a [Multiplet],
     pub assignments: Vec<(f64, String)>,
-    pub integral_scale: f64,
+    pub integral_scale: Option<f64>,
+    pub checks: &'a [Option<process::IntegralDiagnostics>],
+    pub compare_integral: bool,
     pub regions: &'a [(f64, f64, f64)],
     pub selected: Option<f64>,
     pub pivot: Option<f64>,
@@ -73,8 +93,23 @@ pub struct Plot<'a> {
     pub indirect_selected: Option<f64>,
     pub cache: &'a canvas::Cache,
     pub view: View,
-    pub integrate: bool,
-    pub pan: bool,
+    pub tool: Tool,
+}
+
+/// A hover and a click must snap to the same apex, even when a stronger
+/// neighbor is in reach. Suppress tiny ripples next to a clear maximum,
+/// but let users select lines below the automatic threshold.
+pub(crate) fn nearest_peak(data: &Dataset, a: f64, b: f64, cutoff: f64) -> Option<process::Peak> {
+    let peaks = process::peaks_in_range(data, a, b, 0.);
+    // The global cutoff alone admits fluctuations on the foot of
+    // a large peak. Scale the snap floor to the local neighborhood.
+    let high = peaks.first()?.height.abs();
+    let level = cutoff.clamp(0.03 * high, 0.1 * high);
+    let cursor = 0.5 * (a + b);
+    peaks
+        .into_iter()
+        .take_while(|p| p.height.abs() >= level)
+        .min_by(|p, q| (p.ppm - cursor).abs().total_cmp(&(q.ppm - cursor).abs()))
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +133,9 @@ impl PhaseDrag {
 #[derive(Default)]
 pub struct State {
     phase_drag: Option<PhaseDrag>,
+    threshold: Option<f64>,
+    // Region and opposite fixed edge in ppm.
+    edge: Option<(usize, f64)>,
     drag: Option<(mouse::Button, Point, View)>,
     last_click: Option<(Point, Instant)>,
     hovered: Option<f64>,
@@ -279,6 +317,28 @@ impl Plot<'_> {
     }
 }
 
+impl Plot<'_> {
+    fn edge_at(&self, x: Scale<'_>, pixel: f32) -> Option<(usize, f64)> {
+        if self.tool != Tool::Integrate {
+            return None;
+        }
+        self.regions
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &(a, b, _))| [(i, a, b), (i, b, a)])
+            .filter_map(|(i, edge, other)| {
+                let px = x.at_ppm(edge);
+                let dx = (px - pixel).abs();
+                let active = self
+                    .selected
+                    .is_some_and(|p| (edge.min(other)..=edge.max(other)).contains(&p));
+                (dx <= 5. && (x.origin..=x.origin + x.length).contains(&px))
+                    .then_some((dx, !active, i, other))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .map(|(_, _, i, other)| (i, other))
+    }
+}
 impl canvas::Program<Action> for Plot<'_> {
     type State = State;
 
@@ -307,7 +367,7 @@ impl canvas::Program<Action> for Plot<'_> {
                 ))
         {
             let hovered = inside
-                .filter(|_| state.drag.is_none())
+                .filter(|_| state.drag.is_none() && self.tool == Tool::Zoom)
                 .and_then(|p| assignment(p.x));
             if hovered != state.hovered {
                 state.hovered = hovered;
@@ -320,13 +380,28 @@ impl canvas::Program<Action> for Plot<'_> {
                 state.shift = modifiers.shift();
                 return None;
             }
+            Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            }) if state.drag.is_some() => {
+                state.drag = None;
+                state.edge = None;
+                state.threshold = None;
+                state.phase_drag = None;
+                return Some(canvas::Action::request_redraw().and_capture());
+            }
             Event::Mouse(ButtonPressed(button @ (Left | Right | Middle))) => {
-                state.drag = Some((button, inside?, view));
+                let origin = inside?;
+                state.drag = Some((button, origin, view));
+                state.edge = self.edge_at(shift, origin.x);
+                state.threshold =
+                    (self.tool == Tool::Pick && button == Left && y.is_none()).then(|| {
+                        let g = self.geometry(shift, area);
+                        f64::from(g.zero - origin.y) / g.scale.max(f64::EPSILON)
+                    });
                 state.phase_drag = self
                     .phase_angles
-                    .filter(|_| {
-                        self.pivot.is_some() && !self.pan && !self.integrate && button != Middle
-                    })
+                    .filter(|_| self.pivot.is_some() && self.tool == Tool::Zoom && button != Middle)
                     .map(|angles| {
                         let order = usize::from(button == Right || state.shift);
                         PhaseDrag {
@@ -366,10 +441,42 @@ impl canvas::Program<Action> for Plot<'_> {
                 let end = pos?;
                 let dx = (end.x - start.x).abs();
                 let dy = (end.y - start.y).abs();
-                if self.pan && (dx >= 5. || dy >= 5.) {
+                if self.tool == Tool::Pan && (dx >= 5. || dy >= 5.) {
                     return Some(canvas::Action::request_redraw().and_capture());
                 }
-                if dx < 5. && (y.is_none() || dy < 5.) {
+                if self.tool == Tool::Pick && y.is_none() {
+                    state.last_click = None;
+                    if dx < 5. {
+                        Action::Pick(shift.ppm(end.x - 4.), shift.ppm(end.x + 4.), None)
+                    } else {
+                        Action::Pick(shift.ppm(start.x), shift.ppm(end.x), state.threshold.take())
+                    }
+                } else if self.tool == Tool::Split && y.is_none() {
+                    state.last_click = None;
+                    Action::Split(shift.ppm(end.x))
+                } else if self.tool == Tool::Integrate && y.is_none() {
+                    state.last_click = None;
+                    let ppm = shift.ppm(end.x);
+                    if dx < 3. {
+                        if state.shift {
+                            Action::Split(ppm)
+                        } else {
+                            let mid = self
+                                .regions
+                                .iter()
+                                .find(|&&(hi, lo, _)| (lo..=hi).contains(&ppm))
+                                .map_or(ppm, |&(a, b, _)| (a + b) * 0.5);
+                            Action::Select(mid)
+                        }
+                    } else if let Some((i, fixed)) = state.edge.take() {
+                        Action::Resize(i, fixed.max(ppm), fixed.min(ppm))
+                    } else {
+                        Action::Integrate(
+                            shift.ppm(start.x.min(end.x)),
+                            shift.ppm(start.x.max(end.x)),
+                        )
+                    }
+                } else if dx < 5. && (y.is_none() || dy < 5.) {
                     if state.shift && self.pivot.is_some() && area.contains(end) {
                         let ppm = shift
                             .nearest(end.x, 5., self.peaks.iter().copied())
@@ -399,8 +506,6 @@ impl canvas::Program<Action> for Plot<'_> {
                             Action::Select(shift.ppm(end.x))
                         }
                     }
-                } else if self.integrate && y.is_none() {
-                    Action::Integrate(shift.ppm(start.x.min(end.x)), shift.ppm(start.x.max(end.x)))
                 } else {
                     let zoom = |range, a: f32, b: f32, n| {
                         let lo = a.min(b).max(0.) as f64;
@@ -450,7 +555,7 @@ impl canvas::Program<Action> for Plot<'_> {
                     state.phase_drag = None;
                 }
                 if let Some((button, start, initial)) = state.drag
-                    && (button != Left || self.pan)
+                    && (button != Left || self.tool == Tool::Pan)
                 {
                     let delta = pos? - start;
                     view.x = window(
@@ -527,19 +632,33 @@ impl canvas::Program<Action> for Plot<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
+        if self.tool == Tool::Split && cursor.is_over(bounds) {
+            return mouse::Interaction::Crosshair;
+        }
+        if self.tool == Tool::Integrate
+            && let Some(p) = cursor.position_in(bounds)
+        {
+            let area = self.area(bounds.size());
+            let x = Scale::new(&self.data.axes[0], self.view.x, area.x, area.width);
+            if (state.drag.is_some() && state.edge.is_some())
+                || (area.contains(p) && self.edge_at(x, p.x).is_some())
+            {
+                return mouse::Interaction::ResizingHorizontally;
+            }
+        }
         if state.phase_drag.is_some_and(|drag| drag.vertical) {
             return mouse::Interaction::ResizingVertically;
         }
         if state
             .drag
-            .is_some_and(|(button, ..)| button != mouse::Button::Left || self.pan)
+            .is_some_and(|(button, ..)| button != mouse::Button::Left || self.tool == Tool::Pan)
         {
             mouse::Interaction::Grabbing
         } else if cursor
             .position_in(bounds)
             .is_some_and(|p| self.area(bounds.size()).contains(p))
         {
-            if self.pan {
+            if self.tool == Tool::Pan {
                 mouse::Interaction::Grab
             } else {
                 mouse::Interaction::Crosshair
@@ -598,7 +717,11 @@ impl canvas::Program<Action> for Plot<'_> {
                     );
                 }
             }
-            if let Some(ppm) = self.selected {
+            // A range midpoint is only an internal row key. Highlight the
+            // complete interval without placing a chemical shift marker there.
+            if let Some(ppm) = self.selected
+                && self.regions.is_empty()
+            {
                 let px = x.at_ppm(ppm);
                 if (area.x..=right).contains(&px) {
                     if y.is_none() {
@@ -830,19 +953,54 @@ impl canvas::Program<Action> for Plot<'_> {
             layers.push(overlay.into_geometry());
             return layers;
         }
+        if self.tool == Tool::Pick
+            && y.is_none()
+            && state.drag.is_none()
+            && area.contains(p)
+            && let Some(peak) = nearest_peak(
+                self.data,
+                x.ppm(p.x - 4.),
+                x.ppm(p.x + 4.),
+                self.auto_cutoff,
+            )
+        {
+            let px = x.at_ppm(peak.ppm);
+            line(&mut overlay, px, area.y, px, bottom, BLUE.scale_alpha(0.6));
+            label(
+                &mut overlay,
+                readout_x,
+                13.,
+                format!(
+                    "{:.5} ppm    {:+.3}% of max",
+                    peak.ppm,
+                    self.data.data[peak.index].re * self.peak_percent
+                ),
+                BLUE,
+            );
+            layers.push(overlay.into_geometry());
+            return layers;
+        }
         if let Some((mouse::Button::Left, start, _)) = state.drag
-            && !self.pan
+            && self.tool != Tool::Pan
         {
             p.x = p.x.clamp(area.x, right);
             p.y = p.y.clamp(area.y, bottom);
             let drag_y = y.is_some() && (p.y - start.y).abs() >= 5.;
-            let drag_x = (p.x - start.x).abs() >= 5.;
+            let drag_x =
+                (p.x - start.x).abs() >= if self.tool == Tool::Integrate { 3. } else { 5. };
+            let origin = if self.tool == Tool::Integrate
+                && let Some((_, fixed)) = state.edge
+            {
+                Point::new(x.at_ppm(fixed).clamp(area.x, right), start.y)
+            } else {
+                start
+            };
             if drag_x || drag_y {
                 let rect = Rectangle {
-                    x: if drag_x { start.x.min(p.x) } else { area.x },
+                    x: if drag_x { origin.x.min(p.x) } else { area.x },
                     y: if drag_y { start.y.min(p.y) } else { area.y },
                     width: if drag_x {
-                        (start.x - p.x).abs()
+                        (origin.x - p.x).abs()
                     } else {
                         area.width
                     },
@@ -852,7 +1010,39 @@ impl canvas::Program<Action> for Plot<'_> {
                         area.height
                     },
                 };
-                let shade = if self.integrate && y.is_none() {
+                if self.tool == Tool::Pick
+                    && let Some(cutoff) = state.threshold
+                {
+                    let color = if cutoff < 0. { CORAL } else { BLUE };
+                    let left = rect.x;
+                    let right = rect.x + rect.width;
+                    line(&mut overlay, left, start.y, right, start.y, color);
+                    for px in [left, right] {
+                        line(
+                            &mut overlay,
+                            px,
+                            area.y,
+                            px,
+                            bottom,
+                            color.scale_alpha(0.45),
+                        );
+                    }
+                    label(
+                        &mut overlay,
+                        readout_x,
+                        13.,
+                        format!(
+                            "Threshold {:+.3}%    {:.4}–{:.4} ppm",
+                            cutoff * self.peak_percent,
+                            x.ppm(left),
+                            x.ppm(right)
+                        ),
+                        color,
+                    );
+                    layers.push(overlay.into_geometry());
+                    return layers;
+                }
+                let shade = if self.tool == Tool::Integrate && y.is_none() {
                     INTEGRAL
                 } else {
                     BLUE
@@ -887,9 +1077,27 @@ impl canvas::Program<Action> for Plot<'_> {
                 picked.map_or_else(|| self.data.data[j * x.axis.points + i].re, |q| q.height)
             )
         } else if let Some((mouse::Button::Left, start, _)) = state.drag
-            && !self.pan
+            && self.tool != Tool::Pan
         {
             let hz = (x.ppm(p.x) - x.ppm(start.x)).abs() * x.axis.frequency_mhz;
+            if self.tool == Tool::Integrate {
+                let edge = state.edge.map_or(x.ppm(start.x), |(_, edge)| edge);
+                let other = x.ppm(p.x);
+                let sum = process::integrate(self.data, edge, other);
+                label(
+                    &mut overlay,
+                    readout_x,
+                    13.,
+                    format!(
+                        "{:.4}–{:.4} ppm    Area {sum:.3e}",
+                        edge.max(other),
+                        edge.min(other)
+                    ),
+                    INTEGRAL,
+                );
+                layers.push(overlay.into_geometry());
+                return layers;
+            }
             format!("{:.4} ppm    Δ  {hz:.2} Hz", x.ppm(p.x))
         } else {
             format!("{:.4} ppm    I  {:.3e}", x.ppm(p.x), self.data.data[i].re)
@@ -946,15 +1154,45 @@ fn label(frame: &mut Frame, x: f32, y: f32, content: String, color: Color) {
     });
 }
 
-impl Plot<'_> {
-    fn traces(&self, frame: &mut Frame, x: Scale<'_>, area: Rectangle) {
-        let right = area.x + area.width;
+// Picking and drawing must use the same amplitude transform at every gain,
+// including after a fit changes the residual strip or the overlay offset.
+struct TraceGeometry<'a> {
+    end: f32,
+    main_end: f32,
+    label_top: f32,
+    close: bool,
+    top: f32,
+    gap: f32,
+    zero: f32,
+    scale: f64,
+    carbon_solvent: Option<f64>,
+    overlay: Option<(&'a Dataset, Scale<'a>, f64)>,
+}
+
+fn callout(frame: &mut Frame, placement: &Placement, ink: Color) {
+    for pair in placement.leader.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a != b {
+            // A long solid vertical guide can be mistaken for a spectral line.
+            let mut stroke = Stroke::default().with_color(ink);
+            if a.y - b.y > 15. {
+                stroke.line_dash.segments = &[3., 3.];
+            }
+            frame.stroke(&Path::line(a, b), stroke);
+        }
+    }
+    let r = placement.rect;
+    frame.fill_rectangle(r.position(), r.size(), Color::WHITE);
+}
+
+impl<'a> Plot<'a> {
+    fn geometry(&self, x: Scale<'a>, area: Rectangle) -> TraceGeometry<'a> {
         let bottom = area.y + area.height;
         let end = bottom
             - if self.regions.is_empty() {
                 0.
             } else {
-                31_f32.min(area.height)
+                46_f32.min(area.height * 0.25)
             };
         let close =
             self.residual.is_some() && (self.view.x[1] - self.view.x[0]) * x.axis.width_hz <= 120.;
@@ -998,12 +1236,22 @@ impl Plot<'_> {
         let carbon_solvent = crate::work::carbon_solvent(self.data, self.peaks);
         let pad = if self.peaks.is_empty() {
             6.
+        } else if self.peaks.len() + self.groups.len() + self.assignments.len() >= 4 {
+            // A crowded cluster can use two 18 px rows plus the leader band.
+            50.
         } else if self.assignments.is_empty() && carbon_solvent.is_none() {
             36.
         } else {
             46.
         };
-        let top = (area.y + pad).min(main_end);
+        // Give cumulative integrals a separate strip above the annotations.
+        // Short views retain the bounds and values without obscuring peaks.
+        let label_top = if !self.regions.is_empty() && main_end - area.y >= 200. {
+            area.y + 36.
+        } else {
+            area.y
+        };
+        let top = (label_top + pad).min(main_end);
         // Translate only the fitted path. Both spectra use one gain and one
         // frequency mapping. Reserve headroom instead of clipping the lower trace.
         let separation = if self.simulation.is_some() {
@@ -1016,35 +1264,114 @@ impl Plot<'_> {
         let extent = if hi > lo { hi - lo } else { 1. };
         let zero = top + height * (hi / extent) as f32;
         let scale = f64::from(height * self.view.gain) / extent;
+        TraceGeometry {
+            end,
+            main_end,
+            label_top,
+            close,
+            top,
+            gap,
+            zero,
+            scale,
+            carbon_solvent,
+            overlay,
+        }
+    }
+
+    fn traces(&self, frame: &mut Frame, x: Scale<'a>, area: Rectangle) {
+        let right = area.x + area.width;
+        let data = &self.data.data;
+        let TraceGeometry {
+            end,
+            main_end,
+            label_top,
+            close,
+            top,
+            gap,
+            zero,
+            scale,
+            carbon_solvent,
+            overlay,
+        } = self.geometry(x, area);
         let value_y = |v: f64| (zero - (v * scale) as f32).clamp(top, main_end - gap);
         let fit_y = |v: f64| value_y(v) + gap;
 
-        let max_area = self.regions.iter().map(|r| r.2.abs()).fold(0., f64::max);
-        for &(a, b, area_value) in self.regions {
+        let mut regions = Vec::new();
+        let mut curves = Vec::new();
+        // Use one signed scale for every integral, including clipped windows
+        // and non-monotone curves whose extrema exceed their final area.
+        let (mut min_area, mut max_area) = (0_f64, 0_f64);
+        for (index, &(a, b, area_value)) in self.regions.iter().enumerate() {
+            let check = self.checks.get(index).copied().flatten();
+            let high = check.map_or([false; 2], |c| c.high_edges);
+            let caution = high.contains(&true) || check.is_some_and(|c| c.baseline_sensitive);
+            min_area = min_area.min(area_value);
+            max_area = max_area.max(area_value);
             let l = x.at_ppm(a.max(b)).max(area.x);
             let r = x.at_ppm(a.min(b)).min(right);
             if l >= r {
                 continue;
             }
+            let active = self.selected.is_some_and(|p| (b..=a).contains(&p));
+            regions.push((active, (l + r) * 0.5, area_value, caution));
             frame.fill_rectangle(
                 Point::new(l, area.y),
                 Size::new(r - l, main_end - area.y),
-                INTEGRAL.scale_alpha(0.065),
+                INTEGRAL.scale_alpha(if active { 0.14 } else { 0.055 }),
             );
-            // Each interval uses the same trapezoids as the reported area.
-            // Include the offscreen prefix when a zoom cuts through a region.
-            if max_area > 0. {
+            if label_top > area.y {
+                let mut previous = a.max(b);
+                let mut sum = 0.;
+                let steps = ((r - l) * 2.).ceil() as usize;
+                let mut points = Vec::with_capacity(steps + 1);
+                for i in 0..=steps {
+                    let px = l + (r - l) * (i as f32 / steps as f32);
+                    let ppm = x.ppm(px).clamp(a.min(b), a.max(b));
+                    // The first trapezoid sum includes the offscreen prefix.
+                    sum += process::integrate(self.data, previous, ppm);
+                    previous = ppm;
+                    min_area = min_area.min(sum);
+                    max_area = max_area.max(sum);
+                    points.push((px, sum));
+                }
+                curves.push(points);
+            }
+            if self.compare_integral
+                && active
+                && let Some(c) = check
+            {
+                let [from, to] = c.review.heights;
+                // Clip in ppm so a zoomed view still shows the original chord.
+                let y =
+                    |px| value_y(from + (to - from) * ((x.ppm(px) - a) / (b - a)).clamp(0., 1.));
+                line(frame, l, y(l), r, y(r), PREVIEW);
+            }
+            for (px, risk) in [x.at_ppm(a), x.at_ppm(b)].into_iter().zip(high) {
+                if px < area.x || px > right {
+                    continue;
+                }
+                let edge = if risk { PREVIEW } else { INTEGRAL };
+                if self.tool == Tool::Integrate || risk {
+                    line(
+                        frame,
+                        px,
+                        area.y,
+                        px,
+                        end,
+                        edge.scale_alpha(if risk { 0.8 } else { 0.34 }),
+                    );
+                    frame.fill_rectangle(Point::new(px - 2., end - 7.), Size::new(4., 12.), edge);
+                }
+                line(frame, px, end, px, end + 6., edge);
+            }
+            line(frame, l, end + 6., r, end + 6., INTEGRAL);
+        }
+        if max_area > min_area {
+            for points in curves {
                 let curve = Path::new(|path| {
-                    let mut previous = a.max(b);
-                    let mut sum = 0.;
-                    let steps = ((r - l) * 2.).ceil() as usize;
-                    for i in 0..=steps {
-                        let px = l + (r - l) * (i as f32 / steps as f32);
-                        let ppm = x.ppm(px).clamp(a.min(b), a.max(b));
-                        sum += process::integrate(self.data, previous, ppm);
-                        previous = ppm;
-                        let py = top + height * (0.5 - 0.25 * (sum / max_area) as f32);
-                        let p = Point::new(px, py.clamp(top, main_end));
+                    for (i, (px, sum)) in points.into_iter().enumerate() {
+                        let fraction = ((max_area - sum) / (max_area - min_area)) as f32;
+                        let p = Point::new(px, area.y + 2. + (label_top - area.y - 8.) * fraction);
                         if i == 0 {
                             path.move_to(p);
                         } else {
@@ -1054,21 +1381,40 @@ impl Plot<'_> {
                 });
                 frame.stroke(
                     &curve,
-                    Stroke::default()
-                        .with_color(INTEGRAL.scale_alpha(0.8))
-                        .with_width(1.1),
+                    Stroke::default().with_color(INTEGRAL).with_width(1.25),
                 );
             }
-            for px in [l, r] {
-                line(frame, px, end, px, end + 6., INTEGRAL);
-            }
-            line(frame, l, end + 6., r, end + 6., INTEGRAL);
+        }
+        let mut requests = Vec::new();
+        let mut values = Vec::new();
+        regions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.abs().total_cmp(&a.2.abs())));
+        for (_, px, area_value, caution) in regions {
+            let value = self.integral_scale.map_or_else(
+                || "—".into(),
+                |scale| crate::work::area_number(area_value * scale, 2),
+            );
+            let value = if caution && self.integral_scale.is_some() {
+                format!("≈{value}")
+            } else {
+                value
+            };
+            requests.push(Caption {
+                anchor: Point::new(px, end + 6.),
+                half: 2. + 3.7 * value.chars().count() as f32,
+                height: 16.,
+            });
+            values.push((value, if caution { PREVIEW } else { INTEGRAL }));
+        }
+        let room = Size::new(frame.width(), area.y + area.height - end - 6.);
+        for placed in callouts::layout(&requests, room, true, |_, _| end) {
+            let (value, color) = &values[placed.index];
+            callout(frame, &placed, INTEGRAL.scale_alpha(0.75));
             label(
                 frame,
-                (l + r) * 0.5,
-                end + 17.,
-                format!("{:.2}", area_value * self.integral_scale),
-                INTEGRAL,
+                placed.rect.center_x(),
+                placed.rect.center_y(),
+                value.clone(),
+                *color,
             );
         }
         line(frame, area.x, zero, right, zero, RULE);
@@ -1186,7 +1532,19 @@ impl Plot<'_> {
         }
         // Keep group centers while individual splittings are unresolved on
         // screen. At higher magnification the picked lines become useful.
-        let overview = x.overview();
+        let overview = x.overview() && self.tool != Tool::Pick;
+        if self.tool == Tool::Pick {
+            for &ppm in self.peaks {
+                let px = x.at_ppm(ppm);
+                if !(area.x..=right).contains(&px) {
+                    continue;
+                }
+                let v = data[x.sample(px).round() as usize].re;
+                let y = value_y(v);
+                let ink = if v < 0. { CORAL } else { BLUE };
+                frame.fill(&Path::circle(Point::new(px, y), 2.5), ink);
+            }
+        }
         let mut peaks = Vec::new();
         let mut add = |ppm: f64, site: Option<&str>, priority: u8| {
             let px = x.at_ppm(ppm);
@@ -1198,10 +1556,13 @@ impl Plot<'_> {
             let intensity = (high..=low)
                 .map(|i| data[i].re.max(self.simulation.map_or(0., |s| s[i])))
                 .fold(0., f64::max);
-            peaks.push((priority, intensity, ppm, px, site.map(str::to_owned)));
+            let rank = (self.selected == Some(ppm), site.is_some(), priority);
+            peaks.push((rank, intensity, ppm, px, site.map(str::to_owned)));
         };
-        for (ppm, site) in &self.assignments {
-            add(*ppm, Some(site), 2);
+        if self.tool != Tool::Pick {
+            for (ppm, site) in &self.assignments {
+                add(*ppm, Some(site), 2);
+            }
         }
         // Give the center of a resolved solvent triplet priority over its
         // side lines, which often share the same pixel in a full ¹³C sweep.
@@ -1215,6 +1576,7 @@ impl Plot<'_> {
         }
         for &ppm in self.peaks {
             if !overview
+                || self.selected == Some(ppm)
                 || !self
                     .groups
                     .iter()
@@ -1232,16 +1594,29 @@ impl Plot<'_> {
                 .then_with(|| b.1.total_cmp(&a.1))
                 .then_with(|| amplitude(b.2).total_cmp(&amplitude(a.2)))
         });
-        let mut labels: Vec<Rectangle> = Vec::new();
-        for (_, intensity, ppm, px, site) in peaks {
-            if labels
-                .iter()
-                .any(|other| (other.center_x() - px).abs() < 26.)
-            {
-                continue;
+        // Only collapse anchors that are visually unresolved. Do this before
+        // placing text so a displaced label cannot hide its neighbor's anchor.
+        let mut anchors: Vec<f32> = Vec::new();
+        peaks.retain(|&(rank, _, _, px, _)| {
+            // Overview multiplets can remain distinct even at two pixels.
+            // Keep the wider exclusion for individual lines of a multiplet.
+            let separation = match rank.2 {
+                2 => 0.,
+                1 => 2.,
+                _ => 8.,
+            };
+            if anchors.iter().any(|other| (other - px).abs() < separation) {
+                return false;
             }
+            anchors.push(px);
+            true
+        });
+        let mut requests = Vec::new();
+        let mut values = Vec::new();
+        for (_, intensity, ppm, px, site) in &peaks {
+            let (ppm, px) = (*ppm, *px);
             let (tag, color) = if let Some(site) = site.as_deref() {
-                (site, BLUE)
+                (site, if site.ends_with('?') { MUTED } else { BLUE })
             } else if carbon_solvent.is_some_and(|center| (ppm - center).abs() < 0.02) {
                 ("CDCl₃?", MUTED)
             } else {
@@ -1254,19 +1629,27 @@ impl Plot<'_> {
             let ppm = if ppm.abs() < 0.0005 { 0. } else { ppm };
             let value = format!("{ppm:.3}");
             let half = 2. + 3.7 * value.len().max(tag.chars().count()) as f32;
-            if px < half || px + half > frame.width() {
-                continue;
-            }
-            // Clear the complete trace under the text, including neighboring
-            // lines clipped by high gain, and reserve both rows as one unit.
-            let mut peak_top = value_y(intensity);
+            requests.push(Caption {
+                anchor: Point::new(px, value_y(*intensity) - 3.),
+                half,
+                height: if tag.is_empty() { 18. } else { 33. },
+            });
+            values.push((tag, value, color));
+        }
+        // Clear the full horizontal footprint of the captions and their
+        // leaders, including neighboring lines clipped by high gain.
+        let trace_top = |left, right| {
+            let mut peak_top = main_end;
             let range = |axis: Scale<'_>| {
-                axis.sample(px - half).floor() as usize..=axis.sample(px + half).ceil() as usize
+                axis.sample(left).floor() as usize..=axis.sample(right).ceil() as usize
             };
             for i in range(x) {
                 peak_top = peak_top.min(value_y(data[i].re));
                 if let Some(sim) = self.simulation {
                     peak_top = peak_top.min(fit_y(sim[i]));
+                }
+                if let Some(part) = self.component {
+                    peak_top = peak_top.min(fit_y(part[i]));
                 }
                 if let Some(preview) = self.preview {
                     peak_top = peak_top.min(value_y(preview[i]));
@@ -1277,45 +1660,17 @@ impl Plot<'_> {
                     peak_top = peak_top.min(value_y(other.data[i].re * factor));
                 }
             }
-            let height = if tag.is_empty() { 18. } else { 33. };
-            let mut rect = Rectangle {
-                x: px - half,
-                y: peak_top - 12. - height,
-                width: 2. * half,
-                height,
-            };
-            while let Some(hit) = labels.iter().find(|other| other.intersects(&rect)) {
-                // At high gain neighboring maxima can both hit the ceiling.
-                // Allow short angled leaders for fitted sites at that edge.
-                if site.is_some() && hit.y - height - 1. < area.y {
-                    let mut shifted = rect;
-                    shifted.x = if px < hit.center_x() {
-                        hit.x - rect.width - 1.
-                    } else {
-                        hit.x + hit.width + 1.
-                    };
-                    if (shifted.center_x() - px).abs() <= 16.
-                        && shifted.x >= 0.
-                        && shifted.x + shifted.width <= frame.width()
-                        && !labels.iter().any(|other| other.intersects(&shifted))
-                    {
-                        rect = shifted;
-                        break;
-                    }
-                }
-                rect.y = hit.y - height - 1.;
-            }
-            if rect.y < area.y {
-                continue;
-            }
-            labels.push(rect);
-            let baseline = rect.y + height - 9.;
-            line(
+            peak_top
+        };
+        // Guarantee room for the chosen row count even over the tallest point.
+        let room = Size::new(frame.width(), top - label_top);
+        for placed in callouts::layout(&requests, room, false, trace_top) {
+            let (tag, ref value, color) = values[placed.index];
+            let rect = placed.rect;
+            let baseline = rect.y + rect.height - 9.;
+            callout(
                 frame,
-                rect.center_x(),
-                baseline + 9.,
-                px,
-                value_y(intensity) - 3.,
+                &placed,
                 if tag.is_empty() {
                     RULE
                 } else {
@@ -1326,7 +1681,7 @@ impl Plot<'_> {
                 frame,
                 rect.center_x(),
                 baseline,
-                value,
+                value.clone(),
                 if tag.is_empty() { INK } else { color },
             );
             if !tag.is_empty() {
@@ -1472,6 +1827,54 @@ mod tests {
     use canvas::Program;
 
     #[test]
+    fn snap_skips_small_fluctuations_on_a_nearby_peak_but_allows_local_recovery() {
+        let mut spectrum = Dataset {
+            axes: vec![axis()],
+            data: vec![renmr::C::new(0., 0.); 1001],
+            processed: true,
+            ..Default::default()
+        };
+        spectrum.data[500].re = 1.;
+        spectrum.data[503].re = 0.002;
+        let snap = |s: &Dataset, radius: f64| {
+            let axis = axis();
+            let center = axis.ppm(503);
+            nearest_peak(s, center - radius, center + radius, 0.001)
+                .unwrap()
+                .index
+        };
+        assert_eq!(snap(&spectrum, 0.04), 500);
+        spectrum.data[503].re = 0.00055;
+        assert_eq!(snap(&spectrum, 0.01), 503);
+        spectrum.data[503].re = 0.4;
+        assert_eq!(snap(&spectrum, 0.04), 503);
+    }
+
+    #[test]
+    fn integral_strip_yields_to_short_views_and_preserves_fit_separation() {
+        let data = Dataset {
+            axes: vec![axis()],
+            data: vec![renmr::C::new(1., 0.); 1001],
+            ..Default::default()
+        };
+        let cache = canvas::Cache::new();
+        let mut plot = plot(&data, &cache);
+        plot.regions = &[(5.1, 4.9, 0.2)];
+        plot.peaks = &[5.];
+        plot.simulation = Some(&[1.; 1001]);
+        plot.residual = Some(&[0.; 1001]);
+        plot.fit_offset = 25;
+        let x = Scale::new(&data.axes[0], plot.view.x, 20., 900.);
+        for height in [160., 400.] {
+            let area = Rectangle::new(Point::new(20., 24.), Size::new(900., height));
+            let g = plot.geometry(x, area);
+            assert_eq!(g.label_top > area.y, height == 400.);
+            assert!((g.gap - 0.25 * g.scale as f32).abs() < 0.001);
+            assert!(g.zero + g.gap < g.main_end && g.main_end < g.end);
+        }
+    }
+
+    #[test]
     fn wheel_zoom_preserves_anchor_and_pan_stays_in_bounds() {
         let zoomed = window([0., 1.], 0.25, 0.5, 0., 1000);
         assert_eq!(zoomed, [0.125, 0.625]);
@@ -1515,9 +1918,13 @@ mod tests {
             preview: None,
             residual: None,
             peaks: &[],
+            auto_cutoff: 0.,
+            peak_percent: 1.,
             secondary_start: usize::MAX,
             cross: &[],
-            integral_scale: 1.,
+            integral_scale: Some(1.),
+            checks: &[],
+            compare_integral: false,
             regions: &[],
             selected: None,
             pivot: None,
@@ -1528,8 +1935,7 @@ mod tests {
                 x: [0.25, 0.75],
                 ..Default::default()
             },
-            integrate: false,
-            pan: false,
+            tool: Tool::Zoom,
         }
     }
 
@@ -1786,7 +2192,7 @@ mod tests {
         };
         let cache = canvas::Cache::new();
         let mut plot = plot(&data, &cache);
-        plot.pan = true;
+        plot.tool = Tool::Pan;
         let mut state = State::default();
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(840., 468.));
         let mut send = |event, x| {
@@ -1844,7 +2250,7 @@ mod tests {
         };
         let cache = canvas::Cache::new();
         let mut plot = plot(&data, &cache);
-        plot.integrate = true;
+        plot.tool = Tool::Integrate;
         let mut state = State::default();
         let bounds = Rectangle::new(Point::new(100., 50.), Size::new(840., 468.));
         let mut gesture = |e, x| {

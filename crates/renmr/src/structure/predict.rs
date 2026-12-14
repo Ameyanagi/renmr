@@ -4,15 +4,82 @@
 use super::*;
 use crate::spin::{Coupling, Spin};
 
+impl Prediction {
+    /// Expand a two-proton site in both the empirical model and a matching
+    /// starting system. Each proton gets an independent edge to its neighbors.
+    /// The new site is appended so other site indices are stable.
+    pub fn split_proton_pair(&mut self, i: usize, start: &mut System) -> Result<()> {
+        if !start
+            .spins
+            .get(i)
+            .is_some_and(|s| s.count == 2 && !s.pinned)
+            || !self
+                .system
+                .spins
+                .iter()
+                .map(|s| s.count)
+                .eq(start.spins.iter().map(|s| s.count))
+            || self.atom_ids.get(i).is_none_or(Vec::is_empty)
+        {
+            return Err("Select an unlocked pair of equivalent protons.".into());
+        }
+        let b = start.spins.len();
+        for system in [&mut self.system, &mut *start] {
+            system.spins[i].count = 1;
+            system.spins.push(system.spins[i].clone());
+            // Each proton inherits its own independent J to every former neighbor.
+            for k in 0..system.couplings.len() {
+                let mut j = system.couplings[k].clone();
+                if j.a == i {
+                    j.a = b;
+                } else if j.b == i {
+                    j.b = b;
+                } else {
+                    continue;
+                }
+                system.couplings.push(j);
+            }
+            system.couplings.push(Coupling {
+                a: i,
+                b,
+                hz: -12.,
+                sigma_hz: 4.,
+            });
+        }
+        // Break the symmetry of the start, leaving both shift priors centered
+        // on the pooled prediction. The a/b labels have no stereochemical meaning.
+        start.spins[i].ppm -= 0.02;
+        start.spins[b].ppm += 0.02;
+        let ids = &mut self.atom_ids[i];
+        let parent = ids[0];
+        let explicit = ids.split_off(1);
+        self.atom_ids.push(vec![parent]);
+        let mut warning = format!(
+            "Split parent {parent} into two proton sites. Labels a/b do not assign stereochemistry."
+        );
+        if !explicit.is_empty() {
+            warning.push_str(&format!(" Unassigned proton IDs {explicit:?}."));
+        }
+        self.warnings.push(warning);
+        Ok(())
+    }
+}
+
 impl Molecule {
     /// Generate one site per parent atom. Attached protons are pooled,
     /// including potentially diastereotopic pairs. The carbon model assumes
     /// proton decoupling and ignores isotope satellites and relaxation.
     pub fn predict(&self, nucleus: &str) -> Result<Prediction> {
-        let proton = match nucleus.trim() {
-            "1H" | "H" | "¹H" => true,
-            "13C" | "C" | "¹³C" => false,
-            _ => return Err("Structure estimates support 1H or 13C".into()),
+        let nucleus = crate::canonical_nucleus(nucleus);
+        let proton = match nucleus {
+            "1H" => true,
+            "13C" => false,
+            "" => return Err("Missing nucleus label. Select a ¹H or ¹³C spectrum.".into()),
+            _ => {
+                return Err(format!(
+                    "Fitting is unavailable for “{nucleus}”. Select a ¹H or ¹³C spectrum."
+                ));
+            }
         };
         if self
             .conformers
@@ -31,7 +98,7 @@ impl Molecule {
         for (i, atom) in self.atoms.iter().enumerate() {
             let mut ids = vec![atom.id];
             let count = if proton {
-                if matches!(atom.element.as_str(), "H" | "Ru") {
+                if atom.element == "H" || is_metal(&atom.element) {
                     continue;
                 }
                 ids.extend(graph[i].iter().filter_map(|&(j, _)| {
@@ -62,11 +129,13 @@ impl Molecule {
             atom_ids.push(ids);
         }
         if spins.is_empty() {
-            return Err(format!("No {nucleus} sites found"));
+            return Err(format!(
+                "No {nucleus} sites found. Check the structure and isotope labels."
+            ));
         }
         let mut couplings = vec![];
         if proton {
-            warnings.push("Approximate ¹H priors. Protons sharing a parent are pooled. Diastereotopic shifts and most long-range couplings are omitted.".into());
+            warnings.push("Empirical ¹H shifts start with one site per parent. The initial model omits most long-range couplings.".into());
             if exchange {
                 warnings.push("Exchangeable OH/NH/SH positions and integrals can vary. Their couplings are omitted.".into());
             }
@@ -140,8 +209,17 @@ impl Molecule {
 
     fn shifts(&self, i: usize, g: &Neighbors) -> ((f64, f64), (f64, f64)) {
         let atom = &self.atoms[i];
+        let attached = |i: usize, element: &str, order: u8| {
+            g[i].iter()
+                .any(|&(j, o)| self.atoms[j].element == element && o == order)
+        };
+        let carbonyl = |i: usize| self.atoms[i].element == "C" && attached(i, "O", 2);
         if atom.element != "C" {
             let h = match atom.element.as_str() {
+                // An absent acid proton should remain unsupported instead of
+                // moving to a crowded aliphatic band under the general OH prior.
+                "O" if g[i].iter().any(|&(j, _)| carbonyl(j)) => return ((11.5, 1.), (0., 0.)),
+                "O" if g[i].iter().any(|&(j, _)| self.atoms[j].aromatic) => 8.,
                 "O" => 4.,
                 "N" => 3.,
                 _ => 2.,
@@ -151,15 +229,68 @@ impl Molecule {
         if atom.aromatic {
             return self.aromatic_shifts(i, g);
         }
-        let attached = |i: usize, element: &str, order: u8| {
-            g[i].iter()
-                .any(|&(j, o)| self.atoms[j].element == element && o == order)
-        };
-        let carbonyl = |i: usize| attached(i, "O", 2);
         let heavy = g[i]
             .iter()
             .filter(|&&(j, _)| self.atoms[j].element != "H")
             .count();
+        // O–CH–O and O–CH–N centers: add the two mono-substitution
+        // increments relative to a tertiary CH. Widen both starting
+        // distributions in quadrature. These are empirical analogies.
+        if atom.charge == 0
+            && heavy == 3
+            && attached(i, "O", 1)
+            && g[i].iter().all(|&(j, order)| {
+                order == 1
+                    && self.atoms[j].charge == 0
+                    && matches!(self.atoms[j].element.as_str(), "C" | "H" | "N" | "O")
+            })
+            && g[i]
+                .iter()
+                .filter(|&&(j, _)| self.atoms[j].element == "C")
+                .count()
+                == 1
+        {
+            let (h, c) = if attached(i, "N", 1) {
+                (2.8, 46.)
+            } else {
+                (3.65, 72.)
+            };
+            return (
+                (3.65 + (h - 1.7), 0.45 * 2_f64.sqrt()),
+                (72. + (c - 35.), 10. * 2_f64.sqrt()),
+            );
+        }
+
+        // Five- and six-membered donor-N rings can be conjugated
+        // without a fully alternating cycle. Use a broad aromatic
+        // starting H shift without changing atom flags or J topology.
+        if atom.charge == 0
+            && heavy == 2
+            && (attached(i, "N", 1) || attached(i, "N", 2))
+            && (attached(i, "C", 2) || attached(i, "N", 2))
+        {
+            let mut paths = vec![vec![i]];
+            while let Some(path) = paths.pop() {
+                for &(j, order) in &g[*path.last().unwrap()] {
+                    if j == i && path.len() >= 5 && order != 3 {
+                        return ((7.35, 0.45), (135., 10.));
+                    }
+                    if path.len() == 6 || path.contains(&j) || order == 3 {
+                        continue;
+                    }
+                    let other = &self.atoms[j];
+                    if other.charge == 0
+                        && (other.element == "N"
+                            || other.element == "C"
+                                && (other.aromatic || g[j].iter().any(|&(_, o)| o == 2)))
+                    {
+                        let mut next = path.clone();
+                        next.push(j);
+                        paths.push(next);
+                    }
+                }
+            }
+        }
         let (h, c) = if carbonyl(i) {
             let ester = attached(i, "O", 1) || attached(i, "N", 1);
             (
@@ -176,7 +307,7 @@ impl Molecule {
             (2.5, if attached(i, "N", 3) { 118. } else { 80. })
         } else if g[i].iter().any(|&(_, o)| o == 2) {
             (
-                if heavy == 1 { 5. } else { 5.8 },
+                if heavy == 1 { 5. } else { 5.5 },
                 if heavy == 1 { 115. } else { 135. },
             )
         } else if attached(i, "O", 1) {
@@ -184,7 +315,22 @@ impl Molecule {
                 self.atoms[j].element == "O" && g[j].iter().any(|&(k, _)| k != i && carbonyl(k))
             });
             let h = if ester {
-                if heavy == 1 { 3.75 } else { 4.1 }
+                // R₂CH–O–C(=O) is further downfield than RCH₂–O–C(=O).
+                // Compare the sec-butyl esters in DOI 10.1039/C4RA11777H, ESI.
+                let secondary = heavy == 3
+                    && atom.charge == 0
+                    && g[i]
+                        .iter()
+                        .filter(|&&(j, o)| self.atoms[j].element == "C" && o == 1)
+                        .count()
+                        == 2;
+                if secondary {
+                    4.9
+                } else if heavy == 1 {
+                    3.75
+                } else {
+                    4.1
+                }
             } else if heavy == 1 {
                 3.4
             } else {
@@ -208,6 +354,14 @@ impl Molecule {
             (2.6, 32.)
         } else {
             let acyl = g[i].iter().filter(|&&(j, _)| carbonyl(j)).count();
+            // Adjacent non-aromatic C=C bonds shift even saturated sites.
+            // See doi:10.3390/molecules22101663 for isolated and bis-allylic CH₂.
+            let alkenes = g[i]
+                .iter()
+                .filter(|&&(j, _)| {
+                    self.atoms[j].element == "C" && !self.atoms[j].aromatic && attached(j, "C", 2)
+                })
+                .count();
             if acyl >= 2 {
                 (3.4, 50.)
             } else if acyl == 1 {
@@ -217,6 +371,14 @@ impl Molecule {
                 )
             } else if g[i].iter().any(|&(j, _)| self.atoms[j].aromatic) {
                 if heavy == 1 { (2.35, 21.) } else { (2.7, 35.) }
+            } else if alkenes >= 2 {
+                (2.75, 26.)
+            } else if alkenes == 1 {
+                match heavy {
+                    1 => (1.7, 20.),
+                    2 => (2.05, 30.),
+                    _ => (2.2, 35.),
+                }
             } else if heavy == 1 {
                 let beta = g[i]
                     .iter()
@@ -276,12 +438,35 @@ impl Molecule {
                             _ => (0., 0.),
                         }
                     }
-                    "C" => match d {
-                        0 => (0., 10.),
-                        1 => (-0.15, 1.),
-                        2 => (-0.05, 0.),
-                        _ => (-0.17, -3.),
-                    },
+                    // Use the existing aryl / azaaryl H increments as broad
+                    // first approximations for an extended carbonyl pi system.
+                    // Keep all carbon priors and the coupling model unchanged.
+                    "C" => {
+                        // Compare the two conjugated substituents to the existing
+                        // aryl and azaaryl H increments. Keep the C priors.
+                        let acyl = |u: usize| {
+                            self.atoms[u].element == "C"
+                                && g[u]
+                                    .iter()
+                                    .any(|&(v, o)| o == 2 && self.atoms[v].element == "O")
+                        };
+                        let direct = order == 1 && acyl(k);
+                        let conjugated = direct
+                            || order == 1
+                                && g[k].iter().any(|&(l, o)| {
+                                    o == 2
+                                        && self.atoms[l].element == "C"
+                                        && g[l].iter().any(|&(r, b)| b == 1 && acyl(r))
+                                });
+                        match d {
+                            0 => (0., 10.),
+                            1 if direct => (0.55, 1.),
+                            1 if conjugated => (0.4, 1.),
+                            1 => (-0.15, 1.),
+                            2 => (if conjugated { 0.02 } else { -0.05 }, 0.),
+                            _ => (if conjugated { 0. } else { -0.17 }, -3.),
+                        }
+                    }
                     "O" | "N" => match d {
                         0 => (0., 26.),
                         1 => (-0.5, -13.),
@@ -331,7 +516,7 @@ impl Molecule {
 /// Approximate saturated vicinal proton coupling. Project both C–H vectors
 /// perpendicular to the C–C axis. The generic Karplus coefficients (12, −1,
 /// 1) give about 7 Hz under free rotation. No substituent corrections.
-fn karplus(h: Point3, a: Point3, b: Point3, k: Point3) -> Option<f64> {
+pub(super) fn karplus(h: Point3, a: Point3, b: Point3, k: Point3) -> Option<f64> {
     let sub = |p: Point3, q: Point3| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
     let dot = |p: Point3, q: Point3| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
     let axis = sub(b, a);

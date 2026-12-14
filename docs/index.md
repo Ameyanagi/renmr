@@ -16,7 +16,25 @@ In this example, the tail still contains signal. Check for ripples either side o
 
 In **Experiments**, include only recordings from the same sample. A raw acquisition and its vendor-processed spectrum represent the same measurement. Keep just one as evidence. Changing the included set clears current structure fits.
 
+With **Find by formula**, compare candidates using the same selected experiments. If even the leader has conflicting evidence, check which spectra control its lead. For example, *Ambiguous without HSQC* means the best candidate changes or the lead falls below 0.05 when HSQC is omitted. ReNMR tests each omission against the full candidate pool, including structures outside the 100 displayed. The reported order and scores still use all selected experiments. These scores are heuristic.
+
+For a secondary alkyl ester, the proton on R₂CH–O–C(=O) starts near 4.9 ppm. The starting values for methyl and primary alkyl esters are 3.75 and 4.1 ppm. These are approximate priors. Compare the methine signals in the [supplementary spectra from Britton, Dalziel and Raston](https://doi.org/10.1039/C4RA11777H), entries 10–12.
+
 The example already has a structure. When using your own data, paste a drawing or SMILES under **Structure**, or open the analysis from [ReShiki](reshiki.md). You can inspect peaks and integrals without a candidate.
+
+### Examine the structure
+
+Choose **Larger** beside **Structure** to widen the drawing. Click an atom or a label to follow the same site in the spectrum. Choose **Compact** to return to the usual panel. These controls change the display only.
+
+[![ReShiki draws 5-methyluridine from the supplied MOL file beside its recorded proton spectrum.](images/structure-large.png)](images/structure-large.png)
+
+The example above uses the [5-methyluridine acquisition and MOL file from BMRB](https://doi.org/10.13018/BMSE000759). ReShiki uses a two-dimensional drawing for display. Loading coordinates does not establish the solution conformation or the absolute stereochemistry.
+
+If a drawing has disconnected parts, select an atom and choose **Inspect part**. Use the arrows for the other parts and **All parts** to restore the complete drawing. The full structure always goes into the analysis. Two parts of a salt need not represent two independently observable compounds.
+
+[![The organic ion is enlarged. The part indicator and caption explain that both parts remain in the drawing.](images/structure-part.png)](images/structure-part.png)
+
+The [serotonin spectrum from BMRB](https://doi.org/10.13018/BMSE000757) illustrates this view with a manually drawn hydrochloride hypothesis. The proton spectrum alone cannot identify the counterion.
 
 ## 3. Fit the proton spectrum
 
@@ -37,5 +55,16 @@ The extra correlation is evidence worth investigating. The deposited drawing sho
 ## 5. Save the analysis
 
 Use **Export** to save the study report or a CSV. Check the report for applied processing settings and unresolved evidence. The active session lives in memory. Export before closing or trying a different model.
+
+### Identify the input behind a report
+
+Under **Experiments → Acquisition**, the first 16 hexadecimal digits of **Input ID** identify the decoded spectrum or FID. Compare the complete SHA-256 in the study report when two acquisitions have the same display name. Reprocessing or changing the structure leaves that ID unchanged. Subtraction produces a new signal, with its own ID. The report identifies the current structure even before fitting. Development packages record the source commit when the build provides it.
+
+The input ID does not cover filenames, vendor file headers, individual processing steps or the structure. Retain the vendor data for reproduction. To recompute version 1, hash these bytes in order, with little-endian unsigned 64-bit counts and IEEE 754 binary64 values.
+
+1. ASCII `ReNMR input v1`, one zero byte, one byte for the processed flag, then the axis count.
+2. For each axis, direct first, append the UTF-8 nucleus byte count and bytes, point count, sweep width in Hz, frequency in MHz, center in ppm and delay in points. Append a mode byte (Direct 0, QF 1, States 2, States-TPPI 3, Echo-Antiecho 4, TPPI 5) and one conjugation flag byte. Flags use 0 or 1.
+3. Append each decoded complex sample as real then imaginary, direct axis fastest.
+
 
 The example recordings and structure come from [BMRB bmse000944](https://doi.org/10.13018/BMSE000944). See [licenses and attribution](licenses.md).

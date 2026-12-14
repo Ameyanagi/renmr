@@ -1,6 +1,9 @@
 //! Review aids for the residual of an assigned proton fragment.
 //! Detections never change the fit until the caller accepts a pair.
-use super::{Grid, SatellitePair, satellites::RADIUS_HZ};
+use super::{
+    Grid, SatellitePair,
+    satellites::{RADIUS_HZ, carbon_13_abundance},
+};
 use std::ops::Range;
 
 #[derive(Clone, Debug)]
@@ -91,7 +94,7 @@ pub(super) fn review(
     if grid.hz > 0.5 {
         return result;
     }
-    let ratio = 0.0107 / (2. * (1. - 0.0107));
+    let ratio = carbon_13_abundance() / (2. * (1. - carbon_13_abundance()));
     let threshold = 6. * noise / ratio;
     // One isolated partner cannot determine both separation and isotope
     // shift. Assume an upfield 2 ppb shift, independent of field strength
@@ -209,7 +212,7 @@ pub(super) fn review(
                     parent_ppm: ppm(p),
                     j_hz,
                     isotope_shift_hz: shift,
-                    abundance: 0.0107,
+                    abundance: carbon_13_abundance(),
                     refine_hz: 1.,
                     isolated_side: if ppm(outer) > ppm(p) { 1 } else { -1 },
                 });
@@ -317,8 +320,15 @@ pub(super) fn check_edges(
                     break;
                 };
                 let trial = super::local_prior(&start);
-                let fit =
-                    super::fit_trace(&trial, &trial, ppm, measured, mhz, Some(pairs), &cancelled)?;
+                let fit = super::fit_trace(
+                    &trial,
+                    &trial,
+                    ppm,
+                    measured,
+                    mhz,
+                    super::FitModel::Local(pairs),
+                    &cancelled,
+                )?;
                 let Some(error) = local_relative_error(initial, ppm, measured, &fit.residual, mhz)
                 else {
                     continue;
