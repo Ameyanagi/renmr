@@ -428,3 +428,117 @@ fn regress(found: &[Line], signed: bool) -> Option<[f64; 2]> {
     }
     Some([wrap(a, if signed { PI } else { TAU }), b])
 }
+
+// When no pole is credible at display resolution, look for broad signals
+// using only the early FID. An exponential window matches a decaying line.
+// Four bins of broadening leave exp(-4 pi) at the end of a full probe.
+// The result can support a constant rotation, never an extrapolated ramp.
+pub(super) fn broad_phase(
+    raw: &[C],
+    axis: &crate::Axis,
+    delay: usize,
+    planner: &mut rustfft::FftPlanner<f64>,
+) -> Option<(f64, f64, usize)> {
+    if !matches!(axis.nucleus.as_str(), "31P" | "19F") {
+        return None;
+    }
+    let samples = &raw[delay..];
+    let mut n = samples.len().next_power_of_two().min(65536);
+    // Keep terminal weight below exp(-3 pi) even when zero-filled.
+    if samples.len() * 4 < 3 * n {
+        n /= 2;
+    }
+    while n >= 4096 {
+        let mut probe = vec![C::ZERO; n];
+        for (i, (z, &x)) in probe.iter_mut().zip(samples).enumerate() {
+            let w = if i == 0 {
+                0.5
+            } else {
+                (-4. * PI * i as f64 / n as f64).exp()
+            };
+            *z = if axis.conjugate { x.conj() } else { x } * w;
+        }
+        planner.plan_fft_forward(n).process(&mut probe);
+        probe.rotate_right(n / 2);
+        super::rotate(&mut probe, 0., TAU * (axis.delay - delay as f64));
+        // The median complex power equals 2 ln(2) times the noise
+        // variance in one channel. Check local power as well, since
+        // colored noise can occupy a small fraction of the full sweep.
+        let noise = |z: &[C]| {
+            let mut v: Vec<_> = z.iter().map(|x| x.norm_sqr()).collect();
+            (*v.select_nth_unstable_by(z.len() / 2, f64::total_cmp).1
+                / (2. * std::f64::consts::LN_2))
+                .sqrt()
+        };
+        let floor = noise(&probe);
+        let peak = probe.iter().map(|z| z.norm_sqr()).fold(0., f64::max);
+        if peak <= (8. * floor).powi(2) {
+            n /= 2;
+            continue;
+        }
+        // Only consider lines wider than the probe's response and
+        // narrower than six times its width. Reject noise both globally
+        // and in a local window of at least 1024 samples.
+        let mut good = Vec::new();
+        for l in lines(&probe, None) {
+            let bins = 2. * l.width * n as f64;
+            if !(6.0..=24.).contains(&bins) {
+                continue;
+            }
+            let i = ((l.x + 0.5) * n as f64).round() as usize;
+            let d = (2. * bins).ceil() as usize;
+            if i < d || i + d >= n {
+                continue;
+            }
+            let height = (probe[i] - (probe[i - d] + probe[i + d]) * 0.5).norm();
+            if height > 10. * floor
+                && height > 10. * noise(&probe[i.saturating_sub(1024)..(i + 1025).min(n)])
+            {
+                good.push(l);
+            }
+        }
+        // Two distinct lines at least three FWHM apart must agree
+        // with a common phase within 12 degrees. Do not extrapolate
+        // from one cluster to distant strong signals.
+        if good.len() >= 2 {
+            let mean = good
+                .iter()
+                .map(|l| C::from_polar(l.weight, l.angle))
+                .sum::<C>()
+                .arg();
+            let first = good[0];
+            // An additional strong line can have a conflicting sign
+            // or phase even if a pole fit failed there. At isolated
+            // magnitude apices (± half the maximum width), require
+            // the five central bins to be absorptive within 30°.
+            let conflict = probe.windows(25).any(|w| {
+                let power = w[12].norm_sqr();
+                power > (7. * floor).powi(2).max(peak / 9.)
+                    && w.iter().all(|z| z.norm_sqr() <= power)
+                    && wrap(w[10..=14].iter().sum::<C>().arg() + mean, TAU).abs() > PI / 6.
+            });
+            // Also veto a clear negative excursion, even when its
+            // magnitude apex is obscured by a nearby stronger peak.
+            let rotation = C::from_polar(1., mean);
+            if !conflict
+                && good
+                    .iter()
+                    .all(|l| (l.x - first.x).abs() < 0.03 && wrap(l.angle - mean, TAU).abs() < 0.21)
+                && !probe.iter().enumerate().any(|(i, z)| {
+                    (rotation * z).re < -6. * floor
+                        || (z.norm_sqr() > 0.25 * peak
+                            && (i as f64 / n as f64 - 0.5 - first.x).abs() > 0.03)
+                })
+                && good
+                    .iter()
+                    .any(|l| (l.x - first.x).abs() > 6. * l.width.max(first.width))
+            {
+                // A half-strength trial trades sensitivity against
+                // resolution. Never change the displayed window here.
+                return Some((mean, 2. * axis.width_hz / n as f64, good.len()));
+            }
+        }
+        n /= 2;
+    }
+    None
+}

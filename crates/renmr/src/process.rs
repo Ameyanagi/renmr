@@ -293,6 +293,7 @@ fn correct_1d(
     automatic: bool,
     phase_source: Option<&[C]>,
     retained_fraction: Option<f64>,
+    broad_phase: impl FnOnce() -> Option<(f64, f64, usize)>,
 ) -> Result<Option<[f64; 2]>> {
     let manual = options.phase0 != 0. || options.phase1 != 0.;
     let mut estimated = None;
@@ -319,6 +320,12 @@ fn correct_1d(
                         out.warnings.push("Automatic phase retains mixed signs. Verify the absolute polarity against a known line.".into());
                     }
                     (p0, p1)
+                } else if !signed && let Some((angle, lb, lines)) = broad_phase() {
+                    estimated = Some([angle.to_degrees(), 0.]);
+                    out.warnings.push(format!(
+                        "Automatic phase uncertain. Constant estimate from {lines} broad lines. Check polarity and restore full resolution after a {lb:.2} Hz trial."
+                    ));
+                    (angle, 0.)
                 } else {
                     out.warnings.push(
                         "Automatic phase found no reliable lines. Check phase manually.".into(),
@@ -364,6 +371,9 @@ pub fn process_with_phase(
 pub struct PhaseEstimates {
     /// 1D phase at carrier and ramp across sweep, before manual adjustments.
     pub direct: Option<[f64; 2]>,
+    /// Optional ³¹P / ¹⁹F display trial in Hz. The phase probes leave the
+    /// requested window unchanged, even if only a short probe found lines.
+    pub review_broadening_hz: Option<f64>,
     /// Signed 2D automatic terms in degrees, F2 zero, F2 first, F1 zero, F1 first.
     pub plane: Option<[f64; 4]>,
 }
@@ -442,7 +452,8 @@ pub fn process_with_estimates(
             out.axes[1].center_ppm += options.indirect_shift_ppm;
         }
         if !two {
-            estimated.direct = correct_1d(&mut out, options, options.reprocess_1d, None, None)?;
+            estimated.direct =
+                correct_1d(&mut out, options, options.reprocess_1d, None, None, || None)?;
         }
         return Ok((out, estimated));
     }
@@ -613,6 +624,11 @@ pub fn process_with_estimates(
             true,
             reference.as_deref(),
             Some(count as f64 / width as f64),
+            || {
+                let probe = phase::broad_phase(&input.data, direct, delay, &mut planner)?;
+                estimated.review_broadening_hz = Some(probe.1);
+                Some(probe)
+            },
         )?;
         if options.auto_reference
             && direct.nucleus == "1H"

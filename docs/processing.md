@@ -117,6 +117,33 @@ Drag upward to increase the angle and downward to decrease it. The degree fields
 
 A real-only spectrum has no measured quadrature channel for this correction. Reopen the original FID. Changing only 1D display broadening preserves the automatic phase estimate.
 
+## Inspect a weak ³¹P or ¹⁹F acquisition
+
+When ordinary phase estimation cannot identify usable lines, ReNMR tries progressively shorter, exponentially weighted views of the raw FID. Two or more well-separated broad lines must agree on phase and pass polarity and interference checks. This supplies a **constant** rotation only. No first-order ramp is extrapolated from the cluster. The filter delay, full recorded points and requested display window stay in force.
+
+1. Open a raw acquisition and press **B**. Check the uncertainty notice, polarity and original line broadening. A decoupler channel in the metadata does not establish that decoupling was active. Verify the pulse sequence before interpreting splittings.
+2. If a trial is offered, zoom to the broad lines, click **Try … Hz** and **Apply changes**. The button fills in the exponential window. The phase estimate uses the same input in both views. Applying processing will clear affected measurements and fits.
+3. Inspect shoulders and narrow features. **Undo** restores the preceding analysis. **Restore … Hz** followed by **Apply changes** returns just the window to its default. **Auto** beside phase restores automatic phase separately.
+
+[![Three picked lines and the original 0.15 Hz window in a weak phosphorus acquisition](images/weak-phosphorus.png)](images/weak-phosphorus.png)
+
+[![Optional 4.36 Hz trial with the same constant phase and a visible restore control](images/weak-phosphorus-trial.png)](images/weak-phosphorus-trial.png)
+
+The illustrated PSS mixture from [Sherstiuk et al., CORA data1275](https://doi.org/10.34810/data1275) is a proton-coupled ³¹P experiment acquired with `zg30`. The estimated phase is −82.0° at both settings. Peak S/N rises from 6.4 to 15.3, but one of three major maxima moves outside the matching tolerance. More visible peaks do not guarantee more accurate positions.
+
+### Check against deposited spectra
+
+The [panel downloader](../scripts/fetch-multinuclear.py) fetches 52 CC0 Bruker acquisitions, including palladium complexes and free phosphines, from [CORA data1275](https://doi.org/10.34810/data1275), [CORA data1278](https://doi.org/10.34810/data1278), Chemotion and [GRO.data](https://doi.org/10.25625/AQY3SI). It records the source IDs and archive members under `target/multinuclear/index.tsv`. Use Python 3 and `bsdtar` with RAR5 support for the GRO.data pair. Run these commands from the repository root.
+
+```sh
+python3 scripts/fetch-multinuclear.py
+python3 scripts/fetch-multinuclear.py --verify
+cargo run --release --locked -p renmr --example multinuclear > default.tsv
+cargo run --release --locked -p renmr --example multinuclear -- --review-broadening > trial.tsv
+```
+
+The comparison freezes every prediction from raw inputs before opening any processed reference. It excludes two spacings-only experiments and one missing processed trace from absolute coverage. For each remaining experiment, compare **major_hit** and **major_total** at the same physical frequency relative to the transmitter. **major_display_hit** compares displayed ppm, which also depends on referencing. A reference maximum needs 20% of the highest positive reference intensity. Each match uses a distinct automatic pick within one coarser bin or 1 Hz, whichever is larger. The reference is a different processing of the same acquisition. The counts measure processing agreement. They do not identify compounds or establish concentrations.
+
 ## Preserve broad peaks
 
 Select **Before correction** to see the input to the applied baseline step. Select **Removed curve** to see exactly what was subtracted on the same intensity scale. Both views follow the applied phase and grid, even while you edit settings. Toggle the active view off to return to the corrected trace alone.

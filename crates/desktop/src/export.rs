@@ -1410,6 +1410,7 @@ mod tests {
             spectrum: s,
             settings: Default::default(),
             estimated_phase: None,
+            review_broadening_hz: None,
             history: vec![],
             picks: Default::default(),
             peaks: vec![],
