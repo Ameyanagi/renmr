@@ -125,6 +125,7 @@ impl Document {
         format!("{:.digits$}", if ppm.abs() < cutoff { 0. } else { ppm })
     }
     pub(super) fn regroup(&mut self) {
+        self.line_review = None;
         let lines = self.picks.lines();
         self.peaks = lines.iter().map(|p| p.ppm).collect();
         self.adjusted_signals = false;
@@ -193,6 +194,7 @@ impl Document {
     }
 
     fn load_signal_ranges(&mut self) {
+        self.line_review = None;
         self.custom_ranges = false;
         self.region_checks.clone_from(&self.signal_checks);
         self.regions = self
@@ -740,6 +742,9 @@ impl Workspace {
         if self.tool == Tool::Split || regions.is_empty() {
             self.tool = Tool::Integrate;
         }
+        if d.regions != regions {
+            d.line_review = None;
+        }
         d.regions = regions;
         d.region_checks = d
             .regions
@@ -783,6 +788,67 @@ mod tests {
     use crate::work::{Msg, Sheet, Workspace};
     use renmr::{Axis, C, Dataset};
     use std::f64::consts::{PI, TAU};
+
+    #[test]
+    fn one_line_estimate_is_optional_and_bound_to_the_reviewed_data() {
+        let axis = Axis {
+            points: 4096,
+            nucleus: "1H".into(),
+            frequency_mhz: 500.,
+            width_hz: 512.,
+            center_ppm: 3.,
+            ..Default::default()
+        };
+        let raw = Dataset {
+            data: (0..axis.points)
+                .map(|i| {
+                    let hz = (axis.ppm(i) - 3.) * axis.frequency_mhz;
+                    C::from(1. / (1. + 4. * hz * hz) + 0.01 + 0.0005 * (i as f64 * 1.3).sin())
+                })
+                .collect(),
+            axes: vec![axis],
+            processed: true,
+            ..Default::default()
+        };
+        let mut w = Workspace::default();
+        w.docs.push(
+            Document::new(
+                "weak".into(),
+                Arc::new(raw),
+                process::Options {
+                    baseline: false,
+                    auto_phase: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        w.select(0);
+        let report =
+            |w: &Workspace| String::from_utf8(crate::export::workspace_report(w).1).unwrap();
+        let _ = w.update(Msg::Integration);
+        assert_eq!(w.docs[0].regions.len(), 1);
+        let regions = w.docs[0].regions.clone();
+        let lines = w.docs[0].peaks.clone();
+        let before = report(&w);
+        let _ = w.update(Msg::ReviewLine(0));
+        let after = report(&w);
+        assert!(after.contains("One Lorentzian above a local straight baseline"));
+        assert_eq!(regions, w.docs[0].regions);
+        assert_eq!(lines, w.docs[0].peaks);
+        let _ = w.update(Msg::ReviewLine(0));
+        assert_eq!(before, report(&w));
+        let _ = w.update(Msg::ReviewLine(0));
+        let _ = w.update(Msg::Plot(Action::Resize(0, 3.0004, regions[0].1)));
+        assert!(w.docs[0].line_review.is_none());
+        let _ = w.update(Msg::ReviewLine(0));
+        assert!(report(&w).contains("No reliable isolated-line estimate"));
+        let _ = w.update(Msg::Restore);
+        assert_eq!(after, report(&w));
+        let _ = w.update(Msg::PeakPicking);
+        let _ = w.update(Msg::DeletePeak(lines[0]));
+        assert!(w.docs[0].line_review.is_none());
+    }
 
     #[test]
     fn edge_review_follows_an_edited_signal_without_replacing_its_area() {

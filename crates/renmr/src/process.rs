@@ -103,6 +103,8 @@ pub use integral::{
     IntegralDiagnostics, IntegralReview, integral_diagnostics, integral_review, integrate,
     signal_at_cut,
 };
+mod local_line;
+pub use local_line::{LocalLineArea, local_line_area};
 mod picking;
 pub use picking::{PeakDetection, auto_peaks, detect_peaks, peaks_in_range};
 mod plane;
