@@ -675,15 +675,6 @@ impl Workspace {
                         } else {
                             items=items.push(sub("Select a region in the table or drag across the spectrum to measure an area."));
                         }
-                        if d.custom_ranges && !d.groups.is_empty() && !d.regions.is_empty() {
-                            if d.matching_ranges().is_some() {
-                                items = items
-                                    .push(hint(tool(Icon::Right,"Use these areas in Signals",Msg::ApplySignalRanges,false),
-                                    "Update all signal boundaries and counts. Peak positions and the fit stay unchanged."));
-                            } else {
-                                items = items.push(sub("Separate from Signals. Linking requires one positive area per signal with its original peaks."));
-                            }
-                        }
                     } else if let Some(p) = self.focus() {
                         let line = self.sheet == Sheet::Peaks && d.peaks.contains(&p);
                         let group = if line {

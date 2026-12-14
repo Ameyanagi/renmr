@@ -952,6 +952,18 @@ impl Workspace {
                         );
                     }
                     controls = controls.push(gap());
+                    if d.custom_ranges && !d.regions.is_empty() && !d.groups.is_empty() {
+                        let label = if w < 820. {
+                            "Apply"
+                        } else {
+                            "Apply to Signals"
+                        };
+                        controls=controls.push(match d.matching_ranges() {
+                        Ok(_) => hint(tool(Icon::Right, label,Msg::ApplySignalRanges,true),
+                            "Copy limits, areas and calibration to Signals. Picked lines and fit stay fixed. Undo restores both lists."),
+                        Err(reason) => hint(row![icon(Icon::Right, MUTED,16.),txt(label,13.,MUTED)].align_y(Center).spacing(6).padding([5,8]),reason)
+                    });
+                    }
                     if !d.regions.is_empty() {
                         controls = controls.push(hint(button(txt(if self.tool == Tool::Split {"Click to split"} else {"Split"},13.,BLUE).font(MED))
                             .padding([5,8]).style(flat(self.tool==Tool::Split)).on_press(Msg::SplitIntegral),
