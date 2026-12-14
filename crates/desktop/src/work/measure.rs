@@ -417,7 +417,38 @@ impl Document {
         area_issue(*self.region_checks.get(i)?)
     }
 
+    fn custom_reference_check(&self) -> Option<process::IntegralDiagnostics> {
+        if !self.custom_ranges {
+            return None;
+        }
+        self.region_checks
+            .get(self.region_reference?)
+            .copied()
+            .flatten()
+    }
+
+    pub(crate) fn integral_reference_warning(&self) -> Option<&'static str> {
+        let check = self.custom_reference_check()?;
+        if check.review.sign_changed() {
+            Some(
+                "Reference area changes sign with the endpoint baseline. Relative areas withheld. Check the reference limits.",
+            )
+        } else {
+            check.baseline_sensitive.then_some(
+                "Reference sensitive to the endpoint baseline. Relative areas are approximate.",
+            )
+        }
+    }
+
     pub fn integral_scale(&self) -> Option<f64> {
+        // Preserve the measured areas and the user's count. Suppress every
+        // dependent number while the denominator's sign is in doubt.
+        if self
+            .custom_reference_check()
+            .is_some_and(|c| c.review.sign_changed())
+        {
+            return None;
+        }
         let reference = self.regions.get(self.region_reference?)?.2.abs();
         (reference > 0.).then(|| self.integral_units.unwrap_or(1) as f64 / reference)
     }
@@ -426,7 +457,7 @@ impl Document {
         Some(self.regions.get(i)?.2 * self.integral_scale()?)
     }
 
-    pub(crate) fn cuts_with_signal(&self, i: usize) -> impl Iterator<Item = f64> {
+    fn shared_edges(&self, i: usize) -> impl Iterator<Item = (f64, f64, f64)> {
         let (a, b, _) = self.regions[i];
         self.regions.iter().filter_map(move |&(x, y, _)| {
             let cut = if x == b {
@@ -436,8 +467,32 @@ impl Document {
             } else {
                 return None;
             };
+            Some((a.max(x), cut, b.min(y)))
+        })
+    }
+
+    // A quiet valley can divide a single picked pattern. Only shared cuts
+    // between observed lines count, never the padding around a group.
+    pub(crate) fn split_multiplet(&self, i: usize) -> bool {
+        self.custom_ranges
+            && self.shared_edges(i).any(|(_, cut, _)| {
+                self.groups.iter().any(|g| {
+                    let [lo, hi] = g.interval_ppm;
+                    if g.label == "s" || cut <= lo || cut >= hi {
+                        return false;
+                    }
+                    matches!(
+                        windows::members(&self.peaks, g.interval_ppm),
+                        [high, .., low] if *high > cut && cut > *low
+                    )
+                })
+            })
+    }
+
+    pub(crate) fn cuts_with_signal(&self, i: usize) -> impl Iterator<Item = f64> {
+        self.shared_edges(i).filter_map(move |(a, cut, b)| {
             let sd = self.quality.as_ref()?.noise_sd;
-            process::signal_at_cut(&self.spectrum, a.max(x), cut, b.min(y), sd).then_some(cut)
+            process::signal_at_cut(&self.spectrum, a, cut, b, sd).then_some(cut)
         })
     }
 
@@ -703,6 +758,7 @@ impl Workspace {
                     return Task::none();
                 }
             };
+            let suspended = d.region_reference.is_some() && d.integral_scale().is_none();
             self.checkpoint("link to Signals");
             let d = &mut self.docs[self.active];
             d.reset_area();
@@ -710,7 +766,7 @@ impl Workspace {
                 let (hi, lo, area) = d.regions[i];
                 g.interval_ppm = [lo, hi];
                 g.area = area;
-                if Some(i) == d.region_reference {
+                if Some(i) == d.region_reference && !suspended {
                     d.area_basis = d.integral_basis;
                     d.area_reference = Some(g.ppm);
                     d.area_units = d.integral_units.unwrap_or(1);
@@ -728,8 +784,12 @@ impl Workspace {
                 .selected
                 .and_then(|v| self.linked_site(&self.docs[self.active], v, None));
             self.hover = None;
-            self.status =
-                "Updated Signals with edited ranges and calibration · Undo restores both".into();
+            self.status = if suspended {
+                "Updated areas · unstable reference dropped, check ratios · Undo restores both"
+            } else {
+                "Updated Signals with edited ranges and calibration · Undo restores both"
+            }
+            .into();
             self.cache.clear();
             return self.reveal_row();
         }
@@ -966,6 +1026,9 @@ impl Workspace {
         {
             self.status
                 .push_str(" · Signal at shared edge. Review overlap.");
+        } else if focus.is_some_and(|i| d.split_multiplet(i)) {
+            self.status
+                .push_str(" · Shared cut divides one observed multiplet.");
         } else if let Some(note) = focus.and_then(|i| d.region_issue(i)) {
             self.status.push_str(&format!(" · {note}"));
         }
@@ -1019,6 +1082,98 @@ mod tests {
     }
 
     #[test]
+    fn quiet_valley_marks_both_parts_but_not_a_cut_between_signals() {
+        let mut w = separated_groups();
+        let _ = w.update(Msg::Integration);
+        let _ = w.update(Msg::RegionReference(0));
+        let _ = w.update(Msg::Units(3));
+        let group = w.docs[0].groups[1].clone();
+        let _ = w.update(Msg::Plot(Action::Split(group.ppm)));
+        let d = &w.docs[0];
+        assert!(d.cuts_with_signal(1).next().is_none());
+        assert!(!d.split_multiplet(0));
+        assert!(d.split_multiplet(1) && d.split_multiplet(2));
+        assert!((d.regions[1].2 + d.regions[2].2 - group.area).abs() < 1e-12);
+        assert_eq!(d.integral_units, Some(3));
+        let report =
+            |w: &Workspace| String::from_utf8(crate::export::workspace_report(w).1).unwrap();
+        let text = report(&w);
+        assert_eq!(text.matches("Partial multiplet").count(), 2);
+        let _ = w.update(Msg::CompareIntegral);
+        assert_eq!(report(&w), text);
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[0].regions.len(), 2);
+        let _ = w.update(Msg::Redo);
+        assert_eq!(report(&w), text);
+
+        // Crossing a lobe still triggers the separate measured-edge check.
+        let (hi, _, _) = w.docs[0].regions[1];
+        let cut = w.docs[0].peaks[1] - 0.0003;
+        let _ = w.update(Msg::Plot(Action::Resize(1, hi, cut)));
+        let d = &w.docs[0];
+        assert!(d.cuts_with_signal(1).any(|x| x == cut));
+        assert!(d.split_multiplet(1) && d.split_multiplet(2));
+        let _ = w.update(Msg::Clear);
+        let _ = w.update(Msg::Plot(Action::Integrate(0.3, -0.3)));
+        let _ = w.update(Msg::Plot(Action::Split(0.)));
+        assert!(!w.docs[0].split_multiplet(0));
+        assert!(!w.docs[0].split_multiplet(1));
+    }
+
+    #[test]
+    fn sign_reversing_reference_withholds_the_scale_but_keeps_negative_dept_areas() {
+        let axis = Axis {
+            nucleus: "13C".into(),
+            points: 512,
+            frequency_mhz: 100.,
+            width_hz: 512.,
+            ..Default::default()
+        };
+        let ppm = |i| axis.ppm(i);
+        let (hi, lo, a, b) = (ppm(64), ppm(128), ppm(240), ppm(272));
+        let mut data = vec![C::default(); 512];
+        for y in &mut data[64..=128] {
+            *y = C::from(1.);
+        }
+        data[96] = C::from(0.5);
+        data[256] = C::from(-2.);
+        let trace = Dataset {
+            data,
+            axes: vec![axis],
+            processed: true,
+            experiment: "DEPT135".into(),
+            ..Default::default()
+        };
+        let mut w = Workspace::default();
+        w.docs.push(
+            Document::new("DEPT".into(), Arc::new(trace), process::Options::default()).unwrap(),
+        );
+        w.select(0);
+        let _ = w.update(Msg::Plot(Action::Integrate(hi, lo)));
+        let area = w.docs[0].regions[0].2;
+        assert!(area > 0.);
+        assert!(w.docs[0].region_checks[0].unwrap().review.sign_changed());
+        assert_eq!(w.docs[0].relative_integral(0), None);
+        let _ = w.update(Msg::Units(3));
+        let _ = w.update(Msg::Plot(Action::Integrate(a, b)));
+        let d = &w.docs[0];
+        assert_eq!(d.region_reference, Some(0));
+        assert_eq!(d.integral_units, Some(3));
+        assert_eq!(d.regions[0].2, area);
+        assert_eq!(d.relative_integral(1), None);
+        let text = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
+        assert!(text.contains("Relative areas withheld"));
+        let _ = w.update(Msg::RegionReference(1));
+        assert_eq!(w.docs[0].relative_integral(1), Some(-1.));
+        let _ = w.update(Msg::Units(2));
+        assert_eq!(w.docs[0].relative_integral(1), Some(-2.));
+        let _ = w.update(Msg::Restore);
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[0].integral_scale(), None);
+        assert_eq!(w.docs[0].integral_units, Some(3));
+    }
+
+    #[test]
     fn deleting_a_doublet_line_only_remeasures_its_own_signal() {
         let mut w = separated_groups();
         let before = w.docs[0].groups.clone();
@@ -1043,6 +1198,24 @@ mod tests {
         let _ = w.update(Msg::AutoIntegrals);
         assert_eq!(w.docs[0].groups[0].area, full[0].area);
         assert!(!w.docs[0].adjusted_signals);
+    }
+
+    #[test]
+    fn suspended_reference_cannot_transfer_to_signals() {
+        let mut w = separated_groups();
+        let _ = w.update(Msg::Integration);
+        let _ = w.update(Msg::RegionReference(0));
+        let (hi, lo, _) = w.docs[0].regions[0];
+        let _ = w.update(Msg::Plot(Action::Resize(0, hi + 0.003, lo)));
+        assert!(w.docs[0].matching_ranges().is_ok());
+        let reference = &mut w.docs[0].region_checks[0].as_mut().unwrap().review;
+        reference.above_line = -reference.area;
+        let _ = w.update(Msg::ApplySignalRanges);
+        assert!(!w.docs[0].custom_ranges);
+        assert!(w.docs[0].adjusted_signals);
+        assert!(w.docs[0].area_reference.is_none());
+        assert!(!w.docs[0].area_calibrated());
+        assert!(w.status.contains("unstable reference"));
     }
 
     #[test]
@@ -1322,6 +1495,8 @@ mod tests {
         assert_eq!(w.sheet, Sheet::Signals);
         let d = &w.docs[0];
         assert_eq!(d.groups[i].area, area);
+        assert!(d.area_group().is_none_or(|g| g.ppm != ppm));
+        assert!(!d.area_calibrated());
         let note = d.signal_issue(&d.groups[i]).unwrap();
         assert!(report(&w).contains(note));
         let _ = w.update(Msg::Restore);

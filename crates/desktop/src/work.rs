@@ -693,17 +693,27 @@ impl Document {
             origin,
         }
     }
+    fn unstable_area(&self, i: usize) -> bool {
+        self.signal_checks
+            .get(i)
+            .copied()
+            .flatten()
+            .is_some_and(|c| c.review.sign_changed())
+    }
     pub fn area_group(&self) -> Option<&spin::Multiplet> {
         if let Some(p) = self.area_reference {
             return self.groups.iter().find(|g| g.ppm == p && g.area > 0.);
         }
         self.groups
             .iter()
-            .filter(|g| {
+            .enumerate()
+            .filter(|(i, g)| {
                 g.area > 0.
+                    && !self.unstable_area(*i)
                     && self.origin(g.ppm) == "Unexplained"
                     && !self.picks.below_cutoff(g.interval_ppm)
             })
+            .map(|(_, g)| g)
             .max_by(|a, b| {
                 // Avoid normalizing a whole trace to a visible overlap. Keep
                 // a clean but tiny impurity from outranking a major signal.
@@ -2416,7 +2426,11 @@ impl Workspace {
                 if d.area_reference == Some(p) {
                     return self.update(Msg::AutoArea);
                 }
-                if !d.groups.iter().any(|g| g.ppm == p && g.area > 0.) {
+                let Some(i) = d.groups.iter().position(|g| g.ppm == p && g.area > 0.) else {
+                    return Task::none();
+                };
+                if d.unstable_area(i) {
+                    self.status = "Reference area changes sign with the endpoint baseline. Check the limits or choose another signal.".into();
                     return Task::none();
                 }
                 self.checkpoint("signal reference");

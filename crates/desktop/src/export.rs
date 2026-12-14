@@ -675,21 +675,42 @@ fn text_report(
         };
         out.push_str("\nCustom integrals · measured independently of Signals\n");
         if let Some(i) = d.region_reference {
-            writeln!(
-                out,
-                "Reference region {} · absolute area = {calibration}",
-                i + 1
-            )
-            .unwrap();
+            if d.integral_scale().is_none() {
+                writeln!(out, "Reference region {} · normalization suspended", i + 1).unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "Reference region {} · absolute area = {calibration}",
+                    i + 1
+                )
+                .unwrap();
+            }
         } else {
             out.push_str("No reference selected · relative areas unavailable\n");
         }
-        out.push_str("Region\tFrom (ppm)\tTo (ppm)\tArea (intensity × ppm)\tRelative\n");
+        if let Some(warning) = d.integral_reference_warning() {
+            writeln!(out, "{warning}").unwrap();
+        }
+        let partial: Vec<_> = (0..d.regions.len()).map(|i| d.split_multiplet(i)).collect();
+        let notes = partial.contains(&true);
+        out.push_str("Region\tFrom (ppm)\tTo (ppm)\tArea (intensity × ppm)\tRelative");
+        if notes {
+            out.push_str("\tNote");
+        }
+        out.push('\n');
         for (i, (a, b, v)) in d.regions.iter().enumerate() {
             let value = d
                 .relative_integral(i)
                 .map_or_else(|| "—".into(), |val| format!("{val:.5}"));
-            writeln!(out, "{}\t{a:.6}\t{b:.6}\t{v:.8e}\t{value}", i + 1).unwrap();
+            write!(out, "{}\t{a:.6}\t{b:.6}\t{v:.8e}\t{value}", i + 1).unwrap();
+            if notes {
+                out.push_str(if partial[i] {
+                    "\tPartial multiplet · shared cut within one picked group"
+                } else {
+                    "\t—"
+                });
+            }
+            out.push('\n');
         }
         out.push_str("\nEndpoint comparison · signed area above a line joining the two endpoints. Sensitive to peaks and noise at the edges. Used for review only. Calibration uses the original area.\n");
         for (i, &(hi, lo, _)) in d.regions.iter().enumerate() {

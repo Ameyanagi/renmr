@@ -730,6 +730,14 @@ impl Workspace {
                                 }
                             }
                             items = items.push(pair(unit, relative));
+                            if let Some(warning) = d.integral_reference_warning() {
+                                items = items.push(sub(warning).color(WARN));
+                            }
+                            if d.split_multiplet(i) {
+                                items = items.push(
+                                    sub("Partial multiplet. Review both regions before assigning separate sites.").color(WARN),
+                                );
+                            }
                             if let Some(c) = diagnostics {
                                 let [left, right] = c.high_edges;
                                 if left || right {

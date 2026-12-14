@@ -1059,6 +1059,9 @@ impl Workspace {
                         controls = controls.push(hint(ghost(if d.custom_ranges || w<690. {"Clear"}else{"Start blank"}, Msg::Clear), "Clear only this integral list and draw custom ranges. Undo restores it."));
                     }
                     sheet = sheet.push(controls);
+                    if let Some(warning) = d.integral_reference_warning() {
+                        sheet = sheet.push(container(sub(warning).color(WARN)).padding([3, 16]));
+                    }
                     head = vec![
                         "Region",
                         "From (ppm)",
@@ -1084,7 +1087,12 @@ impl Workspace {
                                     } else {
                                         (i + 1).to_string()
                                     };
-                                    if let Some(note) = d.region_issue(i) {
+                                    if d.split_multiplet(i) {
+                                        hint(
+                                            txt(format!("{name} · partial"), 13., WARN).width(Fill),
+                                            "Partial multiplet. A shared cut divides one picked pattern. Review both regions.",
+                                        )
+                                    } else if let Some(note) = d.region_issue(i) {
                                         let why = if d.region_checks[i]
                                             .is_some_and(|c| c.high_edges.contains(&true))
                                         {

@@ -114,6 +114,16 @@ In **Assignments** the inspector repeats this evidence only if a single supporte
 
 ### Adjust integration ranges
 
+**Cutting through a multiplet.** In this synthetic ethyl acetate quartet, the split lands in a quiet valley at 4.1227 ppm. The two regions still belong to one picked pattern. Both rows say **partial** because lines of that pattern remain on either side. Add the two measured areas to recover the original total. The two halves alone cannot establish two distinct proton environments.
+
+![The quiet valley splits one observed quartet. Both rows carry the partial label.](images/area-valley.png)
+
+**When the reference changes sign.** A sloping background can make the signed area positive against zero and negative against a line joining the endpoints. The custom reference below does that. ReNMR keeps the raw area, shows dashes for ratios and withholds the calibration. **Apply to Signals** can still copy valid boundaries. It drops the unstable reference and returns to automatic ratios when another reference is available. Move the limits or choose a different reference to restore the scale. An isolated negative DEPT line with a consistent sign retains its signed ratio.
+
+![Sign-changing reference. Both the table and the bracket withhold the relative value.](images/area-withheld.png)
+
+#### Edit the limits
+
 Press **I** or open **Integrals**. For a ¹H experiment with grouped signals, the initial ranges follow **Signals**. Select the target icon on a row and supply the proton count only if you know it. With no count, 1.00 means one reference area. While linked, changing the reference or its count updates both tables. The reference stays at the chosen count by definition.
 
 **Use model count** applies a hypothesis to the reference and returns you to Signals. Reopen Integrals to see the linked scale. The report records the origin of the count, including for a custom copy. Changing the structure, replacing the fit or clearing the analysis returns model-derived counts to area ratios. Confirm the count again against the new result. Reprocessing checks that the same lines remain under a manual reference after accounting for any shift offset. A changed group or an area change above 15% from the original calibration clears the count. An independently entered count survives a change of structure. Undo restores the previous fit and measurement state.
