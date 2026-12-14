@@ -881,6 +881,7 @@ fn text_report(
             pooled_error,
             sensitive_to_singlet,
             local_residual,
+            relative_signs,
         }) = fit.methylene
         {
             writeln!(
@@ -892,6 +893,22 @@ fn text_report(
             .unwrap();
             out.push_str("Assumed ²JHH < 0 and ³JHH ≥ 0 for this pair. Magnitudes depend on these assumptions. The fit does not determine the signs.\n");
             out.push_str("For edges touching the split pair, σ sets search bounds without a quadratic penalty. Other priors are unchanged.\n");
+            use renmr::spin::RelativeSigns;
+            out.push_str(match relative_signs {
+                RelativeSigns::Sensitive => "Relative signs · a different pattern improves the local refit. Review J magnitudes.\n",
+                RelativeSigns::NoPreference => "Relative signs · no clear improvement across eight local trials. The signs remain assumptions.\n",
+                RelativeSigns::PoorProfiles => "Relative signs · excess residual in all eight trials. Check phase, overlap and line shape.\n",
+                RelativeSigns::Skipped => "Relative signs · skipped because the split or the comparison regions were insufficient.\n",
+            });
+            if sensitive_to_singlet
+                || local_residual
+                || matches!(
+                    relative_signs,
+                    RelativeSigns::PoorProfiles | RelativeSigns::Sensitive
+                )
+            {
+                out.push_str("Candidate J values only. Digits preserve the optimizer output and do not represent measurement precision.\n");
+            }
             if sensitive_to_singlet {
                 out.push_str("The two initial estimates of singlet intensity did not give consistent accepted solutions.\n");
             }

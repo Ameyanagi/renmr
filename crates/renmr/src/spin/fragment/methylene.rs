@@ -4,7 +4,9 @@ use super::{
     Fit, Grid, Hamiltonian, Patch, Prediction, ProtonAssignment, Random, Result, System, evolve,
     regions,
 };
-use crate::spin::{FitModel, Line, MethyleneReview, fit_trace, limited_resolution, validate};
+use crate::spin::{
+    FitModel, Line, MethyleneReview, RelativeSigns, fit_trace, limited_resolution, validate,
+};
 
 struct Candidate {
     prediction: Prediction,
@@ -59,11 +61,22 @@ pub(super) fn try_split(
         ));
         return Ok(None);
     }
+    let relative_signs = if sensitive || best.local_residual {
+        RelativeSigns::Skipped
+    } else {
+        check_signs(&best.fit, ppm, measured, mhz, cancelled)?
+    };
     best.fit.methylene = Some(MethyleneReview::Split {
         pooled_error: pooled.relative_error,
         sensitive_to_singlet: sensitive,
         local_residual: best.local_residual,
+        relative_signs,
     });
+    match relative_signs {
+        RelativeSigns::Sensitive => best.fit.warnings.push("A different relative J sign pattern reduces the combined CH₂ and CH residual. Review J magnitudes. Absolute signs remain ambiguous.".into()),
+        RelativeSigns::PoorProfiles => best.fit.warnings.push("All eight relative J sign trials leave excess residual. Check phase, overlap and line shape before using these couplings.".into()),
+        _ => {}
+    }
     if sensitive {
         best.fit.warnings.push("CH₂ evidence depends on the singlet subtraction. Check individual shifts and J values against independent data.".into());
     }
@@ -469,4 +482,133 @@ fn candidate(
         signature_hz: [lo, hi, jlo, jhi, gem],
         local_residual: leftover,
     }))
+}
+
+/// A relative sign trial is a diagnostic. It cannot establish any absolute sign.
+/// Use only the four edges of the already accepted CH₃–CH–CH₂ network.
+fn check_signs(
+    fit: &Fit,
+    ppm: &[f64],
+    measured: &[f64],
+    mhz: f64,
+    cancelled: &impl Fn() -> bool,
+) -> Result<RelativeSigns> {
+    use crate::spin::{Coordinate, LOCAL_WINDOW_HZ, Parameter, Trace, local_windows, loss};
+    let sys = &fit.system;
+    let width = sys.linewidth_hz;
+    let gem = &sys.couplings[3];
+    let (a, b) = (gem.a, gem.b);
+    let ax = usize::from(sys.couplings[0].a != a && sys.couplings[0].b != a);
+    let edge = &sys.couplings[ax];
+    let x = if edge.a == a { edge.b } else { edge.a };
+    let methyl = 1 - ax;
+    // Keep the joint refinement within twelve free coordinates.
+    if sys.couplings[methyl].hz <= 0. || sys.couplings[methyl].hz > 14. || sys.spins.len() > 7 {
+        return Ok(RelativeSigns::Skipped);
+    }
+    let Ok(windows) = local_windows(sys, ppm, mhz) else {
+        return Ok(RelativeSigns::Skipped);
+    };
+    let peak = measured.iter().copied().fold(0.0, f64::max);
+    // Residual MAD about zero on the original trace. Bound the noise
+    // estimate away from zero for rounded or noiseless synthetic data.
+    let mut errors: Vec<_> = fit.residual.iter().map(|y| y.abs() / peak).collect();
+    let mid = errors.len() / 2;
+    let noise = (1.4826 * *errors.select_nth_unstable_by(mid, f64::total_cmp).1).max(1e-5);
+    let mut bands = [vec![], vec![], vec![]];
+    for i in windows.iter().cloned().flatten() {
+        let near = |k: usize| (ppm[i] - sys.spins[k].ppm).abs() * mhz;
+        let band = if near(x) <= LOCAL_WINDOW_HZ {
+            1
+        } else if near(a).min(near(b)) <= LOCAL_WINDOW_HZ
+            && !sys
+                .spins
+                .iter()
+                .enumerate()
+                .any(|(k, _)| k != a && k != b && k != x && near(k) < 2. * width)
+        {
+            0
+        } else {
+            2
+        };
+        bands[band].push(i);
+    }
+    if bands.iter().any(|band| band.len() < 8) {
+        return Ok(RelativeSigns::Skipped);
+    }
+    let data: Vec<_> = measured.iter().map(|y| y / peak).collect();
+    let blank = windows
+        .iter()
+        .cloned()
+        .flatten()
+        .map(|i| loss(data[i]))
+        .sum();
+    let mut trace = Trace {
+        prior: sys,
+        coordinates: vec![],
+        quantum: Hamiltonian::new(sys, true)?,
+        mhz,
+        grid: Grid::new(ppm, mhz)?,
+        windows,
+        data,
+        blank,
+        peaks: vec![],
+        model: vec![0.; ppm.len()],
+        evaluations: 0,
+    };
+    // Fix the methyl edge positive. Reversing all four signs gives the same
+    // absorption spectrum. Every relative pattern, including the original,
+    // gets the same free parameters, bounds, samples, and local starting point.
+    let mut profile = [[0.; 3]; 8];
+    for (mask, errors) in profile.iter_mut().enumerate() {
+        let mut trial = sys.clone();
+        let mut coord = |parameter, center, radius| {
+            trace.coordinates.push(Coordinate {
+                parameter,
+                center,
+                radius,
+                penalty: 0.,
+            })
+        };
+        for (i, s) in sys.spins.iter().enumerate() {
+            coord(Parameter::Shift(i), s.ppm, 2. * width / mhz);
+        }
+        for (bit, k) in [ax, 2, 3, methyl].into_iter().enumerate() {
+            let factor = if mask & (1 << bit) == 0 { 1. } else { -1. };
+            trial.couplings[k].hz *= factor;
+            let (center, radius) = if k == 3 { (-11.5, 6.5) } else { (7., 7.) };
+            coord(Parameter::Coupling(k), factor * center, radius);
+        }
+        coord(Parameter::Width, width.ln(), 2_f64.ln());
+        for _ in 0..2 {
+            if trace.polish(&mut trial, cancelled)?.is_none() {
+                break;
+            }
+        }
+        let (_, scale) = trace.evaluate(&trial)?;
+        trace.coordinates.clear();
+        *errors = bands.each_ref().map(|band| {
+            band.iter()
+                .map(|&i| ((trace.data[i] - scale * trace.model[i]) / noise).powi(2))
+                .sum::<f64>()
+                / band.len() as f64
+        });
+    }
+    // Relative signs may change the AB pattern far more than the X pattern.
+    // Give the two regions equal weight. Require at least one third less
+    // combined squared error, a drop greater than the noise variance, and
+    // residual RMS within 1.5 noise SD in each region, including controls.
+    // These are review cutoffs, not a significance test.
+    let base = profile[0][0] + profile[0][1];
+    let plausible = |errors: &[f64; 3]| errors.iter().all(|&v| v <= 1.5_f64.powi(2));
+    if profile[1..].iter().any(|alt| {
+        let combined = alt[0] + alt[1];
+        plausible(alt) && 1.5 * combined < base && base - combined > 1.
+    }) {
+        Ok(RelativeSigns::Sensitive)
+    } else if profile.iter().any(plausible) {
+        Ok(RelativeSigns::NoPreference)
+    } else {
+        Ok(RelativeSigns::PoorProfiles)
+    }
 }

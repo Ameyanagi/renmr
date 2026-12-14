@@ -229,7 +229,7 @@ impl Workspace {
                                     ),
                                 ));
                             if let Some(review) = a.fit.methylene {
-                                use renmr::spin::MethyleneReview;
+                                use renmr::spin::{MethyleneReview, RelativeSigns};
                                 let (note, color) = match review {
                                     MethyleneReview::Unresolved => {
                                         ("CH₂ pooled · check residuals before using J", WARN)
@@ -242,6 +242,14 @@ impl Workspace {
                                         sensitive_to_singlet: true,
                                         ..
                                     } => ("CH₂ split depends on the singlet estimate", WARN),
+                                    MethyleneReview::Split {
+                                        relative_signs: RelativeSigns::Sensitive,
+                                        ..
+                                    } => ("CH₂ · other J signs fit better", WARN),
+                                    MethyleneReview::Split {
+                                        relative_signs: RelativeSigns::PoorProfiles,
+                                        ..
+                                    } => ("CH₂ · check phase and overlap before J", WARN),
                                     MethyleneReview::Split { .. } => {
                                         ("CH₂ split · assumes ²J < 0 and ³J ≥ 0", MUTED)
                                     }

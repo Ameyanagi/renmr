@@ -64,6 +64,20 @@ pub struct Line {
     pub spin: usize,
 }
 
+/// Diagnostic on locally refitted relative signs of a CH₃–CH–CH₂ pattern.
+/// The accepted model and its assumptions are left intact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelativeSigns {
+    /// The initial split or one of the comparison regions was insufficient.
+    Skipped,
+    /// No tested alternative passed both the improvement and residual checks.
+    NoPreference,
+    /// Every sign pattern had excess residual in at least one region.
+    PoorProfiles,
+    /// An alternative fitted the data substantially better.
+    Sensitive,
+}
+
 /// Evidence from testing a saturated CH₃–CH–CH₂ pattern against its pooled fit.
 #[derive(Clone, Copy, Debug)]
 pub enum MethyleneReview {
@@ -74,6 +88,7 @@ pub enum MethyleneReview {
         pooled_error: f64,
         sensitive_to_singlet: bool,
         local_residual: bool,
+        relative_signs: RelativeSigns,
     },
 }
 
