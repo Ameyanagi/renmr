@@ -91,9 +91,89 @@ impl Document {
     pub(super) fn regroup(&mut self) {
         let lines = self.picks.lines();
         self.peaks = lines.iter().map(|p| p.ppm).collect();
+        self.adjusted_signals = false;
         self.groups = spin::multiplets_from_peaks(&self.spectrum, &lines);
     }
+
+    /// One range per signal, with the same picked lines on the same sides
+    /// of its boundaries. Refuse empty ranges, cropped limbs and merged groups.
+    pub(crate) fn matching_ranges(&self) -> Option<Vec<usize>> {
+        if !self.custom_ranges || self.groups.is_empty() || self.regions.len() != self.groups.len()
+        {
+            return None;
+        }
+        let mut used = vec![false; self.groups.len()];
+        self.groups
+            .iter()
+            .map(|g| {
+                let i = self.region_at(g.ppm)?;
+                let (hi, lo, area) = self.regions[i];
+                let [a, b] = g.interval_ppm;
+                if used[i]
+                    || area <= 0.
+                    || self
+                        .peaks
+                        .iter()
+                        .any(|p| (lo..=hi).contains(p) != (a..=b).contains(p))
+                {
+                    return None;
+                }
+                used[i] = true;
+                Some(i)
+            })
+            .collect()
+    }
+
+    /// A range midpoint is not a measured shift. Carry a selection into
+    /// another view only if the target is unique and actually inside the range.
+    pub(super) fn range_target(&self, at: f64, target: Sheet) -> Option<f64> {
+        let (hi, lo, _) = self.regions[self.region_at(at)?];
+        let mut values = self
+            .groups
+            .iter()
+            .filter(|_| target == Sheet::Signals)
+            .map(|g| g.ppm)
+            .chain(
+                self.peaks
+                    .iter()
+                    .copied()
+                    .filter(|_| target == Sheet::Peaks),
+            )
+            .filter(|ppm| (lo..=hi).contains(ppm));
+        let first = values.next()?;
+        values.next().is_none().then_some(first)
+    }
+
+    fn load_signal_ranges(&mut self) {
+        self.custom_ranges = false;
+        self.regions = self
+            .groups
+            .iter()
+            .map(|g| (g.interval_ppm[1], g.interval_ppm[0], g.area))
+            .collect();
+        self.region_reference = self
+            .area_group()
+            .and_then(|g| self.groups.iter().position(|other| g.ppm == other.ppm))
+            .unwrap_or(0);
+        self.integral_units = self.area_calibrated().then_some(self.area_units);
+    }
+
+    pub fn integral_scale(&self) -> Option<f64> {
+        let reference = self.regions.get(self.region_reference)?.2.abs();
+        (reference > 0.).then(|| self.integral_units.unwrap_or(1) as f64 / reference)
+    }
+
+    pub fn relative_integral(&self, i: usize) -> Option<f64> {
+        Some(self.regions.get(i)?.2 * self.integral_scale()?)
+    }
+
+    pub(crate) fn region_at(&self, ppm: f64) -> Option<usize> {
+        self.regions
+            .iter()
+            .position(|&(hi, lo, _)| (lo..=hi).contains(&ppm))
+    }
 }
+
 impl Workspace {
     pub(super) fn keep_ripple(&mut self, index: usize) {
         let d = &self.docs[self.active];
@@ -151,8 +231,24 @@ impl Workspace {
             }
             self.sheet = if tool == Tool::Pick {
                 self.hide_labels = false;
+                self.selected = self
+                    .selected
+                    .filter(|p| self.docs[self.active].peaks.contains(p));
+                self.atom = self
+                    .selected
+                    .and_then(|p| self.linked_site(&self.docs[self.active], p, None));
                 Sheet::Peaks
             } else {
+                let d = &mut self.docs[self.active];
+                if !d.custom_ranges {
+                    d.load_signal_ranges();
+                }
+                self.selected = self
+                    .selected
+                    .and_then(|p| d.region_at(p))
+                    .or_else(|| (!d.regions.is_empty()).then_some(d.region_reference))
+                    .map(|i| (d.regions[i].0 + d.regions[i].1) * 0.5);
+                self.atom = None;
                 Sheet::Integrals
             };
             self.sheet_hidden = false;
@@ -266,6 +362,9 @@ impl Workspace {
         };
         self.checkpoint();
         let d = &mut self.docs[self.active];
+        if d.adjusted_signals {
+            self.status.push_str(" · peak edit reset signal bounds");
+        }
         d.picks = picks;
         d.regroup();
         if let Some(g) = reference {
@@ -285,6 +384,248 @@ impl Workspace {
         self.selected = selected;
         self.hover = None;
         self.atom = selected.and_then(|p| self.linked_site(&self.docs[self.active], p, None));
+        self.cache.clear();
+        self.reveal_row()
+    }
+
+    pub(super) fn edit_regions(&mut self, msg: Msg) -> Task<Msg> {
+        let d = &self.docs[self.active];
+        if d.spectrum.axes.len() != 1 {
+            return Task::none();
+        }
+        if matches!(msg, Msg::ApplySignalRanges) {
+            let Some(indices) = d.matching_ranges() else {
+                self.status = "Each signal needs one range with all its original lines.".into();
+                return Task::none();
+            };
+            self.checkpoint();
+            let d = &mut self.docs[self.active];
+            for (g, i) in d.groups.iter_mut().zip(indices) {
+                let (hi, lo, area) = d.regions[i];
+                g.interval_ppm = [lo, hi];
+                g.area = area;
+                if i == d.region_reference {
+                    if d.area_reference != Some(g.ppm) || d.integral_units != Some(d.area_units) {
+                        d.area_basis = if d.integral_units.is_some() {
+                            super::AreaBasis::Manual
+                        } else {
+                            super::AreaBasis::Ratio
+                        };
+                    }
+                    d.area_reference = Some(g.ppm);
+                    d.area_units = d.integral_units.unwrap_or(1);
+                }
+            }
+            d.adjusted_signals = true;
+            d.load_signal_ranges();
+            self.sheet = Sheet::Signals;
+            self.tool = Tool::Zoom;
+            self.selected = self
+                .selected
+                .and_then(|v| d.range_target(v, Sheet::Signals));
+            self.atom = self
+                .selected
+                .and_then(|v| self.linked_site(&self.docs[self.active], v, None));
+            self.hover = None;
+            self.status =
+                "Updated Signals with edited ranges and calibration · Undo restores both".into();
+            self.cache.clear();
+            return self.reveal_row();
+        }
+        if matches!(msg, Msg::AutoIntegrals) {
+            if d.groups.is_empty()
+                || !d.custom_ranges && !d.adjusted_signals && self.sheet == Sheet::Integrals
+            {
+                return Task::none();
+            }
+            self.checkpoint();
+            let d = &mut self.docs[self.active];
+            let recompute = d.adjusted_signals && !d.custom_ranges;
+            if recompute {
+                d.regroup();
+                d.reset_area();
+            }
+            d.load_signal_ranges();
+            let (hi, lo, _) = d.regions[d.region_reference];
+            self.selected = Some((hi + lo) * 0.5);
+            self.atom = None;
+            self.hover = None;
+            self.sheet = Sheet::Integrals;
+            self.tool = Tool::Integrate;
+            self.sheet_hidden = false;
+            self.status = if recompute {
+                "Automatic ranges and area ratios restored"
+            } else {
+                "Linked to Signals · Undo restores custom ranges"
+            }
+            .into();
+            self.cache.clear();
+            return self.reveal_row();
+        }
+        let custom = d.custom_ranges || !matches!(msg, Msg::Units(_) | Msg::RegionReference(_));
+        let mut regions = d.regions.clone();
+        let mut reference = d.region_reference;
+        let mut units = d.integral_units;
+        let mut focus = None;
+        let axis = &d.spectrum.axes[0];
+        let interval = |hi, lo| (hi, lo, process::integrate(&d.spectrum, hi, lo));
+        self.status = match msg {
+            Msg::Plot(action @ (Action::Integrate(a, b) | Action::Resize(_, a, b))) => {
+                let (hi, lo) = (
+                    a.max(b).min(axis.ppm(0)),
+                    a.min(b).max(axis.ppm(axis.points - 1)),
+                );
+                if hi - lo < axis.step_ppm() {
+                    self.status = "Drag over at least one digital interval.".into();
+                    return Task::none();
+                }
+                let index = match action {
+                    Action::Resize(i, ..) if i < regions.len() => i,
+                    Action::Integrate(..) => regions.len(),
+                    _ => return Task::none(),
+                };
+                // Splitting creates an exactly shared boundary. Move that
+                // boundary on both sides so no area vanishes or counts twice.
+                if let Some(&(old_hi, old_lo, _)) = regions.get(index) {
+                    for (i, neighbor) in regions.iter_mut().enumerate() {
+                        if i == index {
+                            continue;
+                        }
+                        if neighbor.1 == old_hi && hi != old_hi {
+                            *neighbor = interval(neighbor.0, hi);
+                        } else if neighbor.0 == old_lo && lo != old_lo {
+                            *neighbor = interval(lo, neighbor.1);
+                        }
+                    }
+                }
+                if regions.iter().enumerate().any(|(i, &(a, b, _))| {
+                    i != index && (a - b < axis.step_ppm() || hi > b && lo < a)
+                }) {
+                    self.status =
+                        "Ranges would overlap. Drag an edge or Shift-click inside to split.".into();
+                    return Task::none();
+                }
+                let r = interval(hi, lo);
+                if index == regions.len() {
+                    regions.push(r);
+                } else if regions[index] == r {
+                    return Task::none();
+                } else {
+                    regions[index] = r;
+                }
+                focus = Some(index);
+                let (new_hi, new_lo, new_area) = regions[reference];
+                if new_area == 0. {
+                    units = None;
+                    "Zero reference area. Choose a different reference.".into()
+                } else if units.is_some()
+                    && let Some(&(old_hi, old_lo, old_area)) = d.regions.get(reference)
+                    && (d
+                        .peaks
+                        .iter()
+                        .any(|p| (old_lo..=old_hi).contains(p) != (new_lo..=new_hi).contains(p))
+                        || (old_area - new_area).abs() > 0.15 * old_area.abs())
+                {
+                    units = None;
+                    "Reference changed · confirm its count again. Showing area ratios.".into()
+                } else {
+                    format!(
+                        "Region {} · {hi:.4}–{lo:.4} ppm · {:.2} Hz",
+                        index + 1,
+                        (hi - lo) * axis.frequency_mhz
+                    )
+                }
+            }
+            Msg::Plot(Action::Split(ppm)) => {
+                let Some(i) = d.region_at(ppm) else {
+                    self.status = "Click inside an integral to split it.".into();
+                    return Task::none();
+                };
+                let (a, b, _) = regions[i];
+                if (a - ppm).min(ppm - b) < axis.step_ppm() {
+                    self.status = "Split inside a region, away from its edges.".into();
+                    return Task::none();
+                }
+                regions[i] = interval(a, ppm);
+                regions.insert(i + 1, interval(ppm, b));
+                focus = Some(i);
+                if i == reference {
+                    units = None;
+                    "Reference split · set a new count if known".into()
+                } else {
+                    if i < reference {
+                        reference += 1;
+                    }
+                    format!("Split at {ppm:.4} ppm")
+                }
+            }
+            Msg::RemoveRegion(i) if i < regions.len() => {
+                regions.remove(i);
+                if i == reference {
+                    reference = 0;
+                    units = None;
+                    "Reference removed · back to area ratios".into()
+                } else {
+                    if i < reference {
+                        reference -= 1;
+                    }
+                    "Region removed · Undo restores it".into()
+                }
+            }
+            Msg::RegionReference(i)
+                if i < regions.len()
+                    && i != reference
+                    && regions[i].2 != 0.
+                    && (custom || regions[i].2 > 0.) =>
+            {
+                reference = i;
+                units = None;
+                focus = Some(i);
+                format!(
+                    "Region {} is the new reference · set its count if known",
+                    i + 1
+                )
+            }
+            Msg::Units(n) if !regions.is_empty() && regions[reference].2 != 0. => {
+                let choice = (n > 0).then_some(n);
+                if choice == units {
+                    return Task::none();
+                }
+                units = choice;
+                focus = Some(reference);
+                String::new()
+            }
+            Msg::Clear if !regions.is_empty() => {
+                regions.clear();
+                reference = 0;
+                units = None;
+                "Draw custom ranges · Undo restores the previous set".into()
+            }
+            _ => return Task::none(),
+        };
+        self.checkpoint();
+        let d = &mut self.docs[self.active];
+        d.custom_ranges = custom;
+        if !custom {
+            d.area_reference = Some(d.groups[reference].ppm);
+            d.area_units = units.unwrap_or(1);
+            d.area_basis = if units.is_some() {
+                super::AreaBasis::Manual
+            } else {
+                super::AreaBasis::Ratio
+            };
+        }
+        if self.tool == Tool::Split || regions.is_empty() {
+            self.tool = Tool::Integrate;
+        }
+        d.regions = regions;
+        d.region_reference = reference;
+        d.integral_units = units;
+        self.selected = focus.map(|i| (d.regions[i].0 + d.regions[i].1) * 0.5);
+        self.atom = None;
+        self.hover = None;
+        self.sheet = Sheet::Integrals;
+        self.sheet_hidden = false;
         self.cache.clear();
         self.reveal_row()
     }

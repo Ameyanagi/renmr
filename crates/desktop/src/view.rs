@@ -606,7 +606,11 @@ impl Workspace {
                 peaks: if self.hide_labels { &[] } else { &d.peaks },
                 auto_cutoff: d.picks.threshold,
                 peak_percent: d.picks.percent,
-                regions: &d.regions,
+                regions: if self.sheet == Sheet::Integrals {
+                    &d.regions
+                } else {
+                    &[]
+                },
                 integral_scale: d.integral_scale(),
                 selected: self.focus(),
                 pivot: phase_mode.then_some(self.phase_pivot.unwrap_or(s.axes[0].center_ppm)),
@@ -659,8 +663,10 @@ impl Workspace {
             }
             let mode = if self.tool == Tool::Pick {
                 "Click a peak   ·   Drag at a threshold   ·   Delete removes   ·   Esc to finish"
+            } else if self.tool == Tool::Split {
+                "Click inside an integral to divide its area   ·   Esc to cancel"
             } else if self.tool == Tool::Integrate {
-                "Drag across a signal   ·   Esc to finish"
+                "Drag a range or its edge   ·   Shift-click to split   ·   Delete removes   ·   Esc to finish"
             } else if self.tool == Tool::Pan {
                 "Drag to pan   ·   Esc to zoom"
             } else if phase_mode {
@@ -883,7 +889,7 @@ impl Workspace {
                 "Click an apex or drag a threshold across peaks   P or K",
             ));
         }
-        if one && (d.spectrum.axes[0].nucleus != "13C" || self.tool == Tool::Integrate) {
+        if one && (d.spectrum.axes[0].nucleus != "13C" || self.sheet == Sheet::Integrals) {
             r = r.push(hint(
                 tool(
                     Icon::Integral,

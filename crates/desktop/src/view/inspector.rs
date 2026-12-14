@@ -467,6 +467,75 @@ impl Workspace {
                             items = items
                                 .push(sub("Choose a possible ripple to inspect the local trace."));
                         }
+                    } else if self.sheet == Sheet::Integrals {
+                        if let Some(i) = self.focus().and_then(|p| d.region_at(p)) {
+                            let (hi, lo, area) = d.regions[i];
+                            let center = (hi + lo) * 0.5;
+                            let axis = &d.spectrum.axes[0];
+                            let lens: Element<'_, ()> = canvas(Lens {
+                                data: &d.spectrum,
+                                center,
+                                highlight: Some([hi, lo]),
+                                span_hz: ((hi - lo) * 1.16).max(4. * axis.step_ppm())
+                                    * axis.frequency_mhz,
+                                simulation: None,
+                                satellites: None,
+                                residual: None,
+                                j: None,
+                                mini: false,
+                            })
+                            .width(Fill)
+                            .height((height * 0.18).clamp(111., 166.))
+                            .into();
+                            let unit = match (d.integral_units, axis.nucleus.as_str()) {
+                                (None, _) => "Area ratio",
+                                (Some(_), "1H") => "Relative H",
+                                _ => "Relative area",
+                            };
+                            let relative = d.relative_integral(i).map_or_else(
+                                || "—".into(),
+                                |value| crate::work::area_number(value, 3),
+                            );
+                            items = items
+                                .push(
+                                    row![
+                                        title("Integral region"),
+                                        num(format!("{}", i + 1)),
+                                        gap(),
+                                        tool(Icon::Focus, "Zoom", Msg::Inspect(center), false)
+                                    ]
+                                    .spacing(6)
+                                    .align_y(Center),
+                                )
+                                .push(txt(format!("{hi:.4} – {lo:.4} ppm"), 17., INK).font(MED))
+                                .push(lens.map(move |_| Msg::Inspect(center)))
+                                .push(pair(unit, relative))
+                                .push(pair("Area · a.u. × ppm", format!("{area:.4e}")));
+                            let mut inside =
+                                d.peaks.iter().copied().filter(|p| (lo..=hi).contains(p));
+                            if let Some(p) = inside.next() {
+                                let more = inside.count();
+                                if more == 0 {
+                                    items = items.push(pair("Picked line", format!("{p:.5} ppm")));
+                                } else {
+                                    items =
+                                        items.push(pair("Picked lines", (more + 1).to_string()));
+                                }
+                            } else {
+                                items = items.push(sub("No picked lines in this range."));
+                            }
+                        } else {
+                            items=items.push(sub("Select a region in the table or drag across the spectrum to measure an area."));
+                        }
+                        if d.custom_ranges && !d.groups.is_empty() && !d.regions.is_empty() {
+                            if d.matching_ranges().is_some() {
+                                items = items
+                                    .push(hint(tool(Icon::Right,"Use these areas in Signals",Msg::ApplySignalRanges,false),
+                                    "Update all signal boundaries and counts. Peak positions and the fit stay unchanged."));
+                            } else {
+                                items = items.push(sub("Separate from Signals. Linking requires one positive area per signal with its original peaks."));
+                            }
+                        }
                     } else if let Some(p) = self.focus() {
                         let line = self.sheet == Sheet::Peaks && d.peaks.contains(&p);
                         let group = if line {
@@ -1025,7 +1094,11 @@ impl Workspace {
                     .width(Fill),
             );
             let mut actions = column![].spacing(8);
-            if changed && (d.analysis.is_some() || d.mixture.is_some() || !d.regions.is_empty()) {
+            if changed
+                && (d.analysis.is_some()
+                    || d.mixture.is_some()
+                    || d.custom_ranges && !d.regions.is_empty())
+            {
                 actions = actions.push(sub(
                     "Reprocessing clears the fit and integrals. Undo restores them.",
                 ));

@@ -47,6 +47,7 @@ pub enum Tool {
     Pan,
     Pick,
     Integrate,
+    Split,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +61,8 @@ pub enum Action {
     /// Click takes one apex. A drag sets a signed threshold in trace units.
     Pick(f64, f64, Option<f64>),
     Integrate(f64, f64),
+    Resize(usize, f64, f64),
+    Split(f64),
 }
 
 pub struct Plot<'a> {
@@ -78,7 +81,7 @@ pub struct Plot<'a> {
     pub cross: &'a [Peak2D],
     pub groups: &'a [Multiplet],
     pub assignments: Vec<(f64, String)>,
-    pub integral_scale: f64,
+    pub integral_scale: Option<f64>,
     pub regions: &'a [(f64, f64, f64)],
     pub selected: Option<f64>,
     pub pivot: Option<f64>,
@@ -127,6 +130,8 @@ impl PhaseDrag {
 pub struct State {
     phase_drag: Option<PhaseDrag>,
     threshold: Option<f64>,
+    // Region and opposite fixed edge in ppm.
+    edge: Option<(usize, f64)>,
     drag: Option<(mouse::Button, Point, View)>,
     last_click: Option<(Point, Instant)>,
     hovered: Option<f64>,
@@ -308,6 +313,28 @@ impl Plot<'_> {
     }
 }
 
+impl Plot<'_> {
+    fn edge_at(&self, x: Scale<'_>, pixel: f32) -> Option<(usize, f64)> {
+        if self.tool != Tool::Integrate {
+            return None;
+        }
+        self.regions
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &(a, b, _))| [(i, a, b), (i, b, a)])
+            .filter_map(|(i, edge, other)| {
+                let px = x.at_ppm(edge);
+                let dx = (px - pixel).abs();
+                let active = self
+                    .selected
+                    .is_some_and(|p| (edge.min(other)..=edge.max(other)).contains(&p));
+                (dx <= 5. && (x.origin..=x.origin + x.length).contains(&px))
+                    .then_some((dx, !active, i, other))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .map(|(_, _, i, other)| (i, other))
+    }
+}
 impl canvas::Program<Action> for Plot<'_> {
     type State = State;
 
@@ -354,6 +381,7 @@ impl canvas::Program<Action> for Plot<'_> {
                 ..
             }) if state.drag.is_some() => {
                 state.drag = None;
+                state.edge = None;
                 state.threshold = None;
                 state.phase_drag = None;
                 return Some(canvas::Action::request_redraw().and_capture());
@@ -361,6 +389,7 @@ impl canvas::Program<Action> for Plot<'_> {
             Event::Mouse(ButtonPressed(button @ (Left | Right | Middle))) => {
                 let origin = inside?;
                 state.drag = Some((button, origin, view));
+                state.edge = self.edge_at(shift, origin.x);
                 state.threshold =
                     (self.tool == Tool::Pick && button == Left && y.is_none()).then(|| {
                         let g = self.geometry(shift, area);
@@ -418,9 +447,31 @@ impl canvas::Program<Action> for Plot<'_> {
                     } else {
                         Action::Pick(shift.ppm(start.x), shift.ppm(end.x), state.threshold.take())
                     }
-                } else if self.tool == Tool::Integrate && y.is_none() && dx >= 3. {
+                } else if self.tool == Tool::Split && y.is_none() {
                     state.last_click = None;
-                    Action::Integrate(shift.ppm(start.x.min(end.x)), shift.ppm(start.x.max(end.x)))
+                    Action::Split(shift.ppm(end.x))
+                } else if self.tool == Tool::Integrate && y.is_none() {
+                    state.last_click = None;
+                    let ppm = shift.ppm(end.x);
+                    if dx < 3. {
+                        if state.shift {
+                            Action::Split(ppm)
+                        } else {
+                            let mid = self
+                                .regions
+                                .iter()
+                                .find(|&&(hi, lo, _)| (lo..=hi).contains(&ppm))
+                                .map_or(ppm, |&(a, b, _)| (a + b) * 0.5);
+                            Action::Select(mid)
+                        }
+                    } else if let Some((i, fixed)) = state.edge.take() {
+                        Action::Resize(i, fixed.max(ppm), fixed.min(ppm))
+                    } else {
+                        Action::Integrate(
+                            shift.ppm(start.x.min(end.x)),
+                            shift.ppm(start.x.max(end.x)),
+                        )
+                    }
                 } else if dx < 5. && (y.is_none() || dy < 5.) {
                     if state.shift && self.pivot.is_some() && area.contains(end) {
                         let ppm = shift
@@ -577,6 +628,20 @@ impl canvas::Program<Action> for Plot<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
+        if self.tool == Tool::Split && cursor.is_over(bounds) {
+            return mouse::Interaction::Crosshair;
+        }
+        if self.tool == Tool::Integrate
+            && let Some(p) = cursor.position_in(bounds)
+        {
+            let area = self.area(bounds.size());
+            let x = Scale::new(&self.data.axes[0], self.view.x, area.x, area.width);
+            if (state.drag.is_some() && state.edge.is_some())
+                || (area.contains(p) && self.edge_at(x, p.x).is_some())
+            {
+                return mouse::Interaction::ResizingHorizontally;
+            }
+        }
         if state.phase_drag.is_some_and(|drag| drag.vertical) {
             return mouse::Interaction::ResizingVertically;
         }
@@ -648,7 +713,11 @@ impl canvas::Program<Action> for Plot<'_> {
                     );
                 }
             }
-            if let Some(ppm) = self.selected {
+            // A range midpoint is only an internal row key. Highlight the
+            // complete interval without placing a chemical shift marker there.
+            if let Some(ppm) = self.selected
+                && self.regions.is_empty()
+            {
                 let px = x.at_ppm(ppm);
                 if (area.x..=right).contains(&px) {
                     if y.is_none() {
@@ -915,7 +984,13 @@ impl canvas::Program<Action> for Plot<'_> {
             let drag_y = y.is_some() && (p.y - start.y).abs() >= 5.;
             let drag_x =
                 (p.x - start.x).abs() >= if self.tool == Tool::Integrate { 3. } else { 5. };
-            let origin = start;
+            let origin = if self.tool == Tool::Integrate
+                && let Some((_, fixed)) = state.edge
+            {
+                Point::new(x.at_ppm(fixed).clamp(area.x, right), start.y)
+            } else {
+                start
+            };
             if drag_x || drag_y {
                 let rect = Rectangle {
                     x: if drag_x { origin.x.min(p.x) } else { area.x },
@@ -1002,7 +1077,7 @@ impl canvas::Program<Action> for Plot<'_> {
         {
             let hz = (x.ppm(p.x) - x.ppm(start.x)).abs() * x.axis.frequency_mhz;
             if self.tool == Tool::Integrate {
-                let edge = x.ppm(start.x);
+                let edge = state.edge.map_or(x.ppm(start.x), |(_, edge)| edge);
                 let other = x.ppm(p.x);
                 let sum = process::integrate(self.data, edge, other);
                 label(
@@ -1275,6 +1350,14 @@ impl<'a> Plot<'a> {
                 if px < area.x || px > right {
                     continue;
                 }
+                if self.tool == Tool::Integrate {
+                    line(frame, px, area.y, px, end, INTEGRAL.scale_alpha(0.34));
+                    frame.fill_rectangle(
+                        Point::new(px - 2., end - 7.),
+                        Size::new(4., 12.),
+                        INTEGRAL,
+                    );
+                }
                 line(frame, px, end, px, end + 6., INTEGRAL);
             }
             line(frame, l, end + 6., r, end + 6., INTEGRAL);
@@ -1302,7 +1385,10 @@ impl<'a> Plot<'a> {
         let anchors: Vec<_> = regions.iter().map(|r| r.1).collect();
         regions.sort_by_key(|r| !r.0);
         for (_, px, area_value) in regions {
-            let value = format!("{:.2}", area_value * self.integral_scale);
+            let value = self.integral_scale.map_or_else(
+                || "—".into(),
+                |scale| crate::work::area_number(area_value * scale, 2),
+            );
             let half = 2. + 3.7 * value.chars().count() as f32;
             let cx = label_center(px, half, frame.width(), &anchors);
             let Some(rect) = label_row(
@@ -1854,7 +1940,7 @@ mod tests {
             peak_percent: 1.,
             secondary_start: usize::MAX,
             cross: &[],
-            integral_scale: 1.,
+            integral_scale: Some(1.),
             regions: &[],
             selected: None,
             pivot: None,

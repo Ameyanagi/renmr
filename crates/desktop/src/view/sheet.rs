@@ -98,7 +98,14 @@ impl Workspace {
                 || self.sheet == Integrals
                 || !d.regions.is_empty()
             {
-                tab(Integrals, "Integrals");
+                tab(
+                    Integrals,
+                    if d.custom_ranges && !d.regions.is_empty() {
+                        "Integrals · custom"
+                    } else {
+                        "Integrals"
+                    },
+                );
             }
             if model.is_some() {
                 tab(
@@ -181,6 +188,7 @@ impl Workspace {
             }
         } else if !self.sheet_hidden && w > if fitted.is_some() { 880. } else { 780. } {
             tabs = tabs.push(sub(match self.sheet {
+                Signals if d.adjusted_signals => "Edited area bounds".into(),
                 Signals | Peaks => format!(
                     "{} {} · {}",
                     d.peaks.len(),
@@ -201,7 +209,13 @@ impl Workspace {
                 Simulation if fitted.is_some() => "Quantum fit · last result".into(),
                 Simulation if model.is_some() => "Quantum fit · starting estimates".into(),
                 Simulation => String::new(),
-                Integrals => "Relative to region 1".into(),
+                Integrals if d.regions.is_empty() => "Drag across a signal to measure it".into(),
+                Integrals if !d.custom_ranges && d.adjusted_signals => {
+                    "Edited · linked to Signals".into()
+                }
+                Integrals if !d.custom_ranges => "Linked to Signals".into(),
+                Integrals if d.groups.is_empty() => "Custom ranges".into(),
+                Integrals => "Custom · Signals unchanged".into(),
             }));
         }
         tabs = tabs.push(hint(
@@ -326,9 +340,31 @@ impl Workspace {
                         "Remove this peak",
                     ));
                 }
+                if self.sheet == Integrals
+                    && let Some(i) = d.region_at(p)
+                {
+                    controls = controls
+                        .push(hint(
+                            tool(
+                                Icon::Target,
+                                "",
+                                Msg::RegionReference(i),
+                                i == d.region_reference,
+                            ),
+                            "Set this region as the area reference",
+                        ))
+                        .push(hint(
+                            tool(Icon::Remove, "", Msg::RemoveRegion(i), false),
+                            "Remove this integral",
+                        ));
+                }
                 controls = controls.push(hint(
                     tool(Icon::Focus, "", Msg::Inspect(p), false),
-                    "Zoom to signal",
+                    if self.sheet == Integrals {
+                        "Zoom to integral"
+                    } else {
+                        "Zoom to signal"
+                    },
                 ));
                 rows.push(
                     mouse_area(controls)
@@ -588,11 +624,10 @@ impl Workspace {
                             .push(cell(
                                 g.j_hz.map_or_else(|| "–".into(), |j| format!("{j:.2}")),
                             ))
-                            .push(cell(
-                                reading
-                                    .value
-                                    .map_or_else(|| "—".into(), |v| format!("{v:.2}")),
-                            ));
+                            .push(cell(reading.value.map_or_else(
+                                || "—".into(),
+                                |v| crate::work::area_number(v, 2),
+                            )));
                         if fitted.is_some() {
                             let count = reading
                                 .model_h
@@ -811,38 +846,113 @@ impl Workspace {
                 }
                 Integrals => {
                     waveform = false;
-                    head = vec!["Region", "From (ppm)", "To (ppm)", "Relative area"];
+                    let proton = d.spectrum.axes[0].nucleus == "1H";
+                    let unit = if proton { " H" } else { "" };
+                    let mut controls = row![].align_y(Center).spacing(4).padding([0, 12]);
+                    if d.regions.is_empty() {
+                        controls = controls.push(tool(
+                            Icon::Integral,
+                            "Drag to integrate",
+                            Msg::Integration,
+                            self.tool == Tool::Integrate,
+                        ));
+                    } else {
+                        let label = if !d.custom_ranges && w > 915. {
+                            format!("Ref {} ppm", shift(d.groups[d.region_reference].ppm))
+                        } else {
+                            format!("Ref #{}", d.region_reference + 1)
+                        };
+                        controls = controls.push(sub(label));
+                        for n in [1, 2, 3, 4, 6, 9] {
+                            if n > 3 && w < 845. {
+                                continue;
+                            }
+                            controls = controls.push(
+                                button(txt(format!("{n}{unit}"), 13., BLUE).font(MED))
+                                    .padding([5, 6])
+                                    .style(flat(d.integral_units == Some(n)))
+                                    .on_press(Msg::Units(n)),
+                            );
+                        }
+                        if let Some(n) = d.integral_units {
+                            controls = controls
+                                .push(tool(
+                                    Icon::Minus,
+                                    "",
+                                    Msg::Units(n.saturating_sub(1)),
+                                    false,
+                                ))
+                                .push(num(format!("{n}{unit}")))
+                                .push(tool(Icon::Plus, "", Msg::Units(n.saturating_add(1)), false))
+                                .push(auto_icon(
+                                    Msg::Units(0),
+                                    false,
+                                    "Clear calibration and show area ratios",
+                                ));
+                        }
+                    }
+                    controls = controls.push(gap());
+                    if !d.regions.is_empty() {
+                        controls = controls.push(hint(button(txt(if self.tool == Tool::Split {"Click to split"} else {"Split"},13.,BLUE).font(MED))
+                            .padding([5,8]).style(flat(self.tool==Tool::Split)).on_press(Msg::SplitIntegral),
+                            "Click inside a region to divide it. Shortcut · Shift-click while integrating."));
+                    }
+                    if !d.custom_ranges && d.adjusted_signals {
+                        controls = controls.push(hint(
+                            tool(
+                                Icon::Auto,
+                                if w > 835. { "Auto ranges" } else { "" },
+                                Msg::AutoIntegrals,
+                                false,
+                            ),
+                            "Recalculate signal ranges and clear the H count. Undo restores them.",
+                        ));
+                    }
+                    if !d.groups.is_empty() && d.custom_ranges {
+                        controls=controls.push(hint(tool(Icon::Auto, if w>785. {"Reset to Signals"}else{""},Msg::AutoIntegrals,false),
+                            "Replace these integrals with the current signal ranges and calibration. Undo restores custom bounds."));
+                    }
+                    if !d.regions.is_empty() {
+                        controls = controls.push(hint(ghost(if d.custom_ranges || w<690. {"Clear"}else{"Start blank"}, Msg::Clear), "Clear only this integral list and draw custom ranges. Undo restores it."));
+                    }
+                    sheet = sheet.push(controls);
+                    head = vec![
+                        "Region",
+                        "From (ppm)",
+                        "To (ppm)",
+                        "Area (a.u. × ppm)",
+                        if d.integral_units.is_none() {
+                            "Area ratio"
+                        } else if proton {
+                            "Relative H"
+                        } else {
+                            "Relative area"
+                        },
+                    ];
+
                     for (i, &(a, b, v)) in d.regions.iter().enumerate() {
                         record(
                             (a + b) * 0.5,
                             None,
                             row![
-                                cell((i + 1).to_string()),
-                                cell(shift(a.max(b))),
-                                cell(shift(a.min(b))),
-                                cell(format!("{:.2}", v * d.integral_scale()))
+                                label(&format!(
+                                    "{}{}",
+                                    i + 1,
+                                    if i == d.region_reference {
+                                        " · ref"
+                                    } else {
+                                        ""
+                                    }
+                                )),
+                                cell(format!("{a:.4}")),
+                                cell(format!("{b:.4}")),
+                                cell(format!("{v:.3e}")),
+                                cell(d.relative_integral(i).map_or_else(
+                                    || "—".into(),
+                                    |value| crate::work::area_number(value, 3)
+                                ))
                             ],
                             None,
-                        )
-                    }
-                    if !d.regions.is_empty() {
-                        sheet = sheet.push(
-                            row![
-                                sub("Region 1"),
-                                tool(
-                                    Icon::Minus,
-                                    "",
-                                    Msg::Units(d.integral_units.saturating_sub(1).max(1)),
-                                    false
-                                ),
-                                num(d.integral_units.to_string()),
-                                tool(Icon::Plus, "", Msg::Units(d.integral_units + 1), false),
-                                gap(),
-                                ghost("Remove last", Msg::UndoRegion),
-                                ghost("Clear", Msg::Clear)
-                            ]
-                            .align_y(Center)
-                            .padding([0, 12]),
                         );
                     }
                 }
@@ -866,7 +976,9 @@ impl Workspace {
                 Right
             }));
         }
-        let pad = if peak_list
+        let pad = if self.sheet == Integrals {
+            96.
+        } else if peak_list
             || self.sheet == Ripples
             || pinned
             || self.sheet == Signals && !d.groups.is_empty()
@@ -884,15 +996,9 @@ impl Workspace {
         if rows.is_empty() {
             rows.push(
                 container(sub(if self.sheet == Integrals {
-                    "Choose Integrate (I), then drag across a signal."
+                    "Drag across the trace in either direction. Drag an edge to resize. Shift-click inside to split."
                 } else {
-                    if peak_list {
-                        "Choose Pick peaks, then click a line or drag at the minimum height."
-                    } else if self.sheet == Signals {
-                        "No grouped signals. Pick positive lines or reset to auto on Peaks."
-                    } else {
-                        "No signals in this list."
-                    }
+                    if peak_list {"Choose Pick peaks, then click a line or drag at the minimum height."}else if self.sheet == Signals {"No grouped signals. Pick positive lines or reset to auto on Peaks."}else{"No signals in this list."}
                 }))
                 .padding(14)
                 .into(),

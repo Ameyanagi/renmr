@@ -39,7 +39,12 @@ pub struct Document {
     pub area_units: usize,
     pub(crate) area_basis: AreaBasis,
     pub area_reference: Option<f64>,
-    pub integral_units: usize,
+    // Unedited ranges follow the signal list and its calibration. Once the user
+    // changes a boundary the manual set stays independent of peak-list edits.
+    pub custom_ranges: bool,
+    pub(crate) adjusted_signals: bool,
+    pub integral_units: Option<usize>,
+    pub region_reference: usize,
     pub regions: Vec<(f64, f64, f64)>,
     pub view: plot::View,
     pub analysis: Option<Arc<Analysis>>,
@@ -78,7 +83,10 @@ impl Document {
             area_units: 1,
             area_basis: AreaBasis::Ratio,
             area_reference: None,
-            integral_units: 1,
+            custom_ranges: false,
+            adjusted_signals: false,
+            integral_units: None,
+            region_reference: 0,
             regions: vec![],
             view: Default::default(),
             analysis: None,
@@ -144,6 +152,15 @@ pub(crate) enum AreaBasis {
     Manual,
     Example,
     Model,
+}
+
+/// Keep sub-percent impurities distinct from a measured zero in compact tables.
+pub(crate) fn area_number(value: f64, places: usize) -> String {
+    if value != 0. && value.abs() < 0.01 {
+        format!("{value:.1e}")
+    } else {
+        format!("{value:.places$}")
+    }
 }
 
 pub(crate) struct AreaReading {
@@ -229,12 +246,6 @@ impl Analysis {
     }
 }
 impl Document {
-    pub fn integral_scale(&self) -> f64 {
-        self.regions
-            .first()
-            .filter(|(_, _, area)| *area != 0.)
-            .map_or(1., |(_, _, area)| self.integral_units as f64 / area)
-    }
     pub fn origin(&self, ppm: f64) -> &'static str {
         if self
             .carbon_solvent()
@@ -755,12 +766,16 @@ pub enum Msg {
     Locate(plot::Action),
     Gain(f32),
     Integration,
+    SplitIntegral,
     Clear,
     PeakPicking,
     ClearPeaks,
     AutoPeaks,
     DeletePeak(f64),
-    UndoRegion,
+    AutoIntegrals,
+    ApplySignalRanges,
+    RemoveRegion(usize),
+    RegionReference(usize),
     Units(usize),
     UndoReference,
     Inspect(f64),
@@ -1585,6 +1600,12 @@ impl Workspace {
                         };
                         match self.tool {
                             Tool::Pick => Msg::DeletePeak(ppm),
+                            Tool::Integrate | Tool::Split => {
+                                let Some(i) = self.docs[self.active].region_at(ppm) else {
+                                    return Task::none();
+                                };
+                                Msg::RemoveRegion(i)
+                            }
                             _ => return Task::none(),
                         }
                     }
@@ -1635,13 +1656,20 @@ impl Workspace {
                     return Task::none();
                 }
                 let d = &self.docs[self.active];
+                if sheet == Sheet::Integrals {
+                    if self.tool == Tool::Integrate {
+                        self.sheet_hidden = false;
+                        return Task::none();
+                    }
+                    return self.update(Msg::Integration);
+                }
                 let sheet = if sheet == Sheet::Signals && d.spectrum.axes[0].nucleus != "1H" {
                     Sheet::Peaks
                 } else {
                     sheet
                 };
                 if (self.tool == Tool::Pick && sheet != Sheet::Peaks)
-                    || (self.tool == Tool::Integrate && sheet != Sheet::Integrals)
+                    || matches!(self.tool, Tool::Integrate | Tool::Split)
                 {
                     self.tool = Tool::Zoom;
                 }
@@ -1650,6 +1678,23 @@ impl Workspace {
                     self.phase_preview = None;
                 } else if self.tab == Tab::Mixture {
                     self.tab = Tab::Structure;
+                }
+                if self.sheet == Sheet::Integrals {
+                    self.selected = self.selected.and_then(|p| d.range_target(p, sheet));
+                    self.atom = self.selected.and_then(|p| self.linked_site(d, p, None));
+                } else if self.sheet == Sheet::Peaks && sheet == Sheet::Signals {
+                    self.selected = self.selected.and_then(|p| {
+                        d.groups
+                            .iter()
+                            .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&p))
+                            .map(|g| g.ppm)
+                    });
+                    self.atom = self.selected.and_then(|p| self.linked_site(d, p, None));
+                } else if sheet == Sheet::Peaks
+                    && self.selected.is_some_and(|p| !d.peaks.contains(&p))
+                {
+                    self.selected = None;
+                    self.atom = None;
                 }
                 self.sheet = sheet;
                 if sheet == Sheet::Ripples {
@@ -1700,7 +1745,7 @@ impl Workspace {
                     self.select(s.active);
                     self.sheet = s.sheet;
                     self.tool = s.tool;
-                    if matches!(s.tool, Tool::Pick | Tool::Integrate) {
+                    if matches!(s.tool, Tool::Pick | Tool::Integrate | Tool::Split) {
                         self.selected = s.selected;
                         self.atom = if matches!(self.sheet, Sheet::Integrals | Sheet::Ripples) {
                             None
@@ -2219,11 +2264,16 @@ impl Workspace {
             | Msg::ClearPeaks
             | Msg::AutoPeaks
             | Msg::DeletePeak(_) => return self.edit_peaks(msg),
+            Msg::Plot(
+                plot::Action::Integrate(..) | plot::Action::Resize(..) | plot::Action::Split(_),
+            )
+            | Msg::RemoveRegion(_)
+            | Msg::RegionReference(_)
+            | Msg::Units(_)
+            | Msg::Clear
+            | Msg::ApplySignalRanges
+            | Msg::AutoIntegrals => return self.edit_regions(msg),
             Msg::Plot(a) => {
-                if matches!(a, plot::Action::Integrate(..)) {
-                    self.checkpoint();
-                }
-                let d = &mut self.docs[self.active];
                 match a {
                     plot::Action::View(v) => self.change_view(v),
                     plot::Action::Hover(p) => return self.update(Msg::Hover(p, None)),
@@ -2243,22 +2293,16 @@ impl Workspace {
                     plot::Action::Select(p) => {
                         self.indirect_selected = None;
                         self.selected = Some(p);
-                        self.atom = if self.sheet == Sheet::Ripples {
+                        self.atom = if matches!(self.sheet, Sheet::Integrals | Sheet::Ripples) {
                             None
                         } else {
                             self.linked_site(&self.docs[self.active], p, None)
                         };
                     }
-                    plot::Action::Pick(..) => unreachable!(),
-                    plot::Action::Integrate(a, b) => {
-                        let v = process::integrate(&d.spectrum, a, b);
-                        d.regions.push((a, b, v));
-                        if self.tab == Tab::Mixture {
-                            self.tab = Tab::Structure;
-                        }
-                        self.sheet = Sheet::Integrals;
-                        self.sheet_hidden = false;
-                    }
+                    plot::Action::Integrate(..)
+                    | plot::Action::Resize(..)
+                    | plot::Action::Split(_)
+                    | plot::Action::Pick(..) => unreachable!(),
                 }
                 self.cache.clear()
             }
@@ -2268,27 +2312,18 @@ impl Workspace {
                 self.cache.clear()
             }
             Msg::Integration => self.measuring(Tool::Integrate),
-            Msg::PeakPicking => self.measuring(Tool::Pick),
-            Msg::Units(n) => {
-                self.checkpoint();
-                self.docs[self.active].integral_units = n;
-                self.cache.clear()
-            }
-            Msg::Clear => {
-                self.checkpoint();
-                self.docs[self.active].integral_units = 1;
-                self.docs[self.active].regions.clear();
-                self.cache.clear()
-            }
-            Msg::UndoRegion => {
-                self.checkpoint();
-                let d = &mut self.docs[self.active];
-                d.regions.pop();
-                if d.regions.is_empty() {
-                    d.integral_units = 1;
+            Msg::SplitIntegral => {
+                if self.sheet == Sheet::Integrals && !self.docs[self.active].regions.is_empty() {
+                    self.tool = if self.tool == Tool::Split {
+                        Tool::Integrate
+                    } else {
+                        Tool::Split
+                    };
+                    self.status.clear();
+                    self.cache.clear();
                 }
-                self.cache.clear()
             }
+            Msg::PeakPicking => self.measuring(Tool::Pick),
             Msg::ShowPeaks => {
                 self.hide_labels = !self.hide_labels;
                 self.cache.clear()
@@ -2505,8 +2540,19 @@ impl Workspace {
             Msg::Inspect(ppm) => {
                 let d = &mut self.docs[self.active];
                 let a = &d.spectrum.axes[0];
+                let (ppm, hz) = if self.sheet == Sheet::Integrals
+                    && let Some(i) = d.region_at(ppm)
+                {
+                    let (hi, lo, _) = d.regions[i];
+                    (
+                        (hi + lo) * 0.5,
+                        ((hi - lo) * 1.16).max(4. * a.step_ppm()) * a.frequency_mhz,
+                    )
+                } else {
+                    (ppm, 80.)
+                };
                 let center = (a.ppm(0) - ppm) / (a.step_ppm() * (a.points - 1) as f64);
-                let span = (80. / a.width_hz).min(1.);
+                let span = (hz / a.width_hz).min(1.);
                 let start = (center - span / 2.).clamp(0., 1. - span);
                 let mut view = d.view;
                 view.x = [start, start + span];
@@ -2515,7 +2561,7 @@ impl Workspace {
                 self.hover = None;
                 self.hover_atom = None;
                 self.selected = Some(ppm);
-                self.atom = if self.sheet == Sheet::Ripples {
+                self.atom = if matches!(self.sheet, Sheet::Integrals | Sheet::Ripples) {
                     None
                 } else {
                     self.linked_site(&self.docs[self.active], ppm, None)

@@ -35,6 +35,17 @@ Start with the complex acquisition whenever possible. ReNMR corrects supported d
 
 To practice, run `python3 scripts/sample-measurements.py target/measurements` with NumPy installed. Open `dynamic-range.dx` and zoom near 3.646 ppm. Click the small apex and compare against `dynamic-blank.dx` with identical background. Both include the large 3.48137 ppm line and two satellites. The added line has 0.055% of the family's total area. Use the paired PGMEA examples to see how line broadening and overlap merge transitions. The CSV files provide synthetic truth for checking your results.
 
+### Adjust integration ranges
+
+Press **I** or open **Integrals**. For a ¹H experiment with grouped signals, the initial ranges follow **Signals**. Select the target icon on a row and supply the proton count only if you know it. With no count, 1.00 means one reference area. While linked, changing the reference or its count updates both tables. The reference stays at the chosen count by definition.
+
+* **Resize.** Drag a green edge. The first boundary edit creates a custom set and leaves the previous signal areas available for comparison. The detail shows the two boundaries, picked lines and the integral over that interval. The colored strip marks the whole range.
+* **Split.** Choose **Split** and click within a range, or Shift-click while integrating. Move the shared edge to test the division. The two signed areas still add to the original integral. A graphical split cannot establish the individual contributions of overlapping compounds.
+* **Draw.** Choose **Start blank** to replace the linked set with an empty custom list, then drag across each signal. Delete a selected row to remove it. The first drawn region is the reference until you select another. Negative areas keep their sign. Scaling uses the absolute reference area. Splitting the reference, changing the peaks it contains or resizing it by more than 15% in area clears its count.
+* **Compare and restore.** Custom ranges appear only on **Integrals**. **Use these areas in Signals** is available when each signal has one positive range containing its original picked lines. This updates measured areas and counts without refitting. Changing the peak list rebuilds the signal bounds. **Reset to Signals** discards a custom list. **Auto ranges** recalculates applied bounds and returns to area ratios. **Undo** restores the previous state.
+
+The report includes numerical bounds and distinguishes custom measurements from signal areas. All areas use straight-line interpolation between processed samples and trapezoidal integration at the exact boundaries. Sloping baselines and unpicked lines can contribute. Check the baseline, especially when tracing a weak peak next to a solvent resonance.
+
 ### Check for truncation ripples
 
 A recording can end while a strong line is still oscillating. Its [truncation sidelobes](https://pmc.ncbi.nlm.nih.gov/articles/PMC5776146/) can look like regularly spaced weak peaks. In **Process**, inspect the end of the FID. Compare **2×** and **4×** zero fill to see how the sampled line shape changes. A denser frequency grid adds no acquisition time. The 1D controls also offer 1× and 8×.

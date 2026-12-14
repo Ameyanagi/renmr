@@ -1,6 +1,6 @@
 //! Public editing operations on the packaged, measured ¹H acquisition.
 use iced::keyboard::{Key, Modifiers, key::Named};
-
+use renmr::process;
 use renmr_desktop::{
     Msg, Sheet, Workspace,
     plot::{Action, Tool},
@@ -70,6 +70,64 @@ fn manual_picks_can_be_removed_recovered_and_reset_without_changing_data() {
     assert_eq!(w.docs[2].spectrum.axes.len(), 2);
 }
 #[test]
+fn independent_integrals_resize_split_and_preserve_the_chosen_reference() {
+    let mut w = demo();
+    send(&mut w, press("i"));
+    assert_eq!(w.tool, Tool::Integrate);
+    assert_eq!(w.sheet, Sheet::Integrals);
+    assert_eq!(w.docs[0].regions.len(), w.docs[0].groups.len());
+    send(&mut w, Msg::Clear);
+    send(&mut w, Msg::Plot(Action::Integrate(4.1, 4.3)));
+    send(&mut w, Msg::Plot(Action::Integrate(2.34, 2.22)));
+    send(&mut w, Msg::RegionReference(1));
+    send(&mut w, Msg::Units(3));
+    let first = w.docs[0].regions[0];
+    assert_eq!(first.0, 4.3);
+    assert_eq!(first.1, 4.1);
+    assert!((w.docs[0].relative_integral(1).unwrap() - 3.).abs() < 1e-8);
+    send(&mut w, Msg::Plot(Action::Resize(0, 4.28, 4.12)));
+    let d = &w.docs[0];
+    let area = d.regions[0].2;
+    assert_eq!(area, process::integrate(&d.spectrum, 4.28, 4.12));
+    send(&mut w, Msg::Plot(Action::Split(4.201)));
+    let d = &w.docs[0];
+    assert_eq!(d.regions.len(), 3);
+    assert!((d.regions[0].2 + d.regions[1].2 - area).abs() < 1e-7 * area);
+    assert_eq!(d.region_reference, 2);
+    send(&mut w, Msg::RemoveRegion(0));
+    assert_eq!(w.docs[0].region_reference, 1);
+    assert_eq!(w.docs[0].integral_units, Some(3));
+    send(&mut w, Msg::RemoveRegion(1));
+    assert!(w.docs[0].integral_units.is_none());
+    send(&mut w, Msg::Restore);
+    assert_eq!(w.docs[0].integral_units, Some(3));
+    assert_eq!(w.tool, Tool::Integrate);
+    send(&mut w, Msg::Escape);
+    assert_eq!(w.tool, Tool::Zoom);
+}
+#[test]
+fn measurement_edits_prevent_double_counting_and_make_auto_ranges_editable() {
+    let mut w = demo();
+    send(&mut w, Msg::AutoIntegrals);
+    let d = &w.docs[0];
+    assert_eq!(d.regions.len(), d.groups.len());
+    assert_eq!(d.integral_units, Some(3));
+    assert!((d.relative_integral(d.region_reference).unwrap() - 3.).abs() < 1e-6);
+    for (r, g) in d.regions.iter().zip(&d.groups) {
+        assert_eq!(r.2, g.area);
+    }
+    let original = d.regions.clone();
+    send(&mut w, Msg::Plot(Action::Integrate(2.4, 2.1)));
+    assert!(w.status.to_lowercase().contains("overlap"));
+    assert_eq!(w.docs[0].regions, original);
+    send(&mut w, Msg::Plot(Action::Integrate(2.4, 2.4)));
+    send(&mut w, Msg::Plot(Action::Resize(0, 7.5, 0.1)));
+    assert_eq!(w.docs[0].regions, original);
+    send(&mut w, Msg::Restore);
+    assert!(w.docs[0].regions.is_empty());
+}
+
+#[test]
 fn click_targets_the_nearest_limb_and_drag_selects_a_new_line() {
     let mut w = demo();
     send(&mut w, press("p"));
@@ -98,4 +156,138 @@ fn click_targets_the_nearest_limb_and_drag_selects_a_new_line() {
     send(&mut w, Msg::ClearPeaks);
     send(&mut w, Msg::Sheet(Sheet::Signals));
     assert_eq!(w.sheet, Sheet::Signals);
+}
+
+#[test]
+fn zoom_on_an_integral_frames_its_bounds_without_inferring_a_site() {
+    let mut w = demo();
+    send(&mut w, Msg::Plot(Action::Integrate(2.35, 1.885)));
+    let p = w.selected.unwrap();
+    send(&mut w, Msg::Inspect(p));
+    let d = &w.docs[0];
+    let a = &d.spectrum.axes[0];
+    let [left, right] = d
+        .view
+        .x
+        .map(|u| a.ppm(0) - u * (a.points - 1) as f64 * a.step_ppm());
+    assert!(
+        left > 2.35 && right < 1.885 && left - right < 0.6,
+        "{left} to {right}"
+    );
+    assert_eq!(w.focused_atom(), None);
+}
+
+#[test]
+fn moving_a_shared_edge_preserves_total_area_and_invalidates_a_cut_reference() {
+    let mut w = demo();
+    send(&mut w, Msg::Plot(Action::Integrate(1.40, 1.26)));
+    let area = w.docs[0].regions[0].2;
+    send(&mut w, Msg::Plot(Action::Split(1.32)));
+    send(&mut w, Msg::RegionReference(1));
+    send(&mut w, Msg::Units(3));
+    send(&mut w, Msg::Plot(Action::Resize(0, 1.4, 1.298)));
+    let d = &w.docs[0];
+    assert_eq!(d.regions[0].1, 1.298);
+    assert_eq!(d.regions[1].0, 1.298);
+    assert!((d.regions[0].2 + d.regions[1].2 - area).abs() < 1e-7 * area);
+    assert_eq!(d.integral_units, None);
+    send(&mut w, Msg::Restore);
+    assert_eq!(w.docs[0].integral_units, Some(3));
+    send(&mut w, Msg::Plot(Action::Resize(1, 1.317, 1.26)));
+    assert_eq!(w.docs[0].integral_units, Some(3));
+    assert_eq!(w.docs[0].regions[0].1, 1.317);
+}
+
+#[test]
+fn integral_tab_tracks_signals_until_boundaries_change() {
+    let mut w = demo();
+    send(&mut w, Msg::Sheet(Sheet::Integrals));
+    assert_eq!(w.tool, Tool::Integrate);
+    let count = w.docs[0].groups.len();
+    assert_eq!(w.docs[0].regions.len(), count);
+    let i = w.docs[0].region_reference;
+    send(&mut w, Msg::Units(6));
+    assert_eq!(w.docs[0].area_units, 6);
+    let (hi, lo, area) = w.docs[0].regions[i];
+    send(&mut w, Msg::SplitIntegral);
+    assert_eq!(w.tool, Tool::Split);
+    send(&mut w, Msg::Plot(Action::Split((hi + lo) * 0.5)));
+    assert_eq!(w.tool, Tool::Integrate);
+    let d = &w.docs[0];
+    assert!(d.custom_ranges);
+    assert_eq!(d.integral_units, None);
+    assert!((d.regions[i].2 + d.regions[i + 1].2 - area).abs() < area.abs() * 1e-8);
+    assert_eq!(d.groups.len(), count);
+    let custom = d.regions.clone();
+    send(&mut w, Msg::Sheet(Sheet::Signals));
+    send(&mut w, Msg::AreaUnits(9));
+    send(&mut w, Msg::Sheet(Sheet::Integrals));
+    assert_eq!(w.docs[0].regions, custom);
+    assert_eq!(w.docs[0].integral_units, None);
+    send(&mut w, Msg::AutoIntegrals);
+    assert_eq!(w.docs[0].integral_units, Some(9));
+    assert!(!w.docs[0].custom_ranges);
+    send(&mut w, Msg::Restore);
+    assert_eq!(w.docs[0].regions, custom);
+    send(&mut w, Msg::Clear);
+    send(&mut w, Msg::Sheet(Sheet::Signals));
+    send(&mut w, Msg::Sheet(Sheet::Integrals));
+    assert!(w.docs[0].regions.is_empty());
+}
+
+#[test]
+fn apply_area_edits_requires_intact_line_membership_and_is_reversible() {
+    let mut w = demo();
+    send(&mut w, Msg::Integration);
+    let i = w.docs[0].region_reference;
+    let (hi, lo, original) = w.docs[0].regions[i];
+    let ppm = w.docs[0].groups[i].ppm;
+    send(&mut w, Msg::Plot(Action::Resize(i, hi + 0.004, lo)));
+    let edited = w.docs[0].regions[i].2;
+    assert_ne!(edited, original);
+    assert_eq!(w.docs[0].groups[i].area, original);
+    send(&mut w, Msg::ApplySignalRanges);
+    assert_eq!(w.sheet, Sheet::Signals);
+    assert_eq!(w.docs[0].groups[i].area, edited);
+    assert_eq!(w.docs[0].area_group().unwrap().ppm, ppm);
+    send(&mut w, Msg::Integration);
+    send(&mut w, Msg::AutoIntegrals);
+    assert_eq!(w.docs[0].groups[i].area, original);
+    assert!(w.docs[0].integral_units.is_none());
+    send(&mut w, Msg::Restore);
+    assert_eq!(w.docs[0].groups[i].area, edited);
+    send(&mut w, Msg::Restore);
+    assert_eq!(w.docs[0].groups[i].area, original);
+    assert!(w.docs[0].custom_ranges);
+    send(&mut w, Msg::Plot(Action::Resize(i, hi, ppm + 0.003)));
+    send(&mut w, Msg::ApplySignalRanges);
+    assert!(w.docs[0].custom_ranges);
+    assert_eq!(w.docs[0].groups[i].area, original);
+    send(&mut w, Msg::Plot(Action::Split((hi + ppm + 0.003) / 2.)));
+    send(&mut w, Msg::ApplySignalRanges);
+    assert_eq!(w.docs[0].regions.len(), w.docs[0].groups.len() + 1);
+    assert!(w.docs[0].custom_ranges);
+}
+
+#[test]
+fn integral_midpoints_never_become_apparent_signal_shifts() {
+    let mut w = demo();
+    send(&mut w, Msg::Integration);
+    send(&mut w, Msg::Clear);
+    send(&mut w, Msg::Plot(Action::Integrate(2.32, 2.16)));
+    let center = w.selected.unwrap();
+    assert!((center - 2.24).abs() < 1e-8);
+    send(&mut w, Msg::Sheet(Sheet::Signals));
+    assert!(
+        w.selected.is_some_and(|v| (v - 2.28).abs() < 0.002),
+        "{:?}",
+        w.docs[0].groups.iter().map(|g| g.ppm).collect::<Vec<_>>()
+    );
+    send(&mut w, Msg::Integration);
+    send(&mut w, Msg::Clear);
+    // The slightly wider range includes a weak 2.150 ppm line. There
+    // is no longer a unique signal target, even with the same midpoint.
+    send(&mut w, Msg::Plot(Action::Integrate(2.4, 2.08)));
+    send(&mut w, Msg::Sheet(Sheet::Signals));
+    assert_eq!(w.selected, None);
 }

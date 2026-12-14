@@ -767,7 +767,10 @@ impl Workspace {
                 if two {
                     body = body.push(ghost("Adjust both axes in Process", Msg::Tab(Tab::Process)));
                 }
-                if d.analysis.is_some() || d.mixture.is_some() || !d.regions.is_empty() {
+                if d.analysis.is_some()
+                    || d.mixture.is_some()
+                    || d.custom_ranges && !d.regions.is_empty()
+                {
                     body = body.push(sub(
                         "Changing the reference clears the current fit and integrals.",
                     ));
@@ -1096,7 +1099,8 @@ impl Workspace {
                         "J",
                     ),
                     ("Pick lines · click or drag a threshold", "P or K"),
-                    ("Remove selected peak", "Delete"),
+                    ("Remove selected line or range", "Delete"),
+                    ("Split an integral", "Shift + click"),
                     ("Structure", "A"),
                     ("Processing", "B"),
                     ("Reference", "R"),

@@ -562,15 +562,23 @@ fn text_report(
         )
         .unwrap();
     }
-    if !d.regions.is_empty() {
-        out.push_str("\nIntegrals\nFrom (ppm)\tTo (ppm)\tArea (intensity × ppm)\tRelative\n");
-        for (a, b, v) in &d.regions {
-            writeln!(
-                out,
-                "{a:.6}\t{b:.6}\t{v:.8e}\t{:.4}",
-                v * d.integral_scale()
-            )
-            .unwrap();
+    if d.adjusted_signals {
+        out.push_str(
+            "Signals use manually edited bounds. Original picked-line membership was preserved.\n",
+        );
+    }
+    if d.custom_ranges && !d.regions.is_empty() {
+        let calibration = match d.integral_units {
+            Some(n) if d.spectrum.axes[0].nucleus == "1H" => format!("{n} H"),
+            Some(n) => format!("{n} units"),
+            None => "1 (area ratios)".into(),
+        };
+        writeln!(out,"\nCustom integrals · measured independently of Signals\nReference region {} · absolute area = {calibration}\nRegion\tFrom (ppm)\tTo (ppm)\tArea (intensity × ppm)\tRelative",d.region_reference+1).unwrap();
+        for (i, (a, b, v)) in d.regions.iter().enumerate() {
+            let value = d
+                .relative_integral(i)
+                .map_or_else(|| "—".into(), |val| format!("{val:.5}"));
+            writeln!(out, "{}\t{a:.6}\t{b:.6}\t{v:.8e}\t{value}", i + 1).unwrap();
         }
     }
     if d.spectrum.axes.len() == 1 {
@@ -668,7 +676,7 @@ fn text_report(
         out.push_str("\nObserved multiplets, first-order estimates\nModel H sums fitted site counts within each integration window, including split pairs. A dash means no reliable comparison.\n");
         writeln!(
             out,
-            "Center (ppm)\tPattern\tJ (Hz)\tArea (intensity × ppm)\t{}\tModel H\tNote",
+            "Center (ppm)\tPattern\tJ (Hz)\tArea (intensity × ppm)\t{}\tModel H\tNote\tFrom (ppm)\tTo (ppm)",
             d.area_label()
         )
         .unwrap();
@@ -677,7 +685,7 @@ fn text_report(
             let reading = d.area_reading(m, reference);
             let value = reading
                 .value
-                .map_or_else(|| "—".into(), |v| format!("{v:.2}"));
+                .map_or_else(|| "—".into(), |v| crate::work::area_number(v, 2));
             let note = match reading.origin {
                 "Unexplained" if reading.discrepancy => {
                     "Differs by >15% from model H · check normalization, overlap or relaxation"
@@ -690,8 +698,8 @@ fn text_report(
                 .map_or_else(|| "—".into(), |n| n.to_string());
             writeln!(
                 out,
-                "{:.5}\t{}\t{j}\t{:.8e}\t{value}\t{count}\t{note}",
-                m.ppm, m.label, m.area
+                "{:.5}\t{}\t{j}\t{:.8e}\t{value}\t{count}\t{note}\t{:.6}\t{:.6}",
+                m.ppm, m.label, m.area, m.interval_ppm[1], m.interval_ppm[0]
             )
             .unwrap();
         }
@@ -1261,7 +1269,10 @@ mod tests {
             area_units: 1,
             area_basis: crate::work::AreaBasis::Ratio,
             area_reference: None,
-            integral_units: 1,
+            custom_ranges: false,
+            adjusted_signals: false,
+            integral_units: None,
+            region_reference: 0,
             regions: vec![],
             view: Default::default(),
             analysis: None,
