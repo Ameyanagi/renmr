@@ -375,6 +375,11 @@ impl Workspace {
         if let Some(d) = current {
             let side = if self.closed {
                 0.
+            } else if self.large_structure && self.molecule.is_some() && self.tab == Tab::Structure
+            {
+                (size.width * 0.4)
+                    .clamp(295., 628.)
+                    .min((size.width - 760.).max(295.))
             } else {
                 (size.width * 0.26).clamp(295., 386.)
             };

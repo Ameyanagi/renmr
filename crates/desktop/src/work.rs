@@ -987,6 +987,8 @@ pub enum Msg {
     BrowserPaste(Result<String>),
     Pasted(Result<String>),
     Atom(u64),
+    ExpandStructure,
+    ShowPart(Option<u64>),
     Pin(usize),
     Formula(String),
     Search,
@@ -1060,6 +1062,8 @@ pub struct Workspace {
     pub sheet: Sheet,
     pub sheet_hidden: bool,
     pub closed: bool,
+    pub large_structure: bool,
+    pub structure_part: Option<u64>,
     pub tool: Tool,
     pub hover: Option<(f64, Option<u64>)>,
     pub hover_atom: Option<u64>,
@@ -1550,6 +1554,8 @@ impl Workspace {
         self.cancel();
         self.simulation = Default::default();
         self.source = source;
+        self.structure_part = None;
+        self.large_structure = false;
         self.hover = None;
         self.hover_atom = None;
         self.selected = self
@@ -2896,6 +2902,22 @@ impl Workspace {
                     self.closed = false;
                     self.replace_structure(s);
                 }
+            }
+            Msg::ExpandStructure => {
+                self.large_structure = !self.large_structure;
+                self.structure_part = None;
+                self.hover_atom = None;
+                self.cache.clear();
+            }
+            Msg::ShowPart(id) => {
+                self.structure_part = id;
+                self.hover_atom = None;
+                self.status = if id.is_some() {
+                    "Showing one connected part · analysis uses the full drawing"
+                } else {
+                    "Full drawing restored"
+                }
+                .into();
             }
             Msg::Atom(id) => {
                 self.atom = Some(id);
