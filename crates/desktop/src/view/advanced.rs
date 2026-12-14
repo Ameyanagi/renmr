@@ -513,7 +513,17 @@ impl Workspace {
                     }
                     if raw {
                         options = options.push(label(
-                            check("Zero fill ×2", o.zero_fill == 2, Msg::Toggle(3), BLUE),
+                            if two {
+                                check("Zero fill ×2", o.zero_fill == 2, Msg::Toggle(3), BLUE)
+                            } else {
+                                let mut fill = row![sub("Zero fill")].align_y(Center).spacing(3);
+                                for n in [1, 2, 4, 8] {
+                                    let active = o.zero_fill == n;
+                                    fill = fill.push(button(txt(format!("{n}×"),13.,if active {BLUE} else {INK}))
+                                        .padding([5,7]).style(flat(active)).on_press(Msg::ZeroFill(n)));
+                                }
+                                hint(fill, "A finer frequency grid makes line shapes easier to inspect. Acquisition time is unchanged.")
+                            },
                             auto(
                                 ProcessStep::ZeroFill,
                                 o.zero_fill == defaults.zero_fill,

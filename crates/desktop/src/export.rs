@@ -579,6 +579,25 @@ fn text_report(
             writeln!(out, "{:.6}\t{:.7e}", line.ppm, line.height).unwrap();
         }
     }
+    if let Some(first) = d.picks.ripples.first() {
+        writeln!(out,"\nPossible truncation ripples · {} detections reviewed separately, 1/T = {:.5} Hz\nA real line can overlap a ripple. Kept lines return to Peaks. The trace is unchanged.\nMismatch is residual complex RMS / modeled ripple RMS.\nPosition (ppm)\tHeight (a.u.)\tParent (ppm)\tMismatch (%)\tPeak list",d.picks.ripples.len(),first.spacing_hz).unwrap();
+        for r in d.picks.ripples.iter() {
+            writeln!(
+                out,
+                "{:.6}\t{:.7e}\t{:.6}\t{:.3}\t{}",
+                r.peak.ppm,
+                r.peak.height,
+                r.parent,
+                100. * r.residual_fraction,
+                if d.picks.kept(r.peak) {
+                    "Kept"
+                } else {
+                    "Review"
+                }
+            )
+            .unwrap();
+        }
+    }
     if d.spectrum.axes[0].nucleus == "13C" && d.spectrum.axes.len() == 1 {
         for &p in &d.peaks {
             if let Some(parent) = d.weak_flank_parent(p) {

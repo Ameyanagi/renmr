@@ -412,7 +412,44 @@ impl Workspace {
                 }
                 if one {
                     items = items.push(Space::new().height(4)).push(hair());
-                    if let Some(p) = self.focus() {
+                    if self.sheet == Sheet::Ripples {
+                        if let Some(p) = self.selected
+                            && let Some((i, r)) = d
+                                .picks
+                                .ripples
+                                .iter()
+                                .enumerate()
+                                .find(|(_, r)| r.peak.ppm == p)
+                        {
+                            let kept = d.picks.kept(r.peak);
+                            let lens: Element<'_, ()> = canvas(Lens {
+                                data: &d.spectrum,
+                                center: p,
+
+                                span_hz: 9. * r.spacing_hz,
+                                simulation: None,
+                                satellites: None,
+                                residual: None,
+                                j: None,
+                                mini: false,
+                            })
+                            .width(Fill)
+                            .height((height * 0.16).clamp(100., 150.))
+                            .into();
+                            items = items
+                                .push(row![title("Possible ripple"),gap(),tool(Icon::Focus, "Zoom", Msg::Inspect(p), false)].align_y(Center))
+                                .push(row![txt(format!("{p:.5}"),22.,INK).font(MED),sub("ppm"),gap(),sub(if kept {"In Peaks"} else {"In review"})].spacing(5).align_y(Center))
+                                .push(lens.map(move |_| Msg::Inspect(p)))
+                                .push(pair("Parent line",format!("{:.5} ppm", r.parent)))
+                                .push(pair("Ripple spacing",format!("{:.2} Hz",r.spacing_hz)))
+                                .push(pair("Mismatch",format!("{:.1}%",100. * r.residual_fraction)))
+                                .push(sub("A real line can overlap a ripple. Smaller mismatch means the local signal follows the expected ripple more closely."))
+                                .push(ghost(if kept { "Return to review" } else { "Keep in Peaks" },Msg::KeepRipple(i)));
+                        } else {
+                            items = items
+                                .push(sub("Choose a possible ripple to inspect the local trace."));
+                        }
+                    } else if let Some(p) = self.focus() {
                         let group = d.group(p);
                         let fitted_site = d.analysis.as_ref().and_then(|a| {
                             a.fit

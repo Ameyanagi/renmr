@@ -86,6 +86,9 @@ impl Workspace {
             if !d.groups.is_empty() {
                 tab(Peaks, "Peaks")
             }
+            if !d.picks.ripples.is_empty() {
+                tab(Ripples, &format!("Ripples ({})", d.picks.ripples.len()));
+            }
             if d.spectrum.axes[0].nucleus != "13C"
                 || self.sheet == Integrals
                 || !d.regions.is_empty()
@@ -225,6 +228,7 @@ impl Workspace {
                             )
                         }
                     }
+                    Ripples => "Possible truncation · trace unchanged".into(),
                     Assignments if fitted.is_some() => "Local residual · ±20 Hz".into(),
                     Assignments => "Select a site to locate its prediction".into(),
                     Residual => "Height relative to measured maximum".into(),
@@ -421,6 +425,69 @@ impl Workspace {
             }
         } else {
             match self.sheet {
+                Ripples => {
+                    right_from = 1;
+                    waveform = false;
+                    head = vec!["Line (ppm)", "Height (%)", "Parent (ppm)", "Mismatch (%)"];
+                    let p = &d.picks;
+                    let n = Picks::PAGE_SIZE;
+                    let start = n * p.page;
+                    let count = p.ripples.len();
+                    let spacing = p.ripples.first().map_or(0., |r| r.spacing_hz);
+                    let mut info = row![hint(sub(format!("FID ripple spacing {spacing:.2} Hz · Keep restores a peak")), "A real line can overlap a ripple. Mismatch measures the unexplained complex amplitude relative to the modeled ripple."),gap()].spacing(4).align_y(Center);
+                    if count > n {
+                        if p.page > 0 {
+                            info = info.push(ghost("Previous", Msg::RipplePage(p.page - 1)));
+                        }
+                        info = info.push(sub(format!(
+                            "{}–{} of {}",
+                            start + 1,
+                            (start + n).min(count),
+                            count
+                        )));
+                        if start + n < count {
+                            info = info.push(ghost("Next", Msg::RipplePage(p.page + 1)));
+                        }
+                    }
+                    sheet = sheet.push(container(info).padding([2, 19]));
+                    for (i, r) in p.ripples.iter().enumerate().skip(start).take(n) {
+                        let x = r.peak.ppm;
+                        let kept = p.kept(r.peak);
+                        let body = button(
+                            row![
+                                label(&format!("{x:.5}")),
+                                cell(format!("{:+.3}", r.peak.height * p.percent)),
+                                cell(format!("{:.5}", r.parent)),
+                                cell(format!("{:.1}", 100. * r.residual_fraction)),
+                            ]
+                            .spacing(14)
+                            .align_y(Center),
+                        )
+                        .padding([6, 10])
+                        .style(flat(self.selected == Some(x)))
+                        .width(Fill)
+                        .on_press(Msg::Inspect(x));
+                        rows.push(
+                            row![
+                                body,
+                                hint(
+                                    button(txt(if kept { "Kept" } else { "Keep" }, 13., BLUE))
+                                        .style(flat(kept))
+                                        .padding([6, 10])
+                                        .width(64.)
+                                        .on_press(Msg::KeepRipple(i)),
+                                    if kept {
+                                        "Return this line to ripple review"
+                                    } else {
+                                        "Include this line in Peaks and regroup Signals"
+                                    }
+                                )
+                            ]
+                            .align_y(Center)
+                            .into(),
+                        );
+                    }
+                }
                 Simulation => {
                     return sheet
                         .push(self.simulation_view(d, model, w))
@@ -743,11 +810,12 @@ impl Workspace {
                 Right
             }));
         }
-        let pad = if pinned || self.sheet == Signals && !d.groups.is_empty() {
-            64.
-        } else {
-            32.
-        };
+        let pad =
+            if self.sheet == Ripples || pinned || self.sheet == Signals && !d.groups.is_empty() {
+                64.
+            } else {
+                32.
+            };
         sheet = sheet.push(
             container(headers)
                 .padding(Padding::new(5.).left(20.).right(23. + pad))

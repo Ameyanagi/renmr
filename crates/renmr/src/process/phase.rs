@@ -18,7 +18,7 @@ const N: usize = 2 * R + 1;
 // Seed with z(t) = b0 + b1*t + a/(t-p). Multiplying by t-p leaves a quadratic.
 // Projecting off 1, t and t² gives the complex pole p in one least-squares
 // step. The imaginary coordinate is the half width in sample units.
-fn fit(z: [C; N], noise: f64, duration: Option<f64>) -> Option<Line> {
+pub(super) fn fit(z: [C; N], noise: f64, duration: Option<f64>) -> Option<Line> {
     let t = std::array::from_fn::<_, N, _>(|i| i as f64 - R as f64);
     let linear = |values: &mut [C; N]| {
         let mean = values.iter().sum::<C>() / N as f64;

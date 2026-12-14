@@ -1,5 +1,6 @@
 mod corrections;
 mod measure;
+pub(crate) use measure::Picks;
 
 use super::{platform, plot};
 use iced::{Subscription, Task};
@@ -28,7 +29,7 @@ pub struct Document {
     pub estimated_phase: Option<[f64; 2]>,
     pub history: Vec<Options>,
     pub peaks: Vec<f64>,
-    pub(crate) picks: measure::Picks,
+    pub(crate) picks: Picks,
     pub groups: Vec<spin::Multiplet>,
     pub cross: Vec<process::Peak2D>,
     pub secondary_start: usize,
@@ -53,7 +54,7 @@ impl Document {
         let (spectrum, estimated_phase) = process::process_with_phase(&raw, &settings)?;
         let spectrum = Arc::new(spectrum);
         let mut doc = Self {
-            picks: measure::Picks::new(&spectrum),
+            picks: Picks::new(&raw, &spectrum),
             groups: Vec::new(),
             name,
             mixture: None,
@@ -590,6 +591,9 @@ pub enum Msg {
     Picked(Result<Files>),
     Demo,
     PickLevel(u8),
+    ZeroFill(usize),
+    RipplePage(usize),
+    KeepRipple(usize),
     AreaUnits(usize),
     Normalize(f64),
     Follow(usize, f64, Option<f64>),
@@ -717,6 +721,7 @@ pub enum Sheet {
     #[default]
     Signals,
     Peaks,
+    Ripples,
     Assignments,
     Residual,
     Simulation,
@@ -1388,6 +1393,12 @@ impl Workspace {
                     .filter(|&&p| d.origin(p) != "Possible CDCl₃" || Some(p) == d.carbon_solvent())
                     .position(|&p| Some(p) == self.selected),
                 Sheet::Assignments => self.selected.and_then(|p| d.spin_at(p)),
+                Sheet::Ripples => d
+                    .picks
+                    .ripples
+                    .iter()
+                    .skip(d.picks.page * Picks::PAGE_SIZE)
+                    .position(|r| Some(r.peak.ppm) == self.selected),
                 Sheet::Residual => d
                     .residual_peaks()
                     .iter()
@@ -1505,6 +1516,14 @@ impl Workspace {
                     self.tab = Tab::Structure;
                 }
                 self.sheet = sheet;
+                if sheet == Sheet::Ripples {
+                    let picks = &self.docs[self.active].picks;
+                    self.selected = picks
+                        .ripples
+                        .get(picks.page * Picks::PAGE_SIZE)
+                        .map(|r| r.peak.ppm);
+                    self.atom = None;
+                }
                 self.sheet_hidden = false;
                 self.hover = None;
                 self.cache.clear();
@@ -1613,6 +1632,14 @@ impl Workspace {
                         .analysis
                         .iter()
                         .flat_map(|a| a.fit.system.spins.iter().map(|s| s.ppm))
+                        .collect(),
+                    Sheet::Ripples => d
+                        .picks
+                        .ripples
+                        .iter()
+                        .skip(d.picks.page * Picks::PAGE_SIZE)
+                        .take(Picks::PAGE_SIZE)
+                        .map(|r| r.peak.ppm)
                         .collect(),
                     Sheet::Residual => d.residual_peaks().into_iter().map(|p| p.0).collect(),
                     Sheet::Integrals => d.regions.iter().map(|(a, b, _)| (a + b) * 0.5).collect(),
@@ -1889,6 +1916,24 @@ impl Workspace {
                 self.checkpoint();
                 self.docs[self.active].area_units = n;
             }
+            Msg::ZeroFill(n) => {
+                let d = &self.docs[self.active];
+                if !d.raw.processed && d.raw.axes.len() == 1 && matches!(n, 1 | 2 | 4 | 8) {
+                    self.opts.zero_fill = n;
+                }
+            }
+            Msg::KeepRipple(i) => self.keep_ripple(i),
+            Msg::RipplePage(page) => {
+                let picks = &mut self.docs[self.active].picks;
+                if page < picks.ripples.len().div_ceil(Picks::PAGE_SIZE) {
+                    picks.page = page;
+                    self.selected = Some(picks.ripples[page * Picks::PAGE_SIZE].peak.ppm);
+                    self.hover = None;
+                    self.atom = None;
+                    self.cache.clear();
+                    return self.reveal_row();
+                }
+            }
             Msg::PickLevel(level) => {
                 let d = &mut self.docs[self.active];
                 d.pick_percent = level;
@@ -1994,7 +2039,11 @@ impl Workspace {
                     plot::Action::Select(p) => {
                         self.indirect_selected = None;
                         self.selected = Some(p);
-                        self.atom = self.linked_site(&self.docs[self.active], p, None);
+                        self.atom = if self.sheet == Sheet::Ripples {
+                            None
+                        } else {
+                            self.linked_site(&self.docs[self.active], p, None)
+                        };
                     }
                     plot::Action::Integrate(a, b) => {
                         let v = process::integrate(&d.spectrum, a, b);
@@ -2266,7 +2315,11 @@ impl Workspace {
                 self.hover = None;
                 self.hover_atom = None;
                 self.selected = Some(ppm);
-                self.atom = self.linked_site(&self.docs[self.active], ppm, None);
+                self.atom = if self.sheet == Sheet::Ripples {
+                    None
+                } else {
+                    self.linked_site(&self.docs[self.active], ppm, None)
+                };
                 self.cache.clear();
             }
             Msg::FidStart => self.fid_start = !self.fid_start,

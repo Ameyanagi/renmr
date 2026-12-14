@@ -26,6 +26,14 @@ Start with the complex acquisition whenever possible. ReNMR corrects supported d
 * A weak pair flanking a much stronger ¹³C peak can reflect satellites, ringing or a second species. ReNMR retains the lines and labels them **Weak flank pair**. The automatic HSQC link excludes a flank only when the stronger line also falls in that search window. Two ordinary neighbors continue to share a window. The heuristic requires each offset to be 3–50 Hz when that member is screened, a relative offset ratio of 0.8–1.25, comparable flank heights within a factor of two and a parent at least 60 times higher.
 * The teaching example uses the 2.280 ppm singlet as a 3 H reference because the ethyl triplet can overlap a second component. Verify the reference and peak boundaries before interpreting relative integrals. Additional lines, relaxation and baseline shape can all bias the result.
 
+### Check for truncation ripples
+
+A recording can end while a strong line is still oscillating. Its [truncation sidelobes](https://pmc.ncbi.nlm.nih.gov/articles/PMC5776146/) can look like regularly spaced weak peaks. In **Process**, inspect the end of the FID. Compare **2×** and **4×** zero fill to see how the sampled line shape changes. A denser frequency grid adds no acquisition time. The 1D controls also offer 1× and 8×.
+
+When a complex 1D trace has both the original FID and at least 2× integer zero fill, ReNMR checks for a coherent signal at the parent frequency near the end of the recording. It predicts ripple spacing as 1/T in Hz, using the duration T in seconds after digital filter delay removal. A matching line must also follow the local complex oscillation over three periods, including the phase and amplitude expected from its parent. A low **Mismatch** means little unexplained complex RMS relative to the modeled ripple. It gives no probability of a chemical assignment.
+
+Review **Ripples** if the tab appears. Suspected lines go there before the 500-line limit in **Peaks**. Inspect a row and choose **Keep** if a real resonance may overlap the ripple. This restores the line to the list and recomputes the groups. **Undo** restores the previous measurements. The trace stays unchanged. The study report includes each candidate, its parent and the review decision. A processed-only import lacks this check. Dense, evenly spaced signals can leave no clear parent and no warning.
+
 ### Test the automatic measurements
 
 Run `cargo run --locked --release -p renmr --example measurement_challenge -- 888193 160`. The [generator and scorer](../crates/renmr/examples/measurement_challenge.rs) use the same noisy trace for the automatic picker and a fixed 2% cutoff. Both use the same grouping and integration routine. Add `--detail` to inspect individual seeds.
@@ -33,6 +41,8 @@ Run `cargo run --locked --release -p renmr --example measurement_challenge -- 88
 Across 1,920 synthetic processed traces, the automatic picker matched 18,294 of 19,520 physical lines, including 2,178 of 2,240 negative lines. Neither noise-only set produced a pick. The fixed 2% cutoff matched 15,083 lines and 1,575 negative lines. A fraction of the maximum alone is particularly unreliable on pure noise.
 
 The automatic method recovered 3,927 of 4,960 areas and 2,820 of 4,000 ratios within 10%. The isolated 3 H reference was specified for scoring. A missing or merged group still counts against recovery. All 640 ratios in the clear condition passed, compared with 160 of 800 in the overlap condition. In the latter, 1,407 of 1,432 observable maxima matched. Finding the maximum of an unresolved envelope does not determine the individual component areas. These synthetic checks isolate line measurement from acquisition, phasing and baseline errors.
+
+Run `cargo run --locked --release -p renmr --example ringing_challenge -- 1298953 324` to check ripple review separately. The [generator](../crates/renmr/examples/ringing_challenge.rs) uses known phase and counts one distinct maximum of the same sign within 0.28/T of each component. Across 2,268 synthetic acquisitions the picker missed 831 of 9,396 components before review. The check flagged 0 of the 8,565 matched maxima and 221,890 of 292,265 other maxima. The latter include unresolved lines and noise. An earlier run (seed 573359, 216 per class) flagged a match where a weak line coincided with a strong ripple. Always inspect weak signals before interpreting them.
 
 ## Return one step to Auto
 
