@@ -1,5 +1,5 @@
 //! Portable UTF-8 reports and calibrated, full-resolution CSV exports.
-use crate::work::{Document, Rankings, Workspace};
+use crate::work::{Document, Rankings, Workspace, unassigned_label};
 #[cfg(test)]
 use renmr::spin;
 use renmr::{case::Experiment, structure};
@@ -776,7 +776,12 @@ fn text_report(
                     }
                 }
             }
-            writeln!(out, "\nResidual maxima   {unassigned} unassigned lines   {near} near fitted sites (±22 Hz)").unwrap();
+            writeln!(
+                out,
+                "\nResidual maxima   {}   {near} near fitted sites (±22 Hz)",
+                unassigned_label(unassigned)
+            )
+            .unwrap();
             out.push_str("Check overlap, phase and line shape near fitted sites. Heights are relative to the measured maximum.\nPosition (ppm)\tHeight (%)\tObservation\n");
             for (p, height) in residuals {
                 writeln!(

@@ -31,5 +31,8 @@ pub const UI_FONT: iced::Font = iced::Font::with_name("Segoe UI");
 pub const UI_FONT: iced::Font = iced::Font::with_name("Fira Sans");
 #[cfg(target_os = "macos")]
 pub const NUM_FONT: iced::Font = iced::Font::with_name("Menlo");
-#[cfg(not(target_os = "macos"))]
+// The browser cannot supply a system monospace font to Iced's text engine.
+#[cfg(target_arch = "wasm32")]
+pub const NUM_FONT: iced::Font = UI_FONT;
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 pub const NUM_FONT: iced::Font = iced::Font::MONOSPACE;

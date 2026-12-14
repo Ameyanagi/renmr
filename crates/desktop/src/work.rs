@@ -852,6 +852,11 @@ pub(crate) fn reference_tolerance(nucleus: &str) -> f64 {
     if nucleus == "1H" { 0.04 } else { 0.5 }
 }
 
+pub(crate) fn unassigned_label(count: usize) -> String {
+    let noun = if count == 1 { "line" } else { "lines" };
+    format!("{count} unassigned {noun}")
+}
+
 pub(crate) fn snr_label(snr: f64) -> String {
     if snr.is_infinite() {
         "No measurable noise".into()
@@ -2720,7 +2725,13 @@ impl Workspace {
                         self.closed = false;
                         self.errors = errors;
                         self.results = None;
-                        self.status = format!("Opened {} experiments", self.docs.len() - index);
+                        let count = self.docs.len() - index;
+                        let noun = if count == 1 {
+                            "experiment"
+                        } else {
+                            "experiments"
+                        };
+                        self.status = format!("Opened {count} {noun}");
                     }
                     Ok(Work::Difference(d)) => {
                         self.checkpoint();

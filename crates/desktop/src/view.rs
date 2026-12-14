@@ -316,7 +316,7 @@ impl Workspace {
             if self.can_restore() {
                 head = head.push(hint(
                     tool(Icon::Undo, "Undo", Msg::Restore, false),
-                    "Undo analysis change   ⌘Z / Ctrl+Z",
+                    "Undo analysis change   Cmd+Z / Ctrl+Z",
                 ))
             }
             head = head
@@ -351,7 +351,7 @@ impl Workspace {
                 ))
                 .push(hint(
                     tool(Icon::Side, "", Msg::Panel, self.closed),
-                    "Toggle inspector   ⌘B / Ctrl+B",
+                    "Toggle inspector   Cmd+B / Ctrl+B",
                 ));
         } else {
             head = head.push(gap());
@@ -659,9 +659,9 @@ impl Workspace {
             } else if self.pan {
                 "Drag to pan   ·   Esc to zoom"
             } else if phase_mode {
-                "Vertical drag    ·    Left = zero order    ·    Right = first order    ·    Alt / ⌥ for fine control"
+                "Vertical drag    ·    Left = zero order    ·    Right = first order    ·    Alt / Option for fine control"
             } else {
-                "Drag to zoom    ·    Scroll to zoom    ·    Alt / ⌥ scroll for gain"
+                "Drag to zoom    ·    Scroll to zoom    ·    Alt / Option scroll for gain"
             };
             let mut foot = row![].align_y(Center).spacing(9);
             if let Some(err) = self.errors.first() {

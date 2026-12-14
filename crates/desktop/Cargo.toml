@@ -16,7 +16,7 @@ iced = {version = "0.14", default-features = false, features = ["canvas", "svg",
 rfd = "0.15"
 
 [target.'cfg(target_arch="wasm32")'.dependencies]
-iced = {version = "0.14", default-features = false, features = ["webgl", "advanced"]}
+iced = {version = "0.14", default-features = false, features = ["webgl", "advanced", "web-colors"]}
 wasm-bindgen = "=0.2.128"
 wasm-bindgen-futures = "0.4"
 web-sys = {version = "0.3", features = ["Window","Document","HtmlInputElement","FileList","File","Blob","HtmlElement","Url","HtmlAnchorElement"]}

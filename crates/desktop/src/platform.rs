@@ -76,7 +76,7 @@ mod browser {
     async fn clipboard_text(promise: Promise) -> renmr::Result<String> {
         JsFuture::from(promise)
             .await
-            .map_err(|_| "Browser blocked clipboard access. Use Ctrl+V or ⌘V to paste.")?
+            .map_err(|_| "Browser blocked clipboard access. Use Ctrl+V or Cmd+V to paste.")?
             .as_string()
             .filter(|text| !text.trim().is_empty())
             .ok_or_else(|| "Copy text first. In ReShiki, use Copy as… → SMILES or MOL.".into())

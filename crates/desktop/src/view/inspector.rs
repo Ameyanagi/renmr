@@ -353,8 +353,7 @@ impl Workspace {
                                 items = items.push(
                                     button(
                                         row![
-                                            txt(format!("{separate} unassigned lines"), 12., WARN)
-                                                .font(MED),
+                                            txt(unassigned_label(separate), 12., WARN).font(MED),
                                             gap(),
                                             sub(format!("{near} near fit")),
                                             icon(Icon::Right, MUTED, 13.)

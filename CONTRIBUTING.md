@@ -16,6 +16,16 @@ The first command tests the Rust library. The second tests the GUI. For browser
 changes, also build the WebAssembly app and try the affected workflow. See
 [Builds and checks](README.md#builds-and-checks) for setup and workspace checks.
 
+After `scripts/build-web.sh`, check the offline app with software rendering.
+The check verifies that the bundled study draws its trace, axis values,
+signal centers and magnified multiplet. Use `--screenshot workspace.png`
+to keep a capture, or `--executable PATH` to select an existing browser.
+
+```sh
+uv run --no-project --with playwright==1.65.3 python -m playwright install --only-shell chromium
+uv run --no-project --with playwright==1.65.3 --with Pillow==13.0.0 python scripts/check-web.py
+```
+
 For a numerical fix, add a regression test with a known result, units and a
 justified tolerance. For a visible change, compare the same input at the same
 scale before and after.
