@@ -320,8 +320,15 @@ pub(super) fn check_edges(
                     break;
                 };
                 let trial = super::local_prior(&start);
-                let fit =
-                    super::fit_trace(&trial, &trial, ppm, measured, mhz, Some(pairs), &cancelled)?;
+                let fit = super::fit_trace(
+                    &trial,
+                    &trial,
+                    ppm,
+                    measured,
+                    mhz,
+                    super::FitModel::Local(pairs),
+                    &cancelled,
+                )?;
                 let Some(error) = local_relative_error(initial, ppm, measured, &fit.residual, mhz)
                 else {
                     continue;

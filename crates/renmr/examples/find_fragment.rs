@@ -54,7 +54,17 @@ fn main() -> Result<()> {
             })
         })
         .collect();
+    let methylene = fit.methylene.map(|review| match review {
+        spin::MethyleneReview::Unresolved => json!({"decision":"review_pooled"}),
+        spin::MethyleneReview::Split {
+            pooled_error, sensitive_to_singlet, local_residual
+        } => json!({
+            "decision":"split", "assumed_j_signs":{"geminal":"negative","vicinal":"nonnegative"},
+            "pooled_error":pooled_error, "sensitive_to_singlet":sensitive_to_singlet, "local_residual":local_residual
+        }),
+    });
     let report = json!({
+        "methylene":methylene,
         "structure":args[1], "frequency_mhz":mhz, "mode":mode, "ambiguous":alternative.is_some(),
         "alternative":alternative.map(|a|json!({"shifts_ppm":a.shifts_ppm,"window_error_before_satellites":a.window_error})), "poor_match":fit.poor_match,
         "sites":sites, "couplings":edges, "fwhm_hz":fit.system.linewidth_hz,

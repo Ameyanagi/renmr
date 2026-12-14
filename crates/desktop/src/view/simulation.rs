@@ -305,6 +305,11 @@ impl Workspace {
             }
         }
         let mut pairs = column![].spacing(5).padding([7, 16]);
+        if let Some(renmr::spin::MethyleneReview::Split { .. }) =
+            fitted.and_then(|a| a.fit.methylene)
+        {
+            pairs = pairs.push(sub("CH₂ signs assumed · ²J negative, ³J ≥ 0").color(WARN));
+        }
         for (i, j) in system.couplings.iter().enumerate() {
             let mut pair = row![txt(format!("{}–{}", site(j.a), site(j.b)), 13., INK).font(MED)]
                 .align_y(Center)

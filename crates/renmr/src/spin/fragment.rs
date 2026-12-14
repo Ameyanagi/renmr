@@ -585,7 +585,15 @@ pub fn find_fragment(
             continue;
         }
         let prior = super::local_prior(&system);
-        let fit = super::fit_trace(&prior, &prior, ppm, measured, mhz, Some(&[]), &cancelled)?;
+        let fit = super::fit_trace(
+            &prior,
+            &prior,
+            ppm,
+            measured,
+            mhz,
+            super::FitModel::Local(&[]),
+            &cancelled,
+        )?;
         let Some(error) = super::local_relative_error(&system, ppm, measured, &fit.residual, mhz)
         else {
             continue;
@@ -669,7 +677,7 @@ pub fn assign_protons(
         });
     let metal = molecule.atoms.iter().any(|a| a.element == "Ru");
     if !eligible || !metal {
-        let fit = super::fit_with_cancel(&prediction.system, ppm, measured, mhz, &cancelled)?;
+        let mut fit = super::fit_with_cancel(&prediction.system, ppm, measured, mhz, &cancelled)?;
         if !eligible
             || !complete
             || (!fit.poor_match
@@ -679,7 +687,7 @@ pub fn assign_protons(
             if !eligible
                 && !metal
                 && let Some(trial) =
-                    methylene::try_split(&prediction, &fit, ppm, measured, mhz, &cancelled)?
+                    methylene::try_split(&prediction, &mut fit, ppm, measured, mhz, &cancelled)?
             {
                 return Ok(trial);
             }

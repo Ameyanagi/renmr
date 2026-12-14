@@ -48,9 +48,13 @@ The usual whole-trace fit pools protons on each parent. For a single connected n
 1. Run `python3 scripts/sample-measurements.py target/practice` with NumPy installed. Open **PGMEA-overlap.dx**. Paste `CC(COC)OC(=O)C` in **Structure** and select **Fit & assign**. Leave all starts at their defaults.
 2. Zoom around 3.46 ppm. **Assignments** lists two protons on C3 and a methoxy group on C5. The measured area covers all five protons together. A good total area alone cannot separate these sites.
 3. In **Simulation**, compare the estimated starts and the fitted shifts, couplings and width. Use **Offset** to check whether the smaller lines near 3.52 ppm agree. Inspect the methine near 5.04 ppm too. Both regions constrain the vicinal couplings.
-4. Check the report for the pooled and split residuals. In this synthetic 400 MHz example they are about 19% and 1.35%. The fitted couplings from the methine to C3a and C3b are about 3.93 and 6.80 Hz. The generator used 3.80 and 6.80 Hz. The assumed negative geminal sign and the a/b labels do not establish stereochemistry.
+4. Check the report for the pooled and split residuals. In this synthetic 400 MHz example they are 18.65% and 1.25%. The methine couplings to C3a and C3b fit at 3.77 and 6.80 Hz, against 3.80 and 6.80 Hz in the generator. The geminal J fits at −11.10 Hz. **Simulation** and the report show the sign assumptions. The a/b labels do not establish stereochemistry.
 
-The [split test](../crates/renmr/src/spin/fragment/methylene.rs) estimates the singlets, searches the methine and methylene regions together and refits the original spectrum with a common intensity and width. Each new vicinal coupling can move independently around the pooled estimate, with a search scale of at least 4 Hz for free couplings. The trial needs resolved inner lines and at least 70% signal support at every site. The whole-trace residual must fall by at least two percentage points and by at least a quarter of its original value. The fit must also pass both local checks. This test has limited scope. Strong overlap or an incorrect line shape can still mask a split or bias a coupling.
+The [split test](../crates/renmr/src/spin/fragment/methylene.rs) estimates the overlapping singlet two ways. One uses its measured apex and the other uses the proton count at the pooled signal scale. A methylene line can inflate the apex. Each search uses a temporary subtraction to find candidate parameters and then refits **the original unsubtracted spectrum** with a common intensity scale and width. No peak is removed from the measurement.
+
+A single vicinal estimate for pooled CH₂ protons cannot supply two independent measurements. The split fit uses the prior widths to limit the search, with at least a 4 Hz search scale for the free vicinal couplings. It removes the quadratic J penalty on edges touching the split pair. The methyl coupling retains its ordinary prior. This trial assumes −18 to −5 Hz for the geminal J and 0 to 14 Hz for each vicinal J to the methine. It cannot determine those signs. A different relative sign can also bias the fitted magnitudes.
+
+**Read the cautions.** The trial needs resolved inner lines and at least 70% signal support at every site. The whole-trace residual must fall by at least two percentage points and by at least a quarter of its original value. Both local checks must pass. A singlet sensitivity warning means only one start passed or the accepted shifts or couplings differ by more than half the pooled linewidth after matching a/b by shift. If that happens and significant local intensity remains unexplained, ReNMR keeps the pooled result for review. The warning about a pooled doublet means the data may still support different interpretations.
 
 The independent count screen keeps its original observations and score. Extra centers explained by resolved transitions of the same well-supported, low-residual split fit receive a review note. Separate missing sites, major unexplained lines and conflicts in other experiments remain visible.
 
@@ -62,6 +66,12 @@ python3 scripts/check-methylenes.py target/release/examples/find_fragment --coun
 ```
 
 Each random draw produces a resolved split, an equivalent pair, an equivalent pair with impurities and an unresolved pair. The generator and scorer use Python and NumPy. The fitting process receives only an anonymous JCAMP spectrum and one of three SMILES orderings. Errors are maxima across the whole model in Hz. A blank error cell means the split was absent or the control has no resolved split to score.
+
+Add `--keep target/inspect-pgmea` for a new directory of JCAMP inputs, analytic line lists and JSON results. Compare the shift-ordered methylene couplings with the generated truth only after the fit. The generator keeps the answer files out of the fitting process. The four spectra in each `--signs` draw instead use identical shift, width and noise draws with the original signs, all signs reversed, the geminal sign reversed and one vicinal sign reversed. This mode scores **magnitudes** and includes pooled outcomes as missing estimates.
+
+```sh
+python3 scripts/check-methylenes.py target/release/examples/find_fragment --signs --count 64 --seed 2130849
+```
 
 An explicitly bonded Ru atom can supply ligand connectivity in ReShiki, V2000 or bracketed SMILES. Ru contributes no predicted shifts or couplings. Inspect hydrogen counts when coordination is drawn differently from ordinary single bonds. When a single supported ligand network is present, ReNMR searches it directly and excludes uncoupled parent sites. The search does not model Ru–H signals or simulate the full metal complex.
 

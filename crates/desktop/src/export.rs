@@ -877,6 +877,28 @@ fn text_report(
             )
             .unwrap();
         }
+        if let Some(renmr::spin::MethyleneReview::Split {
+            pooled_error,
+            sensitive_to_singlet,
+            local_residual,
+        }) = fit.methylene
+        {
+            writeln!(
+                out,
+                "\nCH₂ test · pooled residual {:.2}% · split residual {:.2}%",
+                pooled_error * 100.,
+                fit.relative_error * 100.
+            )
+            .unwrap();
+            out.push_str("Assumed ²JHH < 0 and ³JHH ≥ 0 for this pair. Magnitudes depend on these assumptions. The fit does not determine the signs.\n");
+            out.push_str("For edges touching the split pair, σ sets search bounds without a quadratic penalty. Other priors are unchanged.\n");
+            if sensitive_to_singlet {
+                out.push_str("The two initial estimates of singlet intensity did not give consistent accepted solutions.\n");
+            }
+            if local_residual {
+                out.push_str("Check the CH and CH₂ residuals before interpreting J.\n");
+            }
+        }
         if !fit.system.couplings.is_empty() {
             out.push_str("\nCouplings\nSites\tPrior (Hz)\tStart (Hz)\tσ (Hz)\tFit (Hz)\n");
             for ((j, p), init) in fit
