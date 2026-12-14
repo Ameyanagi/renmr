@@ -93,11 +93,13 @@ fn independent_integrals_resize_split_and_preserve_the_chosen_reference() {
     let d = &w.docs[0];
     assert_eq!(d.regions.len(), 3);
     assert!((d.regions[0].2 + d.regions[1].2 - area).abs() < 1e-7 * area);
-    assert_eq!(d.region_reference, 2);
+    assert_eq!(d.region_reference, Some(2));
     send(&mut w, Msg::RemoveRegion(0));
-    assert_eq!(w.docs[0].region_reference, 1);
+    assert_eq!(w.docs[0].region_reference, Some(1));
     assert_eq!(w.docs[0].integral_units, Some(3));
     send(&mut w, Msg::RemoveRegion(1));
+    assert!(w.docs[0].region_reference.is_none());
+    assert_eq!(w.docs[0].relative_integral(0), None);
     assert!(w.docs[0].integral_units.is_none());
     send(&mut w, Msg::Restore);
     assert_eq!(w.docs[0].integral_units, Some(3));
@@ -112,7 +114,7 @@ fn measurement_edits_prevent_double_counting_and_make_auto_ranges_editable() {
     let d = &w.docs[0];
     assert_eq!(d.regions.len(), d.groups.len());
     assert_eq!(d.integral_units, Some(3));
-    assert!((d.relative_integral(d.region_reference).unwrap() - 3.).abs() < 1e-6);
+    assert!((d.relative_integral(d.region_reference.unwrap()).unwrap() - 3.).abs() < 1e-6);
     for (r, g) in d.regions.iter().zip(&d.groups) {
         assert_eq!(r.2, g.area);
     }
@@ -226,7 +228,7 @@ fn integral_tab_tracks_signals_until_boundaries_change() {
     assert_eq!(w.tool, Tool::Integrate);
     let count = w.docs[0].groups.len();
     assert_eq!(w.docs[0].regions.len(), count);
-    let i = w.docs[0].region_reference;
+    let i = w.docs[0].region_reference.unwrap();
     send(&mut w, Msg::Units(6));
     assert_eq!(w.docs[0].area_units, 6);
     let (hi, lo, area) = w.docs[0].regions[i];
@@ -260,7 +262,7 @@ fn integral_tab_tracks_signals_until_boundaries_change() {
 fn apply_area_edits_requires_intact_line_membership_and_is_reversible() {
     let mut w = demo();
     send(&mut w, Msg::Integration);
-    let i = w.docs[0].region_reference;
+    let i = w.docs[0].region_reference.unwrap();
     let (hi, lo, original) = w.docs[0].regions[i];
     let ppm = w.docs[0].groups[i].ppm;
     send(&mut w, Msg::Plot(Action::Resize(i, hi + 0.004, lo)));
@@ -319,7 +321,7 @@ fn reopening_edits_does_not_reset_the_calibrated_area_for_drift_checks() {
     send(&mut w, Msg::Integration);
     send(&mut w, Msg::Units(6));
     let d = &w.docs[0];
-    let i = d.region_reference;
+    let i = d.region_reference.unwrap();
     let (hi, lo, area) = d.regions[i];
     let center = d.area_group().unwrap().ppm;
     let bound = |fraction: f64| {

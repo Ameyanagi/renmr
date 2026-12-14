@@ -591,7 +591,7 @@ impl Workspace {
                                 items = items.push(sub("The brown line joins the endpoints. Peaks or noise there bias this estimate. Calibration uses the original area."));
                             }
                             if d.picks.below_cutoff([lo, hi]) {
-                                items = items.push(sub("Weak manual line inside. Check noise and baseline before trusting the area.").color(WARN));
+                                items = items.push(sub("Weak or unresolved manual line inside. Check noise and baseline before trusting the area.").color(WARN));
                             }
                             let mut inside =
                                 d.peaks.iter().copied().filter(|p| (lo..=hi).contains(p));
@@ -751,7 +751,7 @@ impl Workspace {
                         if line && d.picks.below_cutoff([p, p])
                             || !line && group.is_some_and(|g| d.picks.below_cutoff(g.interval_ppm))
                         {
-                            items = items.push(sub("Below auto cutoff. Check noise and nearby tails before trusting this area.").color(WARN));
+                            items = items.push(sub("Weak or unresolved after smoothing. Check noise and nearby tails before trusting this area.").color(WARN));
                         }
                         if let Some(issue) = group.and_then(|g| d.signal_issue(g)) {
                             items = items.push(

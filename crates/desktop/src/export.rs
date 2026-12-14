@@ -482,7 +482,7 @@ fn text_report(
             out,
             "\nSignal checks   {}",
             if q.issues.is_empty() {
-                "No flags in these checks. Verify weak signals visually."
+                "No trace-wide flags. Review weak signals and areas separately."
             } else {
                 "Review signal"
             }
@@ -613,7 +613,18 @@ fn text_report(
             Some(n) => format!("{n} units"),
             None => "1 (area ratios)".into(),
         };
-        writeln!(out,"\nCustom integrals · measured independently of Signals\nReference region {} · absolute area = {calibration}\nRegion\tFrom (ppm)\tTo (ppm)\tArea (intensity × ppm)\tRelative",d.region_reference+1).unwrap();
+        out.push_str("\nCustom integrals · measured independently of Signals\n");
+        if let Some(i) = d.region_reference {
+            writeln!(
+                out,
+                "Reference region {} · absolute area = {calibration}",
+                i + 1
+            )
+            .unwrap();
+        } else {
+            out.push_str("No reference selected · relative areas unavailable\n");
+        }
+        out.push_str("Region\tFrom (ppm)\tTo (ppm)\tArea (intensity × ppm)\tRelative\n");
         for (i, (a, b, v)) in d.regions.iter().enumerate() {
             let value = d
                 .relative_integral(i)
@@ -655,12 +666,12 @@ fn text_report(
                 .unwrap();
             }
             if d.picks.below_cutoff([lo, hi]) {
-                writeln!(out,"Region {} includes a line below the auto cutoff. Check baseline and neighboring tails.", i+1).unwrap();
+                writeln!(out,"Region {} includes a weak or unresolved manual line. Check baseline and neighboring tails.", i+1).unwrap();
             }
         }
     }
     if d.spectrum.axes.len() == 1 {
-        writeln!(out,"\nPicked lines in ppm, descending shift\n{} automatic detections (limit 500), {} current peaks · minimum auto excursion {:.4e}\nShift (ppm)\tSample (a.u.)\tHeight (% of largest absolute sample)\tSource",d.picks.total,d.peaks.len(),d.picks.threshold).unwrap();
+        writeln!(out,"\nPicked lines in ppm, descending shift\n{} automatic detection{} (limit 500), {} current peak{} · minimum auto excursion {:.4e}\nShift (ppm)\tSample (a.u.)\tHeight (% of largest absolute sample)\tSource",d.picks.total,if d.picks.total == 1 { "" } else { "s" },d.peaks.len(),if d.peaks.len()==1 { "" } else { "s" },d.picks.threshold).unwrap();
         for line in d.picks.lines() {
             writeln!(
                 out,
@@ -746,6 +757,8 @@ fn text_report(
         } else {
             out.push_str(" = 1.00 area ratio · H count not set\n");
         }
+    } else if !groups.is_empty() {
+        out.push_str("No signal reference selected · area ratios unavailable\n");
     }
     if let Some((measured, model)) = d.matched_h() {
         writeln!(out,"Matched windows only   {measured:.2} relative H / {model} model H · includes the reference if matched. Check overlap and relaxation.").unwrap();
@@ -778,7 +791,7 @@ fn text_report(
                 origin => origin,
             };
             let note = if d.picks.below_cutoff(m.interval_ppm) {
-                let weak = "Below auto cutoff · noise and nearby tails can bias the area";
+                let weak = "Below auto cutoff for height or prominence · noise and nearby tails can bias the area";
                 if note == "—" {
                     weak.into()
                 } else {
@@ -1389,7 +1402,7 @@ mod tests {
         let _ = w.update(Msg::Normalize(g));
         let _ = w.update(Msg::UseModelCount);
         let _ = w.update(Msg::Integration);
-        let i = w.docs[0].region_reference;
+        let i = w.docs[0].region_reference.unwrap();
         let (hi, lo, _) = w.docs[0].regions[i];
         let _ = w.update(Msg::Plot(Action::Resize(i, hi + 0.002, lo)));
         assert!(w.docs[0].custom_ranges);
@@ -1474,7 +1487,7 @@ mod tests {
             adjusted_signals: false,
             integral_units: None,
             integral_basis: crate::work::AreaBasis::Ratio,
-            region_reference: 0,
+            region_reference: None,
             regions: vec![],
             region_checks: vec![],
             signal_checks: vec![],

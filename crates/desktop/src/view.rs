@@ -742,7 +742,7 @@ impl Workspace {
                 ) {
                     (Icon::Warning, "Check ripples", WARN)
                 } else if q.issues.is_empty() {
-                    (Icon::Check, "Signal checks", MUTED)
+                    (Icon::Adjust, "Trace checks", MUTED)
                 } else {
                     (Icon::Warning, "Review signal", WARN)
                 };
@@ -755,10 +755,9 @@ impl Workspace {
                     .padding([3, 6])
                     .style(flat(false))
                     .on_press(Msg::Tab(Tab::Process)),
-                    q.issues
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "View signal checks for the applied spectrum".into()),
+                    q.issues.first().cloned().unwrap_or_else(|| {
+                        "View processing checks. Inspect weak lines and areas separately.".into()
+                    }),
                 ));
             }
             if size.width > 1040. || (d.quality.is_none() && size.width > 900.) {

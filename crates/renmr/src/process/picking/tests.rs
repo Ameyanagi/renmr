@@ -154,3 +154,22 @@ fn slow_baseline_wander_is_not_a_resolved_line() {
     }
     assert!(auto_peaks(&d).is_empty());
 }
+
+#[test]
+fn reviewing_both_signs_preserves_automatic_polarity_and_raw_apex_indices() {
+    let mut d = spectrum(
+        &[(800., 1., 4.), (3000., -0.8, 4.), (5000., 0.0006, 4.)],
+        0.,
+        0,
+    );
+    for signed in [false, true] {
+        d.mixed_sign = Some(signed);
+        let (auto, resolved) = PeakDetection::with_manual_review(&d);
+        assert_eq!(resolved, [800, 3000]);
+        let previous = detect_peaks(&d);
+        assert_eq!(auto.threshold, previous.threshold);
+        let indices = |v: &[Peak]| v.iter().map(|p| p.index).collect::<Vec<_>>();
+        assert_eq!(indices(&auto.peaks), indices(&previous.peaks));
+        assert_eq!(auto.peaks.len(), if signed { 2 } else { 1 });
+    }
+}

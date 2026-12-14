@@ -390,7 +390,7 @@ impl Workspace {
                                 Icon::Target,
                                 "",
                                 Msg::RegionReference(i),
-                                i == d.region_reference,
+                                Some(i) == d.region_reference,
                             ),
                             "Set this region as the area reference",
                         ))
@@ -649,6 +649,8 @@ impl Workspace {
                         if g.additional_lines > 0 {
                             sheet=sheet.push(container(txt(format!("Reference at {:.3} ppm includes {} extra line(s). Check overlap or choose another target.",g.ppm,g.additional_lines),12.,WARN)).padding([4,20]));
                         }
+                    } else if !d.groups.is_empty() {
+                        sheet = sheet.push(container(sub("No automatic reference · choose a reliable signal with its target icon").color(WARN)).padding([5,16]));
                     }
                     waveform = w > 600.;
                     head = vec!["Pattern", "Center (ppm)", "J (Hz)", d.area_label()];
@@ -670,7 +672,7 @@ impl Workspace {
                         }
                         content = content
                             .push(if weak {
-                                hint(txt(format!("{note} · weak"),13.,WARN).width(Fill), "Below auto cutoff. The area may include noise, baseline drift or a neighboring line.")
+                                hint(txt(format!("{note} · weak"),13.,WARN).width(Fill), "Weak or unresolved after smoothing. Check noise, baseline and nearby tails.")
                             } else {
                                 label(note)
                             })
@@ -912,11 +914,11 @@ impl Workspace {
                             Msg::Integration,
                             self.tool == Tool::Integrate,
                         ));
-                    } else {
+                    } else if let Some(reference) = d.region_reference {
                         let label = if !d.custom_ranges && w > 915. {
-                            format!("Ref {} ppm", shift(d.groups[d.region_reference].ppm))
+                            format!("Ref {} ppm", shift(d.groups[reference].ppm))
                         } else {
-                            format!("Ref #{}", d.region_reference + 1)
+                            format!("Ref #{}", reference + 1)
                         };
                         controls = controls.push(sub(label));
                         for n in [1, 2, 3, 4, 6, 9] {
@@ -946,6 +948,11 @@ impl Workspace {
                                     "Clear calibration and show area ratios",
                                 ));
                         }
+                    } else {
+                        controls = controls.push(
+                            sub("Choose a reference with the target icon to show ratios")
+                                .color(WARN),
+                        );
                     }
                     controls = controls.push(gap());
                     if !d.regions.is_empty() {
@@ -992,7 +999,7 @@ impl Workspace {
                             None,
                             row![
                                 {
-                                    let name = if i == d.region_reference {
+                                    let name = if Some(i) == d.region_reference {
                                         format!("{} · ref", i + 1)
                                     } else {
                                         (i + 1).to_string()

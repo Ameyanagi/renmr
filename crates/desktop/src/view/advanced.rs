@@ -249,7 +249,7 @@ impl Workspace {
                     ].spacing(5);
                     if q.issues.is_empty() {
                         checks = checks.push(sub(
-                            "No flags in these checks. Verify weak signals visually.",
+                            "No trace-wide flags. Review weak signals and areas separately.",
                         ));
                     }
                     for issue in &q.issues {
