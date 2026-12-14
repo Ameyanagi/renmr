@@ -31,6 +31,8 @@ pub struct Dataset {
     pub solvent: String,
     pub scans: Option<u32>,
     pub receiver_gain: Option<f64>,
+    /// Numeric parameter varied in an individual VNMR 1D array, when present.
+    pub array_step: Option<varian::ArrayStep>,
     pub axes: Vec<Axis>,
     /// Row major, direct axis fastest. Paired indirect modes alternate two rows per increment.
     pub data: Vec<C>,
