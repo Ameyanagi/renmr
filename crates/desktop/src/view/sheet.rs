@@ -548,7 +548,7 @@ impl Workspace {
                         let automatic = d.area_reference.is_none() && !d.area_calibrated();
                         let mut controls = row![
                             hint(
-                                sub(format!("{} · {} ppm", if automatic { "Auto ref" } else if d.area_basis == AreaBasis::Model { "Model ref" } else { "Ref" }, shift(g.ppm))).width(155),
+                                sub(format!("{} · {} ppm", if automatic { "Auto ref" } else if matches!(d.area_basis, AreaBasis::Model(_)) { "Model ref" } else { "Ref" }, shift(g.ppm))).width(155),
                                 "Set a known H count for this signal. Use a target in the table to choose another signal.",
                             )
                         ].align_y(Center).spacing(4).padding([1, 16]);

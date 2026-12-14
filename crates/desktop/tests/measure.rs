@@ -291,3 +291,41 @@ fn integral_midpoints_never_become_apparent_signal_shifts() {
     send(&mut w, Msg::Sheet(Sheet::Signals));
     assert_eq!(w.selected, None);
 }
+
+#[test]
+fn reopening_edits_does_not_reset_the_calibrated_area_for_drift_checks() {
+    let mut w = demo();
+    send(&mut w, Msg::Integration);
+    send(&mut w, Msg::Units(6));
+    let d = &w.docs[0];
+    let i = d.region_reference;
+    let (hi, lo, area) = d.regions[i];
+    let center = d.area_group().unwrap().ppm;
+    let bound = |fraction: f64| {
+        let (mut low, mut high) = (lo, center);
+        for _ in 0..32 {
+            let mid = (low + high) / 2.;
+            if process::integrate(&d.spectrum, hi, mid) > fraction * area {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        assert!(high < center);
+        high
+    };
+    let (first, second) = (bound(0.9), bound(0.81));
+    send(&mut w, Msg::Plot(Action::Resize(i, hi, first)));
+    assert_eq!(w.docs[0].integral_units, Some(6));
+    send(&mut w, Msg::ApplySignalRanges);
+    assert_eq!(w.sheet, Sheet::Signals);
+    send(&mut w, Msg::Integration);
+    send(&mut w, Msg::Plot(Action::Resize(i, hi, second)));
+    assert_eq!(w.docs[0].integral_units, None);
+    assert!(w.status.contains("confirm"));
+    send(&mut w, Msg::Restore);
+    assert_eq!(w.docs[0].integral_units, Some(6));
+    send(&mut w, Msg::Candidate("CCOC".into()));
+    assert!(w.docs[0].area_calibrated());
+    assert_eq!(w.docs[0].integral_units, Some(6));
+}

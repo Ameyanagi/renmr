@@ -44,6 +44,7 @@ pub struct Document {
     pub custom_ranges: bool,
     pub(crate) adjusted_signals: bool,
     pub integral_units: Option<usize>,
+    pub(crate) integral_basis: AreaBasis,
     pub region_reference: usize,
     pub regions: Vec<(f64, f64, f64)>,
     pub view: plot::View,
@@ -86,6 +87,7 @@ impl Document {
             custom_ranges: false,
             adjusted_signals: false,
             integral_units: None,
+            integral_basis: AreaBasis::Ratio,
             region_reference: 0,
             regions: vec![],
             view: Default::default(),
@@ -146,12 +148,23 @@ pub enum FragmentStatus {
     Ambiguous,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Keep the measured area at calibration through later boundary edits.
+/// A user can adjust an edge several times before applying it to Signals.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum AreaBasis {
     Ratio,
-    Manual,
-    Example,
-    Model,
+    Manual(f64),
+    Example(f64),
+    Model(f64),
+}
+
+impl AreaBasis {
+    fn anchor(self) -> Option<f64> {
+        match self {
+            Self::Ratio => None,
+            Self::Manual(a) | Self::Example(a) | Self::Model(a) => Some(a),
+        }
+    }
 }
 
 /// Keep sub-percent impurities distinct from a measured zero in compact tables.
@@ -325,6 +338,23 @@ impl Document {
     }
     pub fn area_calibrated(&self) -> bool {
         self.area_basis != AreaBasis::Ratio
+    }
+
+    /// Model counts belong to the fit that suggested them. Preserve the
+    /// reference location, edited boundaries and independent manual counts.
+    fn replace_analysis(&mut self, next: Option<Arc<Analysis>>) -> bool {
+        self.analysis = next;
+        let signals = matches!(self.area_basis, AreaBasis::Model(_));
+        let regions = matches!(self.integral_basis, AreaBasis::Model(_));
+        if signals {
+            self.area_units = 1;
+            self.area_basis = AreaBasis::Ratio;
+        }
+        if regions {
+            self.integral_units = None;
+            self.integral_basis = AreaBasis::Ratio;
+        }
+        signals || regions && self.custom_ranges
     }
 
     // A model can suggest the count of one isolated, well reproduced signal.
@@ -950,13 +980,15 @@ fn example_set() -> Result<Vec<Document>> {
     let mut h = example()?;
     // Explicit calibration for this teaching example only, never inferred from a proposed structure.
     // In the practice sample the ethyl triplet overlaps a second component.
-    h.area_reference = h
+    if let Some(g) = h
         .groups
         .iter()
         .find(|g| (g.ppm - 2.28).abs() < 0.01 && g.label == "s")
-        .map(|g| g.ppm);
-    h.area_units = 3;
-    h.area_basis = AreaBasis::Example;
+    {
+        h.area_reference = Some(g.ppm);
+        h.area_units = 3;
+        h.area_basis = AreaBasis::Example(g.area);
+    }
     h.name = "Ethyl acetoacetate/¹H".into();
     let carbon = renmr::read(&[
         (
@@ -1162,6 +1194,9 @@ impl Workspace {
         if source != self.source {
             self.checkpoint();
             self.set_structure(source);
+            if matches!(self.tool, Tool::Integrate | Tool::Pick | Tool::Split) {
+                self.tool = Tool::Zoom;
+            }
             self.sheet = Sheet::Signals;
         }
         self.tab = Tab::Structure;
@@ -1404,8 +1439,9 @@ impl Workspace {
         self.status.clear();
         self.molecule = None;
         self.atom = None;
+        let mut cleared_count = false;
         for d in &mut self.docs {
-            d.analysis = None;
+            cleared_count |= d.replace_analysis(None);
             d.parked = Default::default();
         }
         self.cache.clear();
@@ -1418,6 +1454,10 @@ impl Workspace {
                 }
                 Err(e) => self.status = e,
             }
+        }
+        if cleared_count && self.status.is_empty() {
+            self.status =
+                "Structure changed · model counts cleared. Confirm the reference again.".into();
         }
     }
     pub fn select(&mut self, i: usize) {
@@ -2144,23 +2184,21 @@ impl Workspace {
                 if n == 0 || (d.area_calibrated() && d.area_units == n) {
                     return Task::none();
                 }
-                let Some(ppm) = d.area_group().map(|g| g.ppm) else {
+                let Some((ppm, area)) = d.area_group().map(|g| (g.ppm, g.area)) else {
                     return Task::none();
                 };
                 self.checkpoint();
                 let d = &mut self.docs[self.active];
                 d.area_reference = Some(ppm);
                 d.area_units = n;
-                d.area_basis = if matches!(msg, Msg::UseModelCount) {
-                    self.sheet = Sheet::Signals;
-                    self.sheet_hidden = false;
+                if matches!(msg, Msg::UseModelCount) {
+                    d.area_basis = AreaBasis::Model(area);
                     self.status = format!(
                         "Using the proposed {n} H at {ppm:.3} ppm · verify this reference independently"
                     );
-                    AreaBasis::Model
-                } else {
-                    AreaBasis::Manual
-                };
+                    return self.update(Msg::Sheet(Sheet::Signals));
+                }
+                d.area_basis = AreaBasis::Manual(area);
             }
             Msg::ZeroFill(n) => {
                 let d = &self.docs[self.active];
@@ -2725,7 +2763,7 @@ impl Workspace {
                         results.fits.iter().find(|(name, _)| name == &self.source)
                 {
                     self.simulation = Default::default();
-                    self.docs[self.active].analysis = Some(fit.clone());
+                    self.docs[self.active].replace_analysis(Some(fit.clone()));
                     self.atom = self.selected.and_then(|p| self.docs[self.active].site(p));
                     self.cache.clear();
                     self.sheet = Sheet::Assignments;
@@ -2785,7 +2823,7 @@ impl Workspace {
                 self.sheet = Sheet::Signals;
                 self.atom = None;
                 for doc in &mut self.docs {
-                    doc.analysis = None;
+                    doc.replace_analysis(None);
                 }
                 self.cache.clear();
                 self.results = None
@@ -3152,8 +3190,19 @@ impl Workspace {
                                 && near.next().is_none()
                             {
                                 d.area_reference = Some(g.ppm);
-                                d.area_units = old.area_units;
-                                d.area_basis = old.area_basis;
+                                d.area_basis = match old.area_basis {
+                                    AreaBasis::Model(_) => {
+                                        normalization =
+                                            " · model count cleared, confirm the reference again";
+                                        AreaBasis::Ratio
+                                    }
+                                    AreaBasis::Manual(_) => AreaBasis::Manual(g.area),
+                                    AreaBasis::Example(_) => AreaBasis::Example(g.area),
+                                    AreaBasis::Ratio => AreaBasis::Ratio,
+                                };
+                                if d.area_calibrated() {
+                                    d.area_units = old.area_units;
+                                }
                             } else {
                                 normalization =
                                     " · integration reference lost, reset to area ratios";
@@ -3167,7 +3216,7 @@ impl Workspace {
                         *old = *d;
                         if shared {
                             for doc in &mut self.docs {
-                                doc.analysis = None;
+                                doc.replace_analysis(None);
                             }
                         }
                         self.select(self.active);
@@ -3215,7 +3264,10 @@ impl Workspace {
                             "Fit complete. Review residual and assignments."
                         }
                         .into();
-                        self.docs[self.active].analysis = Some(a);
+                        if self.docs[self.active].replace_analysis(Some(a)) {
+                            self.status
+                                .push_str(" Confirm the reference again for this fit.");
+                        }
                         self.atom = self.selected.and_then(|p| self.docs[self.active].site(p));
                         self.cache.clear();
                     }

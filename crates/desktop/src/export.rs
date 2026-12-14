@@ -569,6 +569,9 @@ fn text_report(
     }
     if d.custom_ranges && !d.regions.is_empty() {
         let calibration = match d.integral_units {
+            Some(n) if matches!(d.integral_basis, crate::work::AreaBasis::Model(_)) => {
+                format!("{n} H (count adopted from proposed model)")
+            }
             Some(n) if d.spectrum.axes[0].nucleus == "1H" => format!("{n} H"),
             Some(n) => format!("{n} units"),
             None => "1 (area ratios)".into(),
@@ -648,9 +651,9 @@ fn text_report(
         write!(
             out,
             "\nRelative integration reference ({})   {:.5} ppm",
-            if d.area_basis == crate::work::AreaBasis::Model {
+            if matches!(d.area_basis, crate::work::AreaBasis::Model(_)) {
                 "count adopted from proposed model"
-            } else if d.area_basis == crate::work::AreaBasis::Example {
+            } else if matches!(d.area_basis, crate::work::AreaBasis::Example(_)) {
                 "example preset"
             } else if d.area_reference.is_some() {
                 "selected"
@@ -1186,7 +1189,18 @@ mod tests {
         let g = w.docs[0].group(2.28).unwrap().ppm;
         let _ = w.update(Msg::Normalize(g));
         assert_eq!(w.docs[0].suggested_count(), Some(3));
+        use crate::{
+            Sheet,
+            plot::{Action, Tool},
+        };
+        let _ = w.update(Msg::Sheet(Sheet::Integrals));
         let _ = w.update(Msg::UseModelCount);
+        assert_eq!(w.sheet, Sheet::Signals);
+        assert_eq!(w.tool, Tool::Zoom);
+        let _ = w.update(Msg::Sheet(Sheet::Integrals));
+        assert_eq!(w.sheet, Sheet::Integrals);
+        assert_eq!(w.docs[0].integral_units, Some(3));
+        let _ = w.update(Msg::Sheet(Sheet::Signals));
         let model = String::from_utf8(workspace_report(&w).1).unwrap();
         assert!(model.contains("count adopted from proposed model"));
         assert!(model.contains("Matched windows only"));
@@ -1208,6 +1222,30 @@ mod tests {
         let _ = w.update(Msg::Normalize(selected));
         let reset = String::from_utf8(workspace_report(&w).1).unwrap();
         assert_eq!(reset, ratios);
+
+        // Exercise the model-derived custom copy separately. Linked 2D
+        // studies retain only the last three edits in the undo buffer.
+        let _ = w.update(Msg::Normalize(g));
+        let _ = w.update(Msg::UseModelCount);
+        let _ = w.update(Msg::Integration);
+        let i = w.docs[0].region_reference;
+        let (hi, lo, _) = w.docs[0].regions[i];
+        let _ = w.update(Msg::Plot(Action::Resize(i, hi + 0.002, lo)));
+        assert!(w.docs[0].custom_ranges);
+        assert_eq!(w.docs[0].integral_units, Some(3));
+        let custom = String::from_utf8(workspace_report(&w).1).unwrap();
+        let _ = w.update(Msg::Candidate("COC".into()));
+        assert!(!w.docs[0].area_calibrated());
+        assert!(w.docs[0].integral_units.is_none());
+        assert!(
+            !String::from_utf8(workspace_report(&w).1)
+                .unwrap()
+                .contains("count adopted from proposed model")
+        );
+        let _ = w.update(Msg::Restore);
+        assert_eq!(String::from_utf8(workspace_report(&w).1).unwrap(), custom);
+        let _ = w.update(Msg::Restore);
+        assert_eq!(String::from_utf8(workspace_report(&w).1).unwrap(), model);
     }
 
     #[test]
@@ -1272,6 +1310,7 @@ mod tests {
             custom_ranges: false,
             adjusted_signals: false,
             integral_units: None,
+            integral_basis: crate::work::AreaBasis::Ratio,
             region_reference: 0,
             regions: vec![],
             view: Default::default(),

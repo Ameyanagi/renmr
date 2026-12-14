@@ -1,6 +1,6 @@
 //! Editable measurements live on the applied spectrum. Editing a line list
 //! regroups Signals but never changes the trace, spin fit or custom integrals.
-use super::{Document, Msg, Sheet, Tab, Task, Workspace, plot, process, spin};
+use super::{AreaBasis, Document, Msg, Sheet, Tab, Task, Workspace, plot, process, spin};
 use plot::{Action, Tool};
 use process::Peak;
 use std::{collections::BTreeMap, sync::Arc};
@@ -156,6 +156,7 @@ impl Document {
             .and_then(|g| self.groups.iter().position(|other| g.ppm == other.ppm))
             .unwrap_or(0);
         self.integral_units = self.area_calibrated().then_some(self.area_units);
+        self.integral_basis = self.area_basis;
     }
 
     pub fn integral_scale(&self) -> Option<f64> {
@@ -405,13 +406,7 @@ impl Workspace {
                 g.interval_ppm = [lo, hi];
                 g.area = area;
                 if i == d.region_reference {
-                    if d.area_reference != Some(g.ppm) || d.integral_units != Some(d.area_units) {
-                        d.area_basis = if d.integral_units.is_some() {
-                            super::AreaBasis::Manual
-                        } else {
-                            super::AreaBasis::Ratio
-                        };
-                    }
+                    d.area_basis = d.integral_basis;
                     d.area_reference = Some(g.ppm);
                     d.area_units = d.integral_units.unwrap_or(1);
                 }
@@ -466,6 +461,7 @@ impl Workspace {
         let mut regions = d.regions.clone();
         let mut reference = d.region_reference;
         let mut units = d.integral_units;
+        let mut basis = d.integral_basis;
         let mut focus = None;
         let axis = &d.spectrum.axes[0];
         let interval = |hi, lo| (hi, lo, process::integrate(&d.spectrum, hi, lo));
@@ -518,13 +514,13 @@ impl Workspace {
                 if new_area == 0. {
                     units = None;
                     "Zero reference area. Choose a different reference.".into()
-                } else if units.is_some()
-                    && let Some(&(old_hi, old_lo, old_area)) = d.regions.get(reference)
+                } else if let Some(anchor) = d.integral_basis.anchor()
+                    && let Some(&(old_hi, old_lo, _)) = d.regions.get(reference)
                     && (d
                         .peaks
                         .iter()
                         .any(|p| (old_lo..=old_hi).contains(p) != (new_lo..=new_hi).contains(p))
-                        || (old_area - new_area).abs() > 0.15 * old_area.abs())
+                        || (anchor - new_area).abs() > 0.15 * anchor.abs())
                 {
                     units = None;
                     "Reference changed · confirm its count again. Showing area ratios.".into()
@@ -592,6 +588,7 @@ impl Workspace {
                     return Task::none();
                 }
                 units = choice;
+                basis = AreaBasis::Manual(regions[reference].2);
                 focus = Some(reference);
                 String::new()
             }
@@ -606,14 +603,15 @@ impl Workspace {
         self.checkpoint();
         let d = &mut self.docs[self.active];
         d.custom_ranges = custom;
+        d.integral_basis = if units.is_some() {
+            basis
+        } else {
+            AreaBasis::Ratio
+        };
         if !custom {
             d.area_reference = Some(d.groups[reference].ppm);
             d.area_units = units.unwrap_or(1);
-            d.area_basis = if units.is_some() {
-                super::AreaBasis::Manual
-            } else {
-                super::AreaBasis::Ratio
-            };
+            d.area_basis = d.integral_basis;
         }
         if self.tool == Tool::Split || regions.is_empty() {
             self.tool = Tool::Integrate;
