@@ -261,6 +261,42 @@ impl Workspace {
                                     }
                                 };
                                 items = items.push(sub(note).color(color));
+                                if let MethyleneReview::Split {
+                                    diagnostic_dispersion_deg: Some(angle),
+                                    ..
+                                } = review
+                                {
+                                    let (label, help) = if d.can_phase_1d {
+                                        (
+                                            "Check phase",
+                                            "Preview phasing in Process before reporting J. The sign test used a copy. The fit is unchanged.",
+                                        )
+                                    } else {
+                                        (
+                                            "Phase review · need complex data",
+                                            "Open the original FID or complex spectrum to adjust phase. This sign test used a copy. The fit is unchanged.",
+                                        )
+                                    };
+                                    items = items.push(hint(
+                                        button(
+                                            row![
+                                                icon(Icon::Adjust, BLUE, 14.),
+                                                txt(
+                                                    format!("{label} · {:.1}°", angle.abs()),
+                                                    13.,
+                                                    BLUE
+                                                )
+                                                .font(MED)
+                                            ]
+                                            .align_y(Center)
+                                            .spacing(5),
+                                        )
+                                        .padding([3, 4])
+                                        .style(flat(false))
+                                        .on_press(Msg::Tab(Tab::Process)),
+                                        help,
+                                    ));
+                                }
                             }
                             if a.local_error.is_some()
                                 && let Err(note) = &a.checks
