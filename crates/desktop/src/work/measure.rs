@@ -5,6 +5,8 @@ use plot::{Action, Tool};
 use process::Peak;
 use std::{collections::BTreeMap, sync::Arc};
 
+mod windows;
+
 const MAX_LINES: usize = 500;
 
 #[derive(Clone, Copy, Debug)]
@@ -125,13 +127,55 @@ impl Document {
         format!("{:.digits$}", if ppm.abs() < cutoff { 0. } else { ppm })
     }
     pub(super) fn regroup(&mut self) {
+        self.rebuild_groups(false);
+    }
+
+    fn rebuild_groups(&mut self, local_edit: bool) {
         self.line_review = None;
         let lines = self.picks.lines();
-        self.peaks = lines.iter().map(|p| p.ppm).collect();
-        self.adjusted_signals = false;
-        self.groups = spin::multiplets_from_peaks(&self.spectrum, &lines);
+        let peaks: Vec<_> = lines.iter().map(|p| p.ppm).collect();
+        let mut groups = spin::multiplets_from_peaks(&self.spectrum, &lines);
+        self.adjusted_signals =
+            local_edit && windows::preserve(&self.groups, &self.peaks, &mut groups, &peaks);
+        self.peaks = peaks;
+        self.groups = groups;
         self.picks.satellite_hints = spin::check_satellites(&self.spectrum, &self.groups);
         self.refresh_signal_checks();
+    }
+
+    fn replace_picks(&mut self, picks: Picks, local_edit: bool, status: &mut String) {
+        let pinned = self.area_reference.is_some() || self.area_calibrated();
+        let reference = self.area_group().cloned();
+        let previous = self.peaks.clone();
+        let adjusted = self.adjusted_signals;
+        self.picks = picks;
+        self.rebuild_groups(local_edit);
+        if self.adjusted_signals {
+            status.push_str(" · some prior bounds kept, check area ratios");
+        } else if adjusted {
+            status.push_str(" · signal bounds recalculated");
+        }
+        if let Some(old) = reference {
+            let current = self.area_group();
+            if pinned {
+                if current.is_none_or(|g| {
+                    g.ppm != old.ppm
+                        || g.interval_ppm != old.interval_ppm
+                        || windows::members(&previous, old.interval_ppm)
+                            != windows::members(&self.peaks, g.interval_ppm)
+                }) {
+                    self.reset_area();
+                    status.push_str(" · signal reference changed, back to area ratios");
+                }
+            } else if current.is_none_or(|g| g.ppm != old.ppm) {
+                status.push_str(" · automatic area reference changed");
+            }
+        }
+        // Custom integrals are independent. Linked rows must reflect the
+        // final group order, signal checks and reference after this edit.
+        if !self.custom_ranges && !self.regions.is_empty() {
+            self.load_signal_ranges();
+        }
     }
 
     /// Exact picked group identity only. Proximity to a candidate cannot
@@ -290,27 +334,19 @@ impl Workspace {
         }
         self.checkpoint("ripple selection");
         let d = &mut self.docs[self.active];
+        let mut picks = d.picks.clone();
         if keep {
-            d.picks.edits.insert(r.peak.index, Some(r.peak));
+            picks.edits.insert(r.peak.index, Some(r.peak));
         } else {
-            d.picks.edits.remove(&r.peak.index);
+            picks.edits.remove(&r.peak.index);
         }
-        let reference = d.area_group().cloned();
-        d.regroup();
         self.status = if keep {
             "Peak restored · possible overlap with a ripple"
         } else {
             "Line returned to ripple review"
         }
         .into();
-        if d.area_reference.is_some()
-            && let Some(g) = reference
-            && d.area_group()
-                .is_none_or(|x| x.interval_ppm != g.interval_ppm)
-        {
-            d.reset_area();
-            self.status.push_str(" · check the changed area reference");
-        }
+        d.replace_picks(picks, true, &mut self.status);
         self.selected = Some(r.peak.ppm);
         self.atom = None;
         self.hover = None;
@@ -366,9 +402,6 @@ impl Workspace {
         if d.spectrum.axes.len() != 1 {
             return Task::none();
         }
-        let reference = (d.area_calibrated() || d.area_reference.is_some())
-            .then(|| d.area_group().cloned())
-            .flatten();
         let mut picks = d.picks.clone();
         let mut selected = None;
         self.status = match msg {
@@ -466,23 +499,8 @@ impl Workspace {
             _ => "peak picking",
         });
         let d = &mut self.docs[self.active];
-        if d.adjusted_signals {
-            self.status.push_str(" · peak edit reset signal bounds");
-        }
-        d.picks = picks;
-        d.regroup();
-        if let Some(g) = reference {
-            if d.groups
-                .iter()
-                .any(|x| x.ppm == g.ppm && x.interval_ppm == g.interval_ppm && x.area > 0.)
-            {
-                d.area_reference = Some(g.ppm);
-            } else {
-                d.reset_area();
-                self.status
-                    .push_str(" · signal reference changed, back to area ratios");
-            }
-        }
+        let local_edit = matches!(msg, Msg::DeletePeak(_) | Msg::Plot(Action::Pick(..)));
+        d.replace_picks(picks, local_edit, &mut self.status);
         self.sheet = Sheet::Peaks;
         self.sheet_hidden = false;
         self.selected = selected;
@@ -788,6 +806,111 @@ mod tests {
     use crate::work::{Msg, Sheet, Workspace};
     use renmr::{Axis, C, Dataset};
     use std::f64::consts::{PI, TAU};
+
+    fn separated_groups() -> Workspace {
+        let axis = Axis {
+            points: 4096,
+            nucleus: "1H".into(),
+            frequency_mhz: 500.,
+            width_hz: 512.,
+            ..Default::default()
+        };
+        let trace = Dataset {
+            data: (0..axis.points)
+                .map(|i| {
+                    let x = axis.ppm(i) * axis.frequency_mhz;
+                    let line = |hz: f64| 1. / (1. + (2. * (x - hz)).powi(2));
+                    C::from(line(120.) + 0.5 * line(-80.) + 0.5 * line(-86.))
+                })
+                .collect(),
+            axes: vec![axis],
+            processed: true,
+            ..Default::default()
+        };
+        let mut w = Workspace::default();
+        w.docs.push(
+            Document::new("Tail".into(), Arc::new(trace), process::Options::default()).unwrap(),
+        );
+        w.select(0);
+        let _ = w.update(Msg::ClearPeaks);
+        let _ = w.update(Msg::Plot(Action::Pick(0.3, -0.3, Some(0.2))));
+        assert_eq!(w.docs[0].peaks.len(), 3);
+        assert_eq!(w.docs[0].groups[1].label, "d");
+        w
+    }
+
+    #[test]
+    fn deleting_a_doublet_line_only_remeasures_its_own_signal() {
+        let mut w = separated_groups();
+        let before = w.docs[0].groups.clone();
+        let ppms = w.docs[0].peaks.clone();
+        let _ = w.update(Msg::DeletePeak(ppms[1]));
+        let d = &w.docs[0];
+        let full = spin::multiplets_from_peaks(&d.spectrum, &d.picks.lines());
+        assert_ne!(full[0].interval_ppm, before[0].interval_ppm);
+        assert_eq!(d.groups[0].interval_ppm, before[0].interval_ppm);
+        assert_eq!(d.groups[0].area, before[0].area);
+        assert_eq!(d.groups[1].label, "s");
+        assert_eq!(d.groups[1].interval_ppm, full[1].interval_ppm);
+        assert_eq!(d.groups[1].area, full[1].area);
+        assert!(d.adjusted_signals);
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[0].peaks, ppms);
+        assert_eq!(w.docs[0].groups[1].area, before[1].area);
+        let _ = w.update(Msg::Redo);
+        assert_eq!(w.docs[0].groups[0].area, before[0].area);
+        assert_eq!(w.docs[0].groups[1].area, full[1].area);
+        let _ = w.update(Msg::Integration);
+        let _ = w.update(Msg::AutoIntegrals);
+        assert_eq!(w.docs[0].groups[0].area, full[0].area);
+        assert!(!w.docs[0].adjusted_signals);
+    }
+
+    #[test]
+    fn unrelated_applied_ranges_keep_their_calibration() {
+        let mut w = separated_groups();
+        let ppm = w.docs[0].peaks[1];
+        let _ = w.update(Msg::Integration);
+        let (hi, lo, _) = w.docs[0].regions[0];
+        let _ = w.update(Msg::RegionReference(0));
+        let _ = w.update(Msg::Units(3));
+        let _ = w.update(Msg::Plot(Action::Resize(0, hi + 0.003, lo)));
+        let draft = w.docs[0].regions.clone();
+        let _ = w.update(Msg::DeletePeak(ppm));
+        assert_eq!(w.docs[0].regions, draft);
+        let _ = w.update(Msg::Restore);
+        let _ = w.update(Msg::ApplySignalRanges);
+        let _ = w.update(Msg::DeletePeak(ppm));
+        let d = &w.docs[0];
+        assert_eq!(d.groups[0].area, draft[0].2);
+        assert_eq!(d.area_reference, Some(d.groups[0].ppm));
+        assert_eq!(d.integral_units, Some(3));
+        assert_eq!(d.regions[1].2, d.groups[1].area);
+        let _ = w.update(Msg::AutoPeaks);
+        assert!(!w.docs[0].adjusted_signals);
+        assert!(!w.docs[0].area_calibrated());
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[0].groups[0].area, draft[0].2);
+        assert_eq!(w.docs[0].integral_units, Some(3));
+    }
+
+    #[test]
+    fn removal_from_the_reference_does_not_transfer_a_confirmed_count() {
+        let mut w = separated_groups();
+        let ppm = w.docs[0].peaks[1];
+        let _ = w.update(Msg::Integration);
+        let _ = w.update(Msg::RegionReference(1));
+        let _ = w.update(Msg::Units(3));
+        assert!(w.docs[0].area_calibrated());
+        let _ = w.update(Msg::DeletePeak(ppm));
+        let d = &w.docs[0];
+        assert_eq!(d.area_reference, None);
+        assert_eq!(d.integral_units, None);
+        assert!(!d.area_calibrated());
+        assert!(w.status.contains("signal reference changed"));
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[0].integral_units, Some(3));
+    }
 
     #[test]
     fn one_line_estimate_is_optional_and_bound_to_the_reviewed_data() {

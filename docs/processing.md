@@ -22,7 +22,7 @@ Start with the complex acquisition whenever possible. ReNMR corrects supported d
 **Peaks** lists detected line positions. **Signals** groups positive ¹H lines into candidate multiplets. An individual line, the center of its group and a fitted shift can differ. A doublet can also be two separate singlets. Use the experimental trace and independent correlations to test a proposed assignment.
 
 * ReNMR tests local maxima after a three-point triangular filter. Both height above background and prominence must reach six quiet-window standard deviations and 0.1% of the largest absolute excursion. A valley must drop by at least 3% of the local height. For a signed experiment such as DEPT-135 it applies these tests in both directions. The app keeps up to 500 strongest detections and reports the cutoff and original count.
-* Areas come from the unfiltered, processed trace between the outer lines of each group with a margin of eight estimated full widths at half maximum per side. Valleys, nearby stronger lines and acquisition boundaries can shorten that margin. All groups expand together towards twenty widths only when every margin is clear and its additional area is small and positive. Changing one peak can therefore change several windows. Always check weak signals, especially beside a large peak.
+* Areas come from the unfiltered, processed trace between the outer lines of each group with a margin of eight estimated full widths at half maximum per side. Valleys, nearby stronger lines and acquisition boundaries can shorten that margin. All groups expand together towards twenty widths only when every margin is clear and its additional area is small and positive. This shared margin rule applies when calculating the full set of automatic ranges. Always check weak signals, especially beside a large peak.
 * A weak pair flanking a much stronger ¹³C peak can reflect satellites, ringing or a second species. ReNMR retains the lines and labels them **Weak flank pair**. The automatic HSQC link excludes a flank only when the stronger line also falls in that search window. Two ordinary neighbors continue to share a window. The heuristic requires each offset to be 3–50 Hz when that member is screened, a relative offset ratio of 0.8–1.25, comparable flank heights within a factor of two and a parent at least 60 times higher.
 * The teaching example uses the 2.280 ppm singlet as a 3 H reference because the ethyl triplet can overlap a second component. Verify the reference and peak boundaries before interpreting relative integrals. Additional lines, relaxation and baseline shape can all bias the result.
 
@@ -42,6 +42,18 @@ If the only line left is below the automatic cutoff, **Signals** and linked **In
 If you remove automatic lines, Peaks and Signals indicate how many listed detections were omitted. The notice identifies the strongest if it was removed. A threshold drag affects only the displayed ppm interval you dragged across. A partial pick list can still produce plausible ratios.
 
 To practice, run `python3 scripts/sample-measurements.py target/measurements` with NumPy installed. Open `dynamic-range.dx` and zoom near 3.646 ppm. Click the small apex and compare against `dynamic-blank.dx` with identical background. Both include the large 3.48137 ppm line and two satellites. The added line has 0.055% of the family's total area. Use the paired PGMEA examples to see how line broadening and overlap merge transitions. The CSV files provide synthetic truth for checking your results.
+
+### What changes after deleting a peak?
+
+Local edits recalculate groups. ReNMR keeps the previous limits for an unchanged group if its center and picked lines are identical and its old window still fits between its neighbors. A new peak inside the window, a changed group or an overlap with a newly calculated range requires fresh limits. A change to a calibrated reference also clears the count. The status bar flags a change of automatic reference.
+
+[![After deleting one doublet line, the status bar reports the automatic reference change and retained boundaries.](images/pick-stable-removed.png)](images/pick-stable-removed.png)
+
+In this deliberately incomplete PGMEA peak list, deleting the 1.23326 ppm line changes the doublet and the automatic reference. The 2.03220 ppm singlet retains its 2.07497–1.98943 ppm window and area. The remaining line at 1.21751 ppm has a boundary warning. Its neighbor remains in the acquired trace even though it is missing from the edited peak list.
+
+[![The singlet keeps its area. Auto ranges in the linked Integrals view recomputes all boundaries with a common rule.](images/pick-stable-area.png)](images/pick-stable-area.png)
+
+Use **Integrals → Auto ranges** on the linked list to apply the same margin rule across the spectrum again. This matters when comparing ratios because retained and new bounds can have different margins. Custom integrals remain independent. **Reset to auto** in Peaks restores the automatic list and ranges.
 
 ### Inspect a weak peak on a sloping background
 
