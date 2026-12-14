@@ -103,6 +103,8 @@ pub use integral::{
     signal_at_cut,
 };
 pub use ringing::{RingingCheck, RingingStatus, check_ringing, review_ringing};
+mod local_line;
+pub use local_line::{LocalLineArea, local_line_area};
 mod picking;
 pub use picking::{PeakDetection, auto_peaks, detect_peaks, peaks_in_range};
 mod plane;

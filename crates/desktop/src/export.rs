@@ -721,6 +721,17 @@ fn text_report(
             }
         }
     }
+    if let Some((i, estimate)) = d.line_review {
+        let (hi, lo, raw) = d.regions[i];
+        writeln!(out,"\nSingle-line review · region {}   {hi:.6}–{lo:.6} ppm   measured {raw:.3e} intensity × ppm",i+1).unwrap();
+        if let Some(x) = estimate {
+            writeln!(out,"One Lorentzian above a local straight baseline · estimated area in this range {:.2e} intensity × ppm   center {:.5} ppm   width {:.3} Hz",x.area,x.center_ppm,d.spectrum.axes[0].frequency_mhz*x.fwhm_ppm).unwrap();
+            writeln!(out,"Fit interval {:.6}–{:.6} ppm   background at center {:.3e}   area on narrower fit {:.2e}   with quadratic background {:.2e}",x.support_ppm[0],x.support_ppm[1],x.background,x.inner_area,x.curved_area).unwrap();
+            out.push_str("Estimates include unresolved overlap. Tails, baseline curvature or ringing can bias all three. Review only. No calibration or assignment change.\n");
+        } else {
+            out.push_str("No reliable isolated-line estimate. Check resolution, noise, overlap and boundaries.\n");
+        }
+    }
     if d.spectrum.axes.len() == 1 {
         writeln!(out,"\nPicked lines in ppm, descending shift\n{} automatic detection{} (limit 500), {} current peak{} · minimum auto excursion {:.4e}\nShift (ppm)\tSample (a.u.)\tHeight (% of largest absolute sample)\tSource",d.picks.total,if d.picks.total == 1 { "" } else { "s" },d.peaks.len(),if d.peaks.len()==1 { "" } else { "s" },d.picks.threshold).unwrap();
         for line in d.picks.lines() {
@@ -1668,6 +1679,7 @@ mod tests {
             region_reference: None,
             regions: vec![],
             region_checks: vec![],
+            line_review: None,
             signal_checks: vec![],
             view: Default::default(),
             analysis: None,

@@ -43,6 +43,20 @@ If you remove automatic lines, Peaks and Signals indicate how many listed detect
 
 To practice, run `python3 scripts/sample-measurements.py target/measurements` with NumPy installed. Open `dynamic-range.dx` and zoom near 3.646 ppm. Click the small apex and compare against `dynamic-blank.dx` with identical background. Both include the large 3.48137 ppm line and two satellites. The added line has 0.055% of the family's total area. Use the paired PGMEA examples to see how line broadening and overlap merge transitions. The CSV files provide synthetic truth for checking your results.
 
+### Inspect a weak peak on a sloping background
+
+1. In the practice trace above, pick the weak line near 3.646 ppm. Open **Integrals**, choose **Start blank** and drag over 3.6561–3.6361 ppm. The measured area includes the rising background. Check how much the result changes with a straight line between the endpoints.
+2. With exactly one picked line in the region, choose **Fit one line** beside its bounds. Purple marks the fitted profile and straight local baseline over the samples used for the fit. The estimate integrates the Lorentzian alone to both boundaries. It leaves the measured area, H count, reference and structure fit unchanged.
+3. Move either boundary to clear the check. Repeating the fit on a badly clipped line should withhold the estimate. The report includes the last requested check, the fitted span, width and sensitivity to a shorter fit and a curved background. **Clear check** removes this comparison.
+
+[![One measured area, its endpoint comparison and the fitted feature on the same synthetic trace.](images/local-line.png)](images/local-line.png)
+
+Here the measured integral is 9.48 × 10⁻⁶ intensity × ppm. Joining the endpoints gives 2.52 × 10⁻⁶. Fitting a single isolated line gives 3.12 × 10⁻⁶, close to the 3.11 × 10⁻⁶ obtained by integrating the exact same range after subtracting the matching synthetic blank. This example has a known background.
+
+[![Moving the right boundary onto a line wing leaves too little support for a one-line estimate.](images/local-line-cut.png)](images/local-line-cut.png)
+
+Use the estimate only when an isolated Lorentzian is plausible. ReNMR checks the sampling, noise, shape, boundaries and stability of the estimate. An unresolved pair, a broad underlying peak or ringing can still pass. The alternative fits show sensitivity to assumptions. They provide no statistical error bounds or component identification.
+
 ### Undo and redo an analysis change
 
 Hover over **Undo** or **Redo** to see the action and experiment. Use **⌘/Ctrl + Z** to undo and **⌘/Ctrl + Shift + Z** to redo. **Ctrl + Y** also redoes an edit. The bottom line names the change you just restored.

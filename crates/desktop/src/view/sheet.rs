@@ -37,6 +37,7 @@ fn mini(d: &Document, p: f64, sheet: Sheet) -> El<'_> {
         None
     };
     let lens: Element<'_, ()> = canvas(Lens {
+        line_model: None,
         endpoint_line: None,
         highlight: window.map(|_| [p, p]),
         site: None,

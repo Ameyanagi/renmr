@@ -528,6 +528,7 @@ impl Workspace {
                             let lens: Element<'_, ()> = canvas(Lens {
                                 data: &d.spectrum,
                                 center: p,
+                                line_model: None,
                                 endpoint_line: None,
                                 highlight: None,
                                 span_hz: 9. * r.spacing_hz,
@@ -563,9 +564,11 @@ impl Workspace {
                                 .filter(|_| self.compare_integral);
                             let center = (hi + lo) * 0.5;
                             let axis = &d.spectrum.axes[0];
+                            let line = d.line_review.filter(|(index, _)| *index == i);
                             let lens: Element<'_, ()> = canvas(Lens {
                                 data: &d.spectrum,
                                 center,
+                                line_model: line.and_then(|(_, x)| x),
                                 endpoint_line: review.map(|v| v.heights),
                                 highlight: Some([hi, lo]),
                                 span_hz: ((hi - lo) * 1.16).max(4. * axis.step_ppm())
@@ -580,6 +583,13 @@ impl Workspace {
                             .width(Fill)
                             .height((height * 0.18).clamp(111., 166.))
                             .into();
+                            let one_pick = d
+                                .peaks
+                                .iter()
+                                .filter(|p| (lo..=hi).contains(p))
+                                .take(2)
+                                .count()
+                                == 1;
                             let unit = match (d.integral_units, axis.nucleus.as_str()) {
                                 (None, _) => "Area ratio",
                                 (Some(_), "1H") => "Relative H",
@@ -607,10 +617,32 @@ impl Workspace {
                                     .spacing(6)
                                     .align_y(Center),
                                 )
-                                .push(txt(format!("{hi:.4} – {lo:.4} ppm"), 17., INK).font(MED))
+                                .push({
+                                    let mut range = row![txt(format!("{hi:.4} – {lo:.4} ppm"), 16., INK).font(MED),gap()].align_y(Center);
+                                    if one_pick {
+                                        range=range.push(hint(ghost(if line.is_some() {"Clear check"}else{"Fit one line"},Msg::ReviewLine(i)),"Estimate the area above a local baseline assuming one isolated Lorentzian. Leaves measurements and calibration unchanged."));
+                                    }
+                                    range
+                                })
                                 .push(lens.map(move |_| Msg::Inspect(center)))
-                                .push(pair(unit, relative))
-                                .push(pair("Area · a.u. × ppm", format!("{area:.4e}")));
+                                .push(pair("Measured · a.u. × ppm", format!("{area:.3e}")));
+                            if let Some(c) = diagnostics
+                                && (c.baseline_sensitive || self.compare_integral)
+                            {
+                                items = items.push(pair(
+                                    "Endpoint baseline",
+                                    format!("{:.2e}", c.review.above_line),
+                                ));
+                            }
+                            if let Some((_, estimate)) = line {
+                                if let Some(x) = estimate {
+                                    items = items.push(row![txt("One Lorentzian",13.,crate::lens::SITE),gap(),num(format!("≈{:.2e}",x.area))].align_y(Center))
+                                       .push(sub("Purple shows the fitted line and local baseline. Overlap or ringing can bias this estimate. Calibration uses measured area."));
+                                } else {
+                                    items=items.push(sub("No reliable one-line estimate. Check resolution, overlap, noise and edges.").color(WARN));
+                                }
+                            }
+                            items = items.push(pair(unit, relative));
                             if let Some(c) = diagnostics {
                                 let [left, right] = c.high_edges;
                                 if left || right {
@@ -644,12 +676,8 @@ impl Workspace {
                                 Msg::CompareIntegral,
                                 BLUE,
                             ));
-                            if let Some(v) = review {
-                                items = items.push(pair(
-                                    "Above line · a.u. × ppm",
-                                    format!("{:.4e}", v.above_line),
-                                ));
-                                items = items.push(sub("The brown line joins the endpoints. Peaks or noise there bias this estimate. Calibration uses the original area."));
+                            if review.is_some() {
+                                items = items.push(sub("The brown line joins the endpoints. Noise or a nearby peak can distort this comparison."));
                             }
                             if d.picks.below_cutoff([lo, hi]) {
                                 items = items.push(sub("Weak or unresolved manual line inside. Check noise and baseline before trusting the area.").color(WARN));
@@ -743,6 +771,7 @@ impl Workspace {
                             } else {
                                 center
                             },
+                            line_model: None,
                             endpoint_line: None,
                             highlight: (line || window.is_some()).then_some([p, p]),
                             span_hz: if line {

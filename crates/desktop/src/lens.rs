@@ -18,6 +18,7 @@ pub struct Lens<'a> {
     /// Equal endpoints mark an individual line. A span marks an integral.
     pub highlight: Option<[f64; 2]>,
     pub endpoint_line: Option<[f64; 2]>,
+    pub line_model: Option<process::LocalLineArea>,
     pub simulation: Option<&'a [f64]>,
     /// A site without the total simulation is displayed on its own scale.
     pub site: Option<std::sync::Arc<[f64]>>,
@@ -315,6 +316,31 @@ impl canvas::Program<()> for Lens<'_> {
         if let Some(projection) = site {
             trace(&|i| sample(i, projection[i]), SITE, 1.55);
         }
+        if let Some(m) = self.line_model {
+            // Display the actual fit interval. Extrapolation to both box
+            // edges contributes to the area but is not fitted there.
+            let [high, low] = m.support_ppm;
+            let point = |ppm: f64, profile: bool| {
+                let delta = ppm - m.center_ppm;
+                let mut v = m.background + m.slope * delta;
+                if profile {
+                    v += m.height / (1. + (2. * delta / m.fwhm_ppm).powi(2));
+                }
+                Point::new(
+                    at(ppm),
+                    (zero - (v * scale) as f32).clamp(top, top + height),
+                )
+            };
+            let base = Path::line(point(high, false), point(low, false));
+            frame.stroke(&base, Stroke::default().with_color(SITE).with_width(1.2));
+            let shape = Path::new(|p| {
+                p.move_to(point(high, true));
+                for i in 1..=120 {
+                    p.line_to(point(high + (low - high) * i as f64 / 120., true));
+                }
+            });
+            frame.stroke(&shape, Stroke::default().with_color(SITE).with_width(1.4));
+        }
         if let (Some([high, low]), Some([a, b])) = (self.highlight, self.endpoint_line) {
             let amber = color!(0x994400);
             let left = Point::new(at(high), zero - (a * scale) as f32);
@@ -339,6 +365,7 @@ mod tests {
         let lens = Lens {
             data: &data,
             center: 4.123,
+            line_model: None,
             endpoint_line: None,
             highlight: Some([4.2008, 4.0453]),
             simulation: None,
@@ -395,6 +422,7 @@ mod tests {
         let mut lens = Lens {
             data: &data,
             center: 4.2,
+            line_model: None,
             endpoint_line: None,
             highlight: None,
             simulation: None,
@@ -435,6 +463,7 @@ mod tests {
                 data,
                 j,
                 center: 0.,
+                line_model: None,
                 endpoint_line: None,
                 highlight: None,
                 simulation: None,

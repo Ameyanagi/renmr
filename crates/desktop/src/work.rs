@@ -54,6 +54,9 @@ pub struct Document {
     pub(crate) integral_basis: AreaBasis,
     pub region_reference: Option<usize>,
     pub regions: Vec<(f64, f64, f64)>,
+    // One optional, display-only comparison for the current integral list.
+    // A missing result means this range failed the profile checks.
+    pub(crate) line_review: Option<(usize, Option<process::LocalLineArea>)>,
     pub(crate) region_checks: Vec<Option<process::IntegralDiagnostics>>,
     // Signal and custom integral boundaries can diverge. Keep their checks separate.
     pub(crate) signal_checks: Vec<Option<process::IntegralDiagnostics>>,
@@ -122,6 +125,7 @@ impl Document {
             region_reference: None,
             regions: vec![],
             region_checks: vec![],
+            line_review: None,
             signal_checks: vec![],
             view: Default::default(),
             analysis: None,
@@ -995,6 +999,7 @@ pub enum Msg {
     ResetModel,
     Parameter(usize, String),
     CompareIntegral,
+    ReviewLine(usize),
     Toggle(usize),
     BaselineMethod(BaselineMethod),
     BaselineAnchors(usize),
@@ -2605,6 +2610,23 @@ impl Workspace {
             Msg::ShowResidual => {
                 self.hide_residual = !self.hide_residual;
                 self.cache.clear()
+            }
+            Msg::ReviewLine(i) => {
+                let d = &mut self.docs[self.active];
+                if d.line_review.is_some_and(|(r, _)| r == i) {
+                    d.line_review = None;
+                    self.status = "Line comparison cleared · measured areas unchanged".into();
+                } else if let Some(&(hi, lo, _)) = d.regions.get(i) {
+                    let result = d.quality.as_ref().and_then(|q| {
+                        process::local_line_area(&d.spectrum, &d.picks.lines(), hi, lo, q.noise_sd)
+                    });
+                    d.line_review = Some((i, result));
+                    self.status=if result.is_some() {
+                        "One-line estimate · check for overlap. Measured areas and calibration unchanged."
+                    }else {
+                        "No reliable isolated-line estimate · check noise, resolution, overlap and edges."
+                    }.into();
+                }
             }
             Msg::CompareIntegral => {
                 self.compare_integral = !self.compare_integral;
