@@ -18,6 +18,8 @@ pub(crate) struct Ripple {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Picks {
     automatic: Arc<[Peak]>,
+    // Include both signs, possible ripples and detections beyond the UI limit.
+    resolved: Arc<[usize]>,
     pub ripples: Arc<[Ripple]>,
     pub page: usize,
     pub satellite_hints: Vec<spin::SatelliteHint>,
@@ -32,10 +34,8 @@ pub(crate) struct Picks {
 impl Picks {
     pub const PAGE_SIZE: usize = 100;
     pub(super) fn new(raw: &renmr::Dataset, s: &renmr::Dataset) -> Self {
-        let process::PeakDetection {
-            peaks: mut detected,
-            threshold,
-        } = process::detect_peaks(s);
+        let (detection, resolved) = process::PeakDetection::with_manual_review(s);
+        let mut detected = detection.peaks;
         // Run on all detections before applying the display limit. A short
         // acquisition can generate hundreds of lobes around one intense line.
         let mut matched = vec![false; detected.len()];
@@ -59,11 +59,12 @@ impl Picks {
         Self {
             percent: if max > 0. { 100. / max } else { 0. },
             automatic: detected.into(),
+            resolved: resolved.into(),
             ripples: ripples.into(),
             page: 0,
             satellite_hints: vec![],
             total,
-            threshold,
+            threshold: detection.threshold,
             edits: BTreeMap::new(),
         }
     }
@@ -76,11 +77,14 @@ impl Picks {
     pub fn manual(&self, ppm: f64) -> bool {
         self.edits.values().flatten().any(|p| p.ppm == ppm)
     }
+    fn weak(&self, peak: &Peak) -> bool {
+        self.resolved.binary_search(&peak.index).is_err()
+    }
     pub fn below_cutoff(&self, [lo, hi]: [f64; 2]) -> bool {
         self.edits
             .values()
             .flatten()
-            .any(|p| (lo..=hi).contains(&p.ppm) && p.height.abs() < self.threshold)
+            .any(|p| (lo..=hi).contains(&p.ppm) && self.weak(p))
     }
     pub fn missing_notice(&self) -> Option<String> {
         let count = self.edits.values().filter(|p| p.is_none()).count();
@@ -197,8 +201,7 @@ impl Document {
             .collect();
         self.region_reference = self
             .area_group()
-            .and_then(|g| self.groups.iter().position(|other| g.ppm == other.ppm))
-            .unwrap_or(0);
+            .and_then(|g| self.groups.iter().position(|other| g.ppm == other.ppm));
         self.integral_units = self.area_calibrated().then_some(self.area_units);
         self.integral_basis = self.area_basis;
     }
@@ -228,7 +231,7 @@ impl Document {
     }
 
     pub fn integral_scale(&self) -> Option<f64> {
-        let reference = self.regions.get(self.region_reference)?.2.abs();
+        let reference = self.regions.get(self.region_reference?)?.2.abs();
         (reference > 0.).then(|| self.integral_units.unwrap_or(1) as f64 / reference)
     }
 
@@ -343,7 +346,7 @@ impl Workspace {
                 self.selected = self
                     .selected
                     .and_then(|p| d.region_at(p))
-                    .or_else(|| (!d.regions.is_empty()).then_some(d.region_reference))
+                    .or(d.region_reference)
                     .map(|i| (d.regions[i].0 + d.regions[i].1) * 0.5);
                 self.atom = None;
                 Sheet::Integrals
@@ -406,19 +409,13 @@ impl Workspace {
                 }
                 selected = Some(lines[0].ppm);
                 let mut message = if lines.len() == 1 {
-                    let p = lines[0];
-                    format!(
-                        "Picked {} ppm{}",
-                        d.line_shift(p.ppm),
-                        if p.height.abs() < picks.threshold {
-                            " · below auto threshold, check noise"
-                        } else {
-                            ""
-                        }
-                    )
+                    format!("Picked {} ppm", d.line_shift(lines[0].ppm))
                 } else {
                     format!("Added {} peaks", lines.len())
                 };
+                if lines.iter().any(|p| picks.weak(p)) {
+                    message.push_str(" · check weak or unresolved lines");
+                }
                 if let Some(level) = cutoff {
                     message.push_str(&format!(
                         " · {:.3}–{:.3} ppm · threshold {:+.3}% of max",
@@ -499,11 +496,12 @@ impl Workspace {
             };
             self.checkpoint();
             let d = &mut self.docs[self.active];
+            d.reset_area();
             for (g, i) in d.groups.iter_mut().zip(indices) {
                 let (hi, lo, area) = d.regions[i];
                 g.interval_ppm = [lo, hi];
                 g.area = area;
-                if i == d.region_reference {
+                if Some(i) == d.region_reference {
                     d.area_basis = d.integral_basis;
                     d.area_reference = Some(g.ppm);
                     d.area_units = d.integral_units.unwrap_or(1);
@@ -541,8 +539,10 @@ impl Workspace {
                 d.reset_area();
             }
             d.load_signal_ranges();
-            let (hi, lo, _) = d.regions[d.region_reference];
-            self.selected = Some((hi + lo) * 0.5);
+            self.selected = d.region_reference.map(|i| {
+                let (hi, lo, _) = d.regions[i];
+                (hi + lo) * 0.5
+            });
             self.atom = None;
             self.hover = None;
             self.sheet = Sheet::Integrals;
@@ -603,6 +603,9 @@ impl Workspace {
                 }
                 let r = interval(hi, lo);
                 if index == regions.len() {
+                    if regions.is_empty() && r.2 != 0. {
+                        reference = Some(0);
+                    }
                     regions.push(r);
                 } else if regions[index] == r {
                     return Task::none();
@@ -610,12 +613,16 @@ impl Workspace {
                     regions[index] = r;
                 }
                 focus = Some(index);
-                let (new_hi, new_lo, new_area) = regions[reference];
-                if new_area == 0. {
+                if let Some(r) = reference
+                    && regions[r].2 == 0.
+                {
+                    reference = None;
                     units = None;
                     "Zero reference area. Choose a different reference.".into()
                 } else if let Some(anchor) = d.integral_basis.anchor()
-                    && let Some(&(old_hi, old_lo, _)) = d.regions.get(reference)
+                    && let Some(r) = reference
+                    && let (new_hi, new_lo, new_area) = regions[r]
+                    && let Some(&(old_hi, old_lo, _)) = d.regions.get(r)
                     && (d
                         .peaks
                         .iter()
@@ -645,36 +652,32 @@ impl Workspace {
                 regions[i] = interval(a, ppm);
                 regions.insert(i + 1, interval(ppm, b));
                 focus = Some(i);
-                if i == reference {
+                if Some(i) == reference {
                     units = None;
                     "Reference split · set a new count if known".into()
                 } else {
-                    if i < reference {
-                        reference += 1;
-                    }
+                    reference = reference.map(|r| r + usize::from(i < r));
                     format!("Split at {ppm:.4} ppm")
                 }
             }
             Msg::RemoveRegion(i) if i < regions.len() => {
                 regions.remove(i);
-                if i == reference {
-                    reference = 0;
+                if Some(i) == reference {
+                    reference = None;
                     units = None;
-                    "Reference removed · back to area ratios".into()
+                    "Reference removed · select a new reference for ratios".into()
                 } else {
-                    if i < reference {
-                        reference -= 1;
-                    }
+                    reference = reference.map(|r| r - usize::from(i < r));
                     "Region removed · Undo restores it".into()
                 }
             }
             Msg::RegionReference(i)
                 if i < regions.len()
-                    && i != reference
+                    && Some(i) != reference
                     && regions[i].2 != 0.
                     && (custom || regions[i].2 > 0.) =>
             {
-                reference = i;
+                reference = Some(i);
                 units = None;
                 focus = Some(i);
                 format!(
@@ -682,7 +685,10 @@ impl Workspace {
                     i + 1
                 )
             }
-            Msg::Units(n) if !regions.is_empty() && regions[reference].2 != 0. => {
+            Msg::Units(n) => {
+                let Some(reference) = reference else {
+                    return Task::none();
+                };
                 let choice = (n > 0).then_some(n);
                 if choice == units {
                     return Task::none();
@@ -694,7 +700,7 @@ impl Workspace {
             }
             Msg::Clear if !regions.is_empty() => {
                 regions.clear();
-                reference = 0;
+                reference = None;
                 units = None;
                 "Draw custom ranges · Undo restores the previous set".into()
             }
@@ -708,7 +714,7 @@ impl Workspace {
         } else {
             AreaBasis::Ratio
         };
-        if !custom {
+        if !custom && let Some(reference) = reference {
             d.area_reference = Some(d.groups[reference].ppm);
             d.area_units = units.unwrap_or(1);
             d.area_basis = d.integral_basis;
@@ -795,6 +801,40 @@ mod tests {
         assert!(report(&w).contains(note));
         let _ = w.update(Msg::Restore);
         assert_eq!(report(&w), flagged);
+    }
+
+    #[test]
+    fn manual_review_checks_prominence_on_an_elevated_background_in_both_signs() {
+        for sign in [1., -1.] {
+            let mut d = Dataset {
+                axes: vec![Axis {
+                    points: 8192,
+                    nucleus: "13C".into(),
+                    frequency_mhz: 125.,
+                    width_hz: 8192.,
+                    ..Default::default()
+                }],
+                experiment: "DEPT135".into(),
+                processed: true,
+                data: vec![C::from(sign * 0.05); 8192],
+                ..Default::default()
+            };
+            d.data[500].re += sign; // 0.001 excursion cutoff
+            d.data[1500].re += sign * 0.0006; // below background-adjusted cutoff
+            for z in &mut d.data[2800..3200] {
+                z.re += sign * 0.2;
+            }
+            d.data[3000].re += sign * 0.003; // high but insufficient prominence
+            d.data[4500].re += sign * 0.035;
+            let mut picks = Picks::new(&d, &d);
+            for (i, weak) in [(500, false), (1500, true), (3000, true), (4500, false)] {
+                let ppm = d.axes[0].ppm(i);
+                let p = process::peaks_in_range(&d, ppm, ppm, 0.)[0];
+                assert!(p.height.abs() > picks.threshold);
+                picks.edits.insert(p.index, Some(p));
+                assert_eq!(picks.below_cutoff([ppm, ppm]), weak, "{sign} at {i}");
+            }
+        }
     }
 
     #[test]

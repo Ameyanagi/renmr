@@ -45,7 +45,7 @@ pub struct Document {
     pub(crate) adjusted_signals: bool,
     pub integral_units: Option<usize>,
     pub(crate) integral_basis: AreaBasis,
-    pub region_reference: usize,
+    pub region_reference: Option<usize>,
     pub regions: Vec<(f64, f64, f64)>,
     pub(crate) region_checks: Vec<Option<process::IntegralDiagnostics>>,
     // Signal and custom integral boundaries can diverge. Keep their checks separate.
@@ -91,7 +91,7 @@ impl Document {
             adjusted_signals: false,
             integral_units: None,
             integral_basis: AreaBasis::Ratio,
-            region_reference: 0,
+            region_reference: None,
             regions: vec![],
             region_checks: vec![],
             signal_checks: vec![],
@@ -3230,14 +3230,14 @@ impl Workspace {
                         let mut normalization = "";
                         // The demo also has a known count on its initial automatic pick.
                         if (old.area_reference.is_some() || old.area_calibrated())
-                            && let Some(p) = old.area_group().map(|g| g.ppm)
+                            && let Some(prior) = old.area_group()
                         {
                             let axis = &d.spectrum.axes[0];
-                            let tolerance = (1. / axis.frequency_mhz).max(1.5 * axis.step_ppm());
-                            let mut near = d
-                                .groups
-                                .iter()
-                                .filter(|g| g.area > 0. && (g.ppm - p - offset).abs() <= tolerance);
+                            let tolerance = (1. / axis.frequency_mhz)
+                                .max(1.5 * axis.step_ppm().max(old.spectrum.axes[0].step_ppm()));
+                            let mut near = d.groups.iter().filter(|g| {
+                                g.area > 0. && (g.ppm - prior.ppm - offset).abs() <= tolerance
+                            });
                             if let Some(g) = near.next()
                                 && near.next().is_none()
                             {
@@ -3248,8 +3248,28 @@ impl Workspace {
                                             " · model count cleared, confirm the reference again";
                                         AreaBasis::Ratio
                                     }
-                                    AreaBasis::Manual(_) => AreaBasis::Manual(g.area),
-                                    AreaBasis::Example(_) => AreaBasis::Example(g.area),
+                                    AreaBasis::Manual(anchor) | AreaBasis::Example(anchor) => {
+                                        // Keep the original calibrated area across consecutive
+                                        // edits. A surviving center can hide a lost limb.
+                                        let [a, b] = prior.interval_ppm;
+                                        let [x, y] = g.interval_ppm;
+                                        let before =
+                                            old.peaks.iter().filter(|p| (a..=b).contains(*p));
+                                        let after = d.peaks.iter().filter(|p| (x..=y).contains(*p));
+                                        let unchanged = before.clone().count()
+                                            == after.clone().count()
+                                            && before
+                                                .zip(after)
+                                                .all(|(p, q)| (q - p - offset).abs() <= tolerance);
+                                        if unchanged
+                                            && (g.area - anchor).abs() <= 0.15 * anchor.abs()
+                                        {
+                                            old.area_basis
+                                        } else {
+                                            normalization = " · reference lines or area changed, confirm the count";
+                                            AreaBasis::Ratio
+                                        }
+                                    }
                                     AreaBasis::Ratio => AreaBasis::Ratio,
                                 };
                                 if d.area_calibrated() {
@@ -3697,6 +3717,70 @@ mod tests {
         let _ = w.update(Msg::Auto(ProcessStep::IndirectReference));
         assert_eq!(w.params[2], "0.03");
         assert_eq!(w.params[4], "0");
+    }
+
+    #[test]
+    fn reprocessing_preserves_the_original_reference_and_checks_every_member() {
+        let mut w = imported(0.);
+        let ppm = w.docs[0].area_group().unwrap().ppm;
+        let initial = w.docs[0].area_group().unwrap().area;
+        let _ = w.update(Msg::AreaUnits(3));
+        for factor in [1.10, 1.17] {
+            let mut changed = w.docs[0].clone();
+            changed
+                .groups
+                .iter_mut()
+                .find(|g| g.ppm == ppm)
+                .unwrap()
+                .area = initial * factor;
+            let _ = w.update(Msg::Finished(
+                w.job,
+                Ok(Work::Process(Box::new(changed), false)),
+            ));
+            assert_eq!(w.docs[0].area_calibrated(), factor < 1.15);
+        }
+        assert_eq!(w.docs[0].area_reference, Some(ppm));
+        assert!(w.status.contains("confirm the count"));
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[0].area_units, 3);
+        let mut changed = w.docs[0].clone();
+        // Same center, same area, different membership.
+        changed.peaks.push(ppm + 0.002);
+        let _ = w.update(Msg::Finished(
+            w.job,
+            Ok(Work::Process(Box::new(changed), false)),
+        ));
+        assert!(!w.docs[0].area_calibrated());
+        assert!(w.status.contains("confirm the count"));
+    }
+
+    #[test]
+    fn lone_subthreshold_pick_has_no_implicit_unit_area() {
+        let mut w = imported(0.);
+        let mut spectrum = (*w.docs[0].raw).clone();
+        spectrum.data[107].re += 0.003;
+        let ppm = spectrum.axes[0].ppm(107);
+        let opts = Document::defaults(&spectrum);
+        w.docs[0] = Document::new("weak".into(), Arc::new(spectrum), opts).unwrap();
+        let _ = w.update(Msg::ClearPeaks);
+        let _ = w.update(Msg::Plot(plot::Action::Pick(ppm - 0.05, ppm + 0.05, None)));
+        assert_eq!(w.docs[0].groups.len(), 1);
+        assert!(w.docs[0].area_group().is_none());
+        let _ = w.update(Msg::Integration);
+        let d = &w.docs[0];
+        assert_eq!(d.regions.len(), 1);
+        assert_eq!(d.region_reference, None);
+        assert_eq!(d.relative_integral(0), None);
+        let _ = w.update(Msg::Units(3));
+        assert!(!w.docs[0].area_calibrated());
+        let _ = w.update(Msg::RegionReference(0));
+        assert_eq!(w.docs[0].relative_integral(0), Some(1.));
+        let _ = w.update(Msg::Units(3));
+        assert_eq!(w.docs[0].area_units, 3);
+        let _ = w.update(Msg::Restore);
+        let _ = w.update(Msg::Restore);
+        assert!(w.docs[0].area_group().is_none());
+        assert_eq!(w.docs[0].integral_scale(), None);
     }
 
     #[test]

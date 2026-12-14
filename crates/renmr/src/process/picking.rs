@@ -49,10 +49,28 @@ pub struct PeakDetection {
 /// Use the same noise estimator and smoothing for both the threshold and
 /// the prominence test. The original real samples determine peak heights.
 pub fn detect_peaks(s: &Dataset) -> PeakDetection {
+    detect(s, phase_sensitive(s))
+}
+
+impl PeakDetection {
+    /// Return the usual automatic list and sorted sample indices passing the
+    /// same filtered height and prominence checks in either polarity. A user
+    /// may drag below zero even on an experiment normally picked positive.
+    pub fn with_manual_review(s: &Dataset) -> (Self, Vec<usize>) {
+        let mut detection = detect(s, true);
+        let mut resolved: Vec<_> = detection.peaks.iter().map(|p| p.index).collect();
+        resolved.sort_unstable();
+        if !phase_sensitive(s) {
+            detection.peaks.retain(|p| p.height > 0.);
+        }
+        (detection, resolved)
+    }
+}
+
+fn detect(s: &Dataset, signed: bool) -> PeakDetection {
     if !s.processed || s.axes.len() != 1 || s.data.len() < 3 {
         return PeakDetection::default();
     }
-    let signed = phase_sensitive(s);
     let mut smooth: Vec<_> = s.data.iter().map(|z| z.re).collect();
     for (i, w) in s.data.windows(3).enumerate() {
         smooth[i + 1] = (w[0].re + 2. * w[1].re + w[2].re) * 0.25;
