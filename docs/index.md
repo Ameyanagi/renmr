@@ -22,6 +22,20 @@ For a secondary alkyl ester, the proton on R₂CH–O–C(=O) starts near 4.9 pp
 
 The example already has a structure. When using your own data, paste a drawing or SMILES under **Structure**, or open the analysis from [ReShiki](reshiki.md). You can inspect peaks and integrals without a candidate.
 
+### Examine the structure
+
+Choose **Larger** beside **Structure** to widen the drawing. Click an atom or a label to follow the same site in the spectrum. Choose **Compact** to return to the usual panel. These controls change the display only.
+
+[![ReShiki draws 5-methyluridine from the supplied MOL file beside its recorded proton spectrum.](images/structure-large.png)](images/structure-large.png)
+
+The example above uses the [5-methyluridine acquisition and MOL file from BMRB](https://doi.org/10.13018/BMSE000759). ReShiki uses a two-dimensional drawing for display. Loading coordinates does not establish the solution conformation or the absolute stereochemistry.
+
+If a drawing has disconnected parts, select an atom and choose **Inspect part**. Use the arrows for the other parts and **All parts** to restore the complete drawing. The full structure always goes into the analysis. Two parts of a salt need not represent two independently observable compounds.
+
+[![The organic ion is enlarged. The part indicator and caption explain that both parts remain in the drawing.](images/structure-part.png)](images/structure-part.png)
+
+The [serotonin spectrum from BMRB](https://doi.org/10.13018/BMSE000757) illustrates this view with a manually drawn hydrochloride hypothesis. The proton spectrum alone cannot identify the counterion.
+
 ## 3. Fit the proton spectrum
 
 Choose **Fit & assign**. The measured trace is black, the fitted trace blue and the difference red. Choose **Offset** to separate the traces vertically. Open **Simulation** to compare each start with its fitted value, including linewidth.

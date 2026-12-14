@@ -33,6 +33,27 @@ impl Workspace {
                 .push(Space::new().width(1))
                 .push(title("Structure"))
                 .push(gap());
+            if self.molecule.is_some() {
+                header = header.push(hint(
+                    tool(
+                        Icon::Expand,
+                        if self.large_structure {
+                            "Compact"
+                        } else if width >= 335. && !self.embedded {
+                            "Larger"
+                        } else {
+                            ""
+                        },
+                        Msg::ExpandStructure,
+                        self.large_structure,
+                    ),
+                    if self.large_structure {
+                        "Return to the compact structure"
+                    } else {
+                        "Enlarge the structure and inspect connected parts"
+                    },
+                ));
+            }
             if self.embedded {
                 header = header.push(tool(Icon::Edit, "Edit drawing", Msg::EditDrawing, false));
             } else {
@@ -138,14 +159,76 @@ impl Workspace {
                             }
                         }
                     }
-                    let drawing: Element<'_, molecule::Action> = canvas(molecule::Drawing {
+                    if self.large_structure {
+                        let parts = molecule::parts(m);
+                        if parts.len() > 1 {
+                            let current = self.structure_part.and_then(|id| {
+                                parts
+                                    .iter()
+                                    .position(|part| part.iter().any(|&i| m.atoms[i].id == id))
+                            });
+                            let target = |i: usize| Msg::ShowPart(Some(m.atoms[parts[i][0]].id));
+                            let mut controls = row![
+                                button(txt("All parts", 13., BLUE).font(MED))
+                                    .style(flat(current.is_none()))
+                                    .on_press(Msg::ShowPart(None)),
+                                gap()
+                            ]
+                            .align_y(Center)
+                            .spacing(4);
+                            if let Some(i) = current {
+                                controls = controls
+                                    .push(hint(
+                                        tool(
+                                            Icon::Back,
+                                            "",
+                                            target((i + parts.len() - 1) % parts.len()),
+                                            false,
+                                        ),
+                                        "Previous connected part",
+                                    ))
+                                    .push(sub(format!("Part {} of {}", i + 1, parts.len())))
+                                    .push(hint(
+                                        tool(Icon::Right, "", target((i + 1) % parts.len()), false),
+                                        "Next connected part",
+                                    ));
+                            } else {
+                                let i = self
+                                    .atom
+                                    .and_then(|id| {
+                                        parts.iter().position(|part| {
+                                            part.iter().any(|&j| m.atoms[j].id == id)
+                                        })
+                                    })
+                                    .unwrap_or(0);
+                                controls = controls.push(ghost(
+                                    format!("Inspect part {} of {}  ›", i + 1, parts.len()),
+                                    target(i),
+                                ));
+                            }
+                            items = items.push(controls);
+                            if current.is_some() {
+                                items = items
+                                    .push(sub("Display only · analysis uses the full structure"));
+                            }
+                        }
+                    }
+                    let drawing = molecule::Drawing {
                         molecule: m,
                         selected: self.focused_atom(),
+                        focus: self.structure_part,
                         labels,
-                    })
-                    .width(Fill)
-                    .height((height * 0.20).clamp(128., 204.))
-                    .into();
+                    };
+                    let h = if self.large_structure {
+                        drawing
+                            .natural_size()
+                            .height
+                            .clamp(218., (height * 0.47).max(218.))
+                    } else {
+                        (height * 0.20).clamp(128., 204.)
+                    };
+                    let drawing: Element<'_, molecule::Action> =
+                        canvas(drawing).width(Fill).height(h).into();
                     items = items.push(drawing.map(|a| match a {
                         molecule::Action::Select(id) => Msg::Atom(id),
                         molecule::Action::Hover(id) => Msg::Hover(None, id),
