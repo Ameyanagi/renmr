@@ -1246,7 +1246,7 @@ fn fit_trace(
     .sqrt();
     let lines = trace.quantum.lines(&system, mhz)?;
     let (support, totals) = trace.line_support(&lines, scale, clean);
-    let approximation = trace.quantum.warning(&system, mhz);
+    let approximation = trace.quantum.warning(&system, mhz, group_widths.as_ref());
     let clustered = approximation.is_some();
     let mut warnings: Vec<_> = approximation.into_iter().collect();
     if let Some(widths) = &group_widths {

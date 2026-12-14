@@ -36,7 +36,17 @@ When a connected component exceeds an exact size limit, **Fit & assign**, whole-
 
 The starting shifts, linewidth Γ and signed couplings define a fixed partition. Pairs with larger |J| / √(Δν² + Γ²) join first when the group still fits within five nuclei. Frequency differences and Γ are both in Hz. Inside each group the solver retains the full isotropic couplings. A spin outside the group shifts an inside site's frequency by J times its spin projection. For one external proton this means averaging the two spectra shifted by ±J/2. For several equivalent external protons the solver uses binomial weights. All edges to one external site use the same projection in a given calculation. The solver rejects groups needing more than 256 external configurations.
 
-The resulting fit includes splittings at both ends of each boundary. It omits state mixing and time evolution **across** that boundary. The report lists the affected pairs by site number and calls out fitted separations below 10|J|. This heuristic cannot bound the error. Treat affected J values and relative intensities as provisional, especially when strongly overlapping signals move together during optimization. Inspect site contributions at the original field. They sum to the fitted spectrum.
+The resulting fit includes splittings at both ends of each boundary. It omits state mixing and time evolution **across** that boundary. The report lists the affected pairs by site number and calls out fitted separations below 10|J|. Two more checks use the fitted widths. None of these rules bounds the error. Treat affected J values and relative intensities as provisional, especially when strongly overlapping signals move together during optimization. Inspect site contributions at the original field. They sum to the fitted spectrum.
+
+**Why a distant signal can still be wrong.** Suppose A and B mix strongly within a cluster and X is in another. Spin exchange between A and B preserves their summed projection. Equal J_AX and J_BX then give X the same field throughout the exchange. Unequal couplings break that cancellation. The review flags X when Δν_AB < 2|J_AB|, |J_AB| reaches the narrower A/B width and |J_AX − J_BX| reaches the X linewidth. A missing edge counts as zero.
+
+**Why narrow lines matter.** For a crossing pair separated by d Hz the estimated outward shift is (√(d² + J²) − d)/2. Sum the magnitudes at a site, counting each equivalent partner nucleus. ReNMR flags a sum of at least 15% of that site's fitted width. Shifts can cancel. No line positions are changed by the check.
+
+Open the [octanal recording](https://doi.org/10.13018/BMSE000851), load its MOL and click **Fit & assign → Review fit**. Read the site key above the warning. Here sites 3 and 6 have unequal couplings to strongly mixed partners. Sites 5 and 6 also trigger the linewidth check. The measured spectrum has no exact reference calculation. These flags identify signals worth checking and leave the poor fit visible.
+
+![Octanal at 500 MHz. The review maps the numeric cluster indices to the atom labels and warns about mixing and linewidths.](images/cluster-octanal.png)
+
+To reproduce the controlled comparison, run `cargo test -p renmr --release distant_static_neighbor`. It forces a cluster boundary in an exactly solvable six-nucleus system. The test compares the distant signal for equal and unequal couplings with the full calculation at identical parameters.
 
 For other treatments of large spin systems, see [Castillo et al. on fragmentation](https://doi.org/10.1016/j.jmr.2010.12.008) and [Kuprov on simulation methods](https://doi.org/10.1002/mrc.4660). The limits and partition rule above describe ReNMR.
 

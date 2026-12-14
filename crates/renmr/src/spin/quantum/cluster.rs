@@ -150,14 +150,42 @@ impl Cluster {
 }
 
 impl Hamiltonian {
-    pub(in super::super) fn warning(&self, system: &System, mhz: f64) -> Option<String> {
+    pub(in super::super) fn warning(
+        &self,
+        system: &System,
+        mhz: f64,
+        widths: Option<&super::super::GroupWidths>,
+    ) -> Option<String> {
         if self.clusters.is_empty() {
             return None;
         }
         let mut pairs = vec![];
         let mut strong = vec![];
+        // Final-parameter screens only. Keep the same partition throughout
+        // refinement, including when a fitted coupling goes through zero.
+        let count = system.spins.len();
+        let width = |i: usize| widths.map_or(system.linewidth_hz, |w| w.hz[i]);
+        let mut shifts = vec![0.; count];
+        let mut dynamic = vec![false; count];
         for cluster in &self.clusters {
             for n in &cluster.neighbors {
+                // Even across a wide gap, an external site can distinguish
+                // two projections exchanged by a strongly mixed internal pair.
+                // Equal couplings see the conserved sum and need no alert.
+                let coupling = |i| {
+                    n.edges
+                        .iter()
+                        .find(|&&(site, _)| i == site)
+                        .map_or(0., |&(_, k)| system.couplings[k - count].hz)
+                };
+                dynamic[n.site] |= system.couplings.iter().any(|j| {
+                    cluster.sites.contains(&j.a)
+                        && cluster.sites.contains(&j.b)
+                        && j.hz.abs() >= width(j.a).min(width(j.b))
+                        && (system.spins[j.a].ppm - system.spins[j.b].ppm).abs() * mhz
+                            < 2. * j.hz.abs()
+                        && (coupling(j.a) - coupling(j.b)).abs() >= width(n.site)
+                });
                 for &(a, k) in &n.edges {
                     let b = n.site;
                     if a < b {
@@ -167,19 +195,45 @@ impl Hamiltonian {
                         if gap < 10. * j.hz.abs() {
                             strong.push(pair.clone());
                         }
+                        // Isolated AB displacement, summed in absolute value per
+                        // partner nucleus as a warning scale, never a correction.
+                        let delta = 0.5 * (gap.hypot(j.hz) - gap);
+                        shifts[a] += delta * system.spins[b].count as f64;
+                        shifts[b] += delta * system.spins[a].count as f64;
                         pairs.push(pair);
                     }
                 }
             }
         }
-        let risk = if strong.is_empty() {
-            String::new()
-        } else {
-            format!(
+        let mut risk = String::new();
+        if !strong.is_empty() {
+            risk.push_str(&format!(
                 " Δν < 10|J| for {}. Strong mixing may bias the assignment.",
                 strong.join(", ")
-            )
+            ));
+        }
+        let sites = |flags: &[bool]| {
+            flags
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| **v)
+                .map(|(i, _)| (i + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
         };
+        if dynamic.contains(&true) {
+            risk.push_str(&format!(" Check site(s) {} for unequal couplings to a strongly mixed pair in another cluster. Even widely separated signals can be distorted.", sites(&dynamic)));
+        }
+        // A Lorentzian shifted by 0.15 FWHM has a 21% relative L2
+        // mismatch after scaling. Cancellation and overlap can reduce it.
+        let narrow: Vec<_> = shifts
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v >= 0.15 * width(i))
+            .collect();
+        if narrow.contains(&true) {
+            risk.push_str(&format!(" Estimated pair displacements reach ≥15% of the linewidth at site(s) {}. Check with a smaller exact model.", sites(&narrow)));
+        }
         Some(format!(
             "Local quantum approximation for oversized networks. Clusters mix up to {MAX_NUCLEI} nuclei exactly. Site pairs {} retain static J splittings on both sides but omit cross-cluster mixing and dynamics.{risk}",
             pairs.join(", ")
@@ -226,7 +280,7 @@ mod tests {
                 .contains("magnetization block")
         );
         let q = Hamiltonian::for_assignment(&s, 500.).unwrap();
-        let w = q.warning(&s, 500.).unwrap();
+        let w = q.warning(&s, 500., None).unwrap();
         assert!(w.contains("Local quantum approximation") && w.contains("Δν"));
         let lines = q.lines(&s, 500.).unwrap();
         assert!((lines.iter().map(|l| l.intensity).sum::<f64>() - 10.).abs() < 1e-9);
@@ -235,7 +289,7 @@ mod tests {
         s.couplings[4].hz = 0.;
         s.couplings[4].sigma_hz = 0.;
         let q = Hamiltonian::for_assignment(&s, 500.).unwrap();
-        assert!(q.warning(&s, 500.).is_none());
+        assert!(q.warning(&s, 500., None).is_none());
         let actual = q.lines(&s, 500.).unwrap();
         let expected = Hamiltonian::new(&s, true).unwrap().lines(&s, 500.).unwrap();
         assert_eq!(actual.len(), expected.len());
@@ -269,7 +323,7 @@ mod tests {
         let q = Hamiltonian::for_assignment(&s, 500.).unwrap();
         s.couplings[1].hz = 4.;
         s.couplings.last_mut().unwrap().hz = 4.;
-        let w = q.warning(&s, 500.).unwrap();
+        let w = q.warning(&s, 500., None).unwrap();
         assert!(w.contains("1–3") && w.contains("2–3") && !w.contains("Δν"));
         let lines = q.lines(&s, 500.).unwrap();
         let area = |hz: f64| {
@@ -308,6 +362,65 @@ mod tests {
         }
         let relative_error = (error / power).sqrt();
         assert!(relative_error < 0.02, "{relative_error}");
+    }
+
+    #[test]
+    fn distant_static_neighbor_can_still_see_internal_motion() {
+        let mut s = network(&[1, 1, 4]);
+        s.linewidth_hz = 1.5;
+        s.spins[0].ppm = 0.999;
+        s.spins[1].ppm = 1.001;
+        s.spins[2].ppm = 2.;
+        s.couplings[0].hz = -12.;
+        s.couplings.push(Coupling {
+            a: 0,
+            b: 2,
+            hz: 0.,
+            sigma_hz: 3.,
+        });
+        // Force a partition on a six-nucleus network so the ordinary
+        // exact solver can serve as a reference under the same parameters.
+        let q = Hamiltonian {
+            isolated: vec![],
+            sectors: vec![],
+            clusters: partition(&s, &[0, 1, 2], 500.).unwrap(),
+        };
+        let x: Vec<_> = (0..3201)
+            .map(|i| (960. + i as f64 * 0.025) / 500.)
+            .collect();
+        let mismatch = |s: &System| {
+            let exact = crate::spin::simulate(s, &x, 500.).unwrap();
+            let mut local = vec![0.; x.len()];
+            crate::spin::Grid::new(&x, 500.).unwrap().render(
+                &q.lines(s, 500.).unwrap(),
+                s.linewidth_hz,
+                &mut local,
+            );
+            let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+            (1. - dot(&exact, &local).powi(2) / (dot(&exact, &exact) * dot(&local, &local))).sqrt()
+        };
+        let unequal = q.warning(&s, 500., None).unwrap();
+        assert!(unequal.contains("unequal") && !unequal.contains("Δν"));
+        let error = mismatch(&s);
+        assert!(error > 0.3, "{error}");
+        s.couplings.last_mut().unwrap().hz = 8.;
+        let error = mismatch(&s);
+        assert!(error < 0.1, "{error}");
+        let equal = q.warning(&s, 500., None).unwrap();
+        assert!(!equal.contains("unequal") && !equal.contains("15%"));
+        s.spins[2].ppm = 1.25;
+        let narrow = q.warning(&s, 500., None).unwrap();
+        assert!(narrow.contains("15%") && !narrow.contains("Δν"));
+        let mut widths = crate::spin::GroupWidths {
+            hz: vec![4.; s.spins.len()],
+            shared_hz: 1.5,
+            shared_error: 0.3,
+            limited: vec![false; s.spins.len()],
+        };
+        assert!(!q.warning(&s, 500., Some(&widths)).unwrap().contains("15%"));
+        widths.hz[0] = 1.;
+        widths.hz[1] = 1.;
+        assert!(q.warning(&s, 500., Some(&widths)).unwrap().contains("15%"));
     }
 
     #[test]
