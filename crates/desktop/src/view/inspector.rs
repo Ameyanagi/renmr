@@ -928,7 +928,7 @@ impl Workspace {
                                 ));
                             }
                             items = items.push(links)
-                                .push(sub("Percent of parent area. Nearby tails can inflate these windows. Other singlets can mimic a pair."));
+                                .push(sub("Percent of parent area. Tails or missing lines can bias it. Other signals can mimic this pair."));
                         }
                         if satellites.is_some() {
                             items = items.push(

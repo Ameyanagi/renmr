@@ -653,8 +653,12 @@ impl Workspace {
                     for g in &d.groups {
                         let p = g.ppm;
                         let reading = d.area_reading(g, reference);
+                        let satellite;
                         let note = match reading.origin {
-                            "Unexplained" if d.satellite_for(p).is_some() => "s · ¹³C satellite?",
+                            "Unexplained" if d.satellite_for(p).is_some() => {
+                                satellite = format!("{} · ¹³C satellite?", g.label);
+                                &satellite
+                            }
                             "Unexplained" => inspector::pattern(&g.label),
                             s => s,
                         };
