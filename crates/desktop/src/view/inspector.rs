@@ -23,6 +23,7 @@ impl Workspace {
         width: f32,
         height: f32,
         shared: &[usize],
+        model: ModelView<'_>,
     ) -> El<'a> {
         let mut header = row![].align_y(Center).spacing(4);
         let one = d.spectrum.axes.len() == 1;
@@ -68,16 +69,8 @@ impl Workspace {
         match self.tab {
             Tab::Structure => {
                 if let Some(m) = &self.molecule {
-                    let predicted = if d.analysis.is_none() {
-                        m.predict(&d.spectrum.axes[0].nucleus).ok()
-                    } else {
-                        None
-                    };
-                    let mut labels: Vec<_> = d
-                        .analysis
-                        .as_ref()
-                        .map(|a| &a.prediction)
-                        .or(predicted.as_ref())
+                    let predicted = model.ok().flatten();
+                    let mut labels: Vec<_> = predicted
                         .map(|p| {
                             p.atom_ids
                                 .iter()
@@ -154,7 +147,7 @@ impl Workspace {
                     }
                     if one {
                         let mut actions = row![].spacing(5).align_y(Center);
-                        if predicted.is_some() || d.analysis.is_some() {
+                        if predicted.is_some() {
                             if d.analysis.is_some() {
                                 actions = actions.push(
                                     primary("Review fit", Msg::Tab(Tab::Review))
@@ -398,7 +391,7 @@ impl Workspace {
                                     model.start.couplings.len()
                                 ),
                             ));
-                        } else if let Some(p) = &predicted {
+                        } else if let Some(p) = predicted {
                             items = items.push(
                                 row![
                                     sub(format!("{} predicted sites", p.system.spins.len())),
@@ -411,9 +404,8 @@ impl Workspace {
                                 ]
                                 .align_y(Center),
                             );
-                        } else {
-                            items =
-                                items.push(sub("Structure fitting is available for ¹H and ¹³C."));
+                        } else if let Err(reason) = model {
+                            items = items.push(txt(reason, 13., WARN));
                         }
                     } else {
                         items = items.push(tool(

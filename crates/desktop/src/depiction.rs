@@ -129,6 +129,12 @@ struct Preview {
     handle: Handle,
 }
 
+fn svg_size(size: Size) -> Size {
+    // Iced rounds the SVG texture up but snaps its two screen edges separately.
+    // Nearest-neighbor sampling can then skip an entire one-pixel bond.
+    Size::new(size.width.floor(), size.height.floor())
+}
+
 pub(crate) fn draw(
     renderer: &Renderer,
     size: Size,
@@ -139,6 +145,9 @@ pub(crate) fn draw(
     thread_local! {
         static PREVIEW: RefCell<Option<Preview>> = const { RefCell::new(None) };
     }
+    let mut frame = Frame::new(renderer, size);
+    frame.fill_rectangle(Point::ORIGIN, size, Color::WHITE);
+    let size = svg_size(size);
     let handle = PREVIEW.with_borrow_mut(|previous| {
         if let Some(old) = previous
             && old.revision == molecule.revision
@@ -156,8 +165,6 @@ pub(crate) fn draw(
         });
         handle
     });
-    let mut frame = Frame::new(renderer, size);
-    frame.fill_rectangle(Point::ORIGIN, size, Color::WHITE);
     frame.draw_svg(Rectangle::with_size(size), &handle);
     vec![frame.into_geometry()]
 }
@@ -166,6 +173,20 @@ pub(crate) fn draw(
 mod tests {
     use super::*;
     use renmr::structure::parse;
+
+    #[test]
+    fn fractional_inspector_preserves_the_center_bond_column() {
+        // At 1340 × 820 the PGMEA C7–C9 bond occupies the middle column.
+        let size = svg_size(Size::new(310.4, 164.));
+        let pixels = Rectangle::new(Point::new(1009.6, 116.), size)
+            .snap()
+            .unwrap();
+        let texture_width = size.width.ceil();
+        assert!((0..pixels.width).any(|x| {
+            let sample = (x as f32 + 0.5) * texture_width / pixels.width as f32;
+            sample.floor() == (texture_width / 2.).floor()
+        }));
+    }
 
     #[test]
     fn hydrogen_collapse_keeps_ids_bond_orders_and_positions() {

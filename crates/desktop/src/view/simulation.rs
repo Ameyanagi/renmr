@@ -1,13 +1,12 @@
 use super::*;
 use crate::SimulationField::{self, Coupling, Linewidth, Shift};
 use iced::widget::column;
-use renmr::structure::Prediction;
 
 impl Workspace {
     pub(super) fn simulation_view<'a>(
         &'a self,
         d: &Document,
-        model: Option<&Prediction>,
+        prediction: ModelView<'_>,
         width: f32,
     ) -> El<'a> {
         if let Some(m) = &d.mixture {
@@ -93,19 +92,18 @@ impl Workspace {
                 .height(Fill)
                 .into();
         }
-        let Some(model) = model else {
-            let mut content = row![].spacing(12).align_y(Center);
-            if self.molecule.is_none() {
-                content = content
-                    .push(sub("Add a structure for a single-component fit."))
-                    .push(ghost("Add structure…", Msg::Tab(Tab::Edit)));
-            } else {
-                content = content.push(sub(format!(
-                    "No {} spin model for this structure.",
-                    d.label()
-                )));
+        let model = match prediction {
+            Ok(Some(model)) => model,
+            Ok(None) => {
+                let content = row![
+                    sub("Add a structure for a single-component fit."),
+                    ghost("Add structure…", Msg::Tab(Tab::Edit))
+                ]
+                .spacing(12)
+                .align_y(Center);
+                return container(content).padding(16).into();
             }
-            return container(content).padding(16).into();
+            Err(reason) => return container(txt(reason, 13., WARN)).padding(16).into(),
         };
         let (model, system, fitted) = if let Some(pending) = &self.simulation.model {
             (&pending.prediction, &pending.start, None)

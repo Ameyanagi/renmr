@@ -64,7 +64,7 @@ impl Params {
             )
         };
         Ok(Axis {
-            nucleus,
+            nucleus: crate::canonical_nucleus(&nucleus).to_owned(),
             points,
             width_hz,
             frequency_mhz,

@@ -64,8 +64,9 @@ fn bruker_legacy_and_tiled_processed() {
         .iter()
         .flat_map(|x| x.to_be_bytes())
         .collect();
-    let a=b"##$BYTORDA= 1\n##$TD= 4\n##$BF1= 400\n##$O1= 800\n##$NUC1= <1H>\n##$SW_h= 4000\n##$DECIM= 32\n##$DSPFVS= 10";
+    let a=b"##$BYTORDA= 1\n##$TD= 4\n##$BF1= 400\n##$O1= 800\n##$NUC1= <PROTON>\n##$SW_h= 4000\n##$DECIM= 32\n##$DSPFVS= 10";
     let raw = renmr::read(&[("ACQUS", a), ("FID", &bytes)]).unwrap();
+    assert_eq!(raw.axes[0].nucleus, "1H");
     assert_eq!(raw.data, vec![C::new(1., -4.), C::new(8., -9.)]);
     assert_eq!(raw.axes[0].delay, 70.015625);
     let par = b"##$BYTORDP= 0\n##$SI= 4\n##$XDIM= 2\n##$SW_p= 1000\n##$SF= 100\n##$OFFSET= 12";

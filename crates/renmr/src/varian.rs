@@ -179,7 +179,7 @@ pub fn read(fid: &[u8], procpar: &str) -> Result<Dataset> {
         };
         let width_hz = p.number(sw)?;
         let frequency_mhz = p.number(freq)?;
-        let name = p.text(label);
+        let name = crate::canonical_nucleus(p.text(label));
         if width_hz <= 0.0 || frequency_mhz <= 0.0 || name.is_empty() {
             return Err(format!(
                 "Invalid VNMR axis parameters {sw}, {freq}, {label}"
@@ -360,7 +360,10 @@ rfl 1 1 1e6 0 0 4 1 0 1 64
     #[test]
     fn signed_short_and_float_fids() {
         let shorts = single_block(0x11, &[0, 1, 255, 254, 128, 0, 127, 255]);
+        let proton = read(&shorts, &PARAMS.replace("H1", "PROTON")).unwrap();
+        assert_eq!(proton.axes[0].nucleus, "1H");
         let d = read(&shorts, PARAMS).unwrap();
+        assert_eq!(d.axes[0].nucleus, "1H");
         assert_eq!(d.data, [C::new(1., -2.), C::new(-32768., 32767.)]);
         assert_eq!(d.axes.len(), 1);
         assert_eq!(d.axes[0].center_ppm, 4.5);

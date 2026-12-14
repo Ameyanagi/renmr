@@ -70,10 +70,16 @@ impl Molecule {
     /// including potentially diastereotopic pairs. The carbon model assumes
     /// proton decoupling and ignores isotope satellites and relaxation.
     pub fn predict(&self, nucleus: &str) -> Result<Prediction> {
-        let proton = match nucleus.trim() {
-            "1H" | "H" | "¹H" => true,
-            "13C" | "C" | "¹³C" => false,
-            _ => return Err("Structure estimates support 1H or 13C".into()),
+        let nucleus = crate::canonical_nucleus(nucleus);
+        let proton = match nucleus {
+            "1H" => true,
+            "13C" => false,
+            "" => return Err("Missing nucleus label. Select a ¹H or ¹³C spectrum.".into()),
+            _ => {
+                return Err(format!(
+                    "Fitting is unavailable for “{nucleus}”. Select a ¹H or ¹³C spectrum."
+                ));
+            }
         };
         if self
             .conformers
@@ -123,7 +129,9 @@ impl Molecule {
             atom_ids.push(ids);
         }
         if spins.is_empty() {
-            return Err(format!("No {nucleus} sites found"));
+            return Err(format!(
+                "No {nucleus} sites found. Check the structure and isotope labels."
+            ));
         }
         let mut couplings = vec![];
         if proton {
