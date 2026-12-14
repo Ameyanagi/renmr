@@ -209,6 +209,8 @@ pub(crate) struct AreaReading {
     pub value: Option<f64>,
     pub model_h: Option<usize>,
     pub discrepancy: bool,
+    pub expected_ratio: Option<f64>,
+    pub combined: bool,
     pub origin: &'static str,
 }
 
@@ -283,6 +285,9 @@ impl Analysis {
         })
     }
 
+    pub fn pooled_overlap(&self) -> bool {
+        matches!(self.fit.methylene, Some(spin::MethyleneReview::Unresolved))
+    }
     pub fn conflict(&self) -> bool {
         self.fit.poor_match || self.checks.as_ref().is_ok_and(|c| c.poor_match)
     }
@@ -346,9 +351,14 @@ impl Document {
     /// Compare like regions. A split pair can straddle the measured center
     /// without either fitted shift coinciding with a picked transition.
     pub fn model_h(&self, group: &spin::Multiplet) -> Option<usize> {
+        self.window_counts(group).map(|(h, _)| h)
+    }
+
+    fn window_counts(&self, group: &spin::Multiplet) -> Option<(usize, usize)> {
         let fit = &self.analysis.as_ref()?.fit;
         let [lo, hi] = group.interval_ppm;
         let mut count = 0;
+        let mut sites = 0;
         for (site, support) in fit.system.spins.iter().zip(&fit.support) {
             if (lo..=hi).contains(&site.ppm) {
                 // A partial model count in an unresolved region is misleading.
@@ -356,9 +366,10 @@ impl Document {
                     return None;
                 }
                 count += site.count;
+                sites += 1;
             }
         }
-        (count > 0).then_some(count)
+        (count > 0).then_some((count, sites))
     }
     fn reset_area(&mut self) {
         self.area_units = 1;
@@ -395,6 +406,16 @@ impl Document {
             || a.conflict()
             || a.checks.is_err()
             || a.unresolved_protons()
+            || !matches!(
+                a.fit.methylene,
+                None | Some(spin::MethyleneReview::Split {
+                    local_residual: false,
+                    sensitive_to_singlet: false,
+                    relative_signs: spin::RelativeSigns::NoPreference,
+                    diagnostic_dispersion_deg: None,
+                    ..
+                })
+            )
             || self.mixture.is_some()
         {
             return None;
@@ -453,17 +474,40 @@ impl Document {
         reference: Option<&spin::Multiplet>,
     ) -> AreaReading {
         let value = reference.map(|g| group.area * self.area_units as f64 / g.area);
-        let model_h = self.model_h(group);
+        let counts = self.window_counts(group);
+        let model_h = counts.map(|(n, _)| n);
         let origin = self.origin(group.ppm);
-        let discrepancy = self.area_calibrated()
-            && origin == "Unexplained"
-            && value
+        // Check the measured area ratio directly. Never present a model-
+        // derived count as an independent proton calibration.
+        let expected_ratio = if self.area_calibrated() {
+            None
+        } else {
+            reference
+                .filter(|r| {
+                    self.origin(r.ppm) == "Unexplained"
+                        && !self.picks.below_cutoff(r.interval_ppm)
+                        && self.satellite_for(r.ppm).is_none()
+                })
+                .and_then(|r| self.model_h(r))
                 .zip(model_h)
-                .is_some_and(|(v, n)| (v - n as f64).abs() > 0.15 * n as f64);
+                .map(|(r, g)| g as f64 / r as f64)
+        };
+        let expected = if self.area_calibrated() {
+            model_h.map(|n| n as f64)
+        } else {
+            expected_ratio
+        };
+        let discrepancy = origin == "Unexplained"
+            && self.satellite_for(group.ppm).is_none()
+            && value
+                .zip(expected)
+                .is_some_and(|(v, n)| (v - n).abs() > 0.15 * n);
         AreaReading {
             value,
             model_h,
             discrepancy,
+            expected_ratio,
+            combined: counts.is_some_and(|(_, sites)| sites > 1),
             origin,
         }
     }

@@ -43,6 +43,18 @@ If you remove automatic lines, Peaks and Signals indicate how many listed detect
 
 To practice, run `python3 scripts/sample-measurements.py target/measurements` with NumPy installed. Open `dynamic-range.dx` and zoom near 3.646 ppm. Click the small apex and compare against `dynamic-blank.dx` with identical background. Both include the large 3.48137 ppm line and two satellites. The added line has 0.055% of the family's total area. Use the paired PGMEA examples to see how line broadening and overlap merge transitions. The CSV files provide synthetic truth for checking your results.
 
+### Compare areas before assigning a proton count
+
+An uncalibrated area ratio can test a proposed model. If a window contains 5 modeled H and the reference contains 3, the expected ratio is 5 ÷ 3 = 1.67. Select that window in **Signals** to compare it with the observed ratio. **5 total** means several sites contribute to one measurement. This comparison leaves calibration unchanged. A missing or unsupported count on either side prevents the test.
+
+[![An observed ratio of 1.99 against an expected 1.67 in a five-proton window of synthetic PGMEA.](images/model-ratio.png)](images/model-ratio.png)
+
+Here the window contains an added impurity. The measured ratio exceeds the expected ratio by about 19%. A star marks discrepancies above 15%. Check both windows, baseline, overlap and relaxation. After calibration, the star compares relative H with model H. The software withholds the shortcut for a model-derived count when a CH₂ split remains unresolved or the coupling review needs attention.
+
+[![The satellite inspector shows the pair spacing, midpoint and both areas relative to the parent.](images/satellite-window-areas.png)](images/satellite-window-areas.png)
+
+For a proposed satellite pair, **high / low** orders the two windows by ppm. Each percentage divides the measured area by the parent window area. In this synthetic trace, tails and the baseline inflate both fractions. Use the numbers to inspect the windows. They cannot establish isotopic abundance.
+
 ### Adjust integration ranges
 
 Press **I** or open **Integrals**. For a ¹H experiment with grouped signals, the initial ranges follow **Signals**. Select the target icon on a row and supply the proton count only if you know it. With no count, 1.00 means one reference area. While linked, changing the reference or its count updates both tables. The reference stays at the chosen count by definition.
