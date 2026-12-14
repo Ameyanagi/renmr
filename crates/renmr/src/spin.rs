@@ -100,6 +100,9 @@ pub enum MethyleneReview {
 /// Agreement of the four sign patterns cannot determine absolute signs.
 #[derive(Clone, Copy, Debug)]
 pub struct MethyleneAlternative {
+    /// Residual RMS in noise units after refitting the assumed signs and
+    /// the best alternative, equally weighting the CH₂ and CH regions.
+    pub profile_rms: [f64; 2],
     /// Magnitudes of the best competing profile in Fit::system.couplings order.
     pub magnitude_hz: [f64; 4],
     /// Largest within-edge magnitude range across those four profiles.

@@ -754,11 +754,20 @@ impl Workspace {
                             mini: false,
                             residual: None,
                         })
-                        .height((height * 0.18).clamp(111., 166.))
+                        .height(
+                            if d.analysis
+                                .as_ref()
+                                .is_some_and(|a| a.fit.methylene_alternative.is_some())
+                            {
+                                (height * 0.18 - 54.).clamp(91., 166.)
+                            } else {
+                                (height * 0.18).clamp(111., 166.)
+                            },
+                        )
                         .width(Fill)
                         .into();
                         let label = if solo {
-                            "Site model · auto Y"
+                            "Signed site · auto Y"
                         } else if line {
                             "Peak line"
                         } else if self.focused_atom().is_some()
@@ -819,6 +828,9 @@ impl Workspace {
                                 .align_y(Center),
                             )
                             .push(lens.map(move |_| Msg::Inspect(p)));
+                        if solo {
+                            items = items.push(sub("Spin mixing can give negative contributions."));
+                        }
                         if line && d.picks.below_cutoff([p, p])
                             || !line && group.is_some_and(|g| d.picks.below_cutoff(g.interval_ppm))
                         {
@@ -929,7 +941,7 @@ impl Workspace {
                             && let Some(error) = d.local_error(p)
                         {
                             items = items.push(pair(
-                                "Local residual · ±20 Hz",
+                                "Total-fit residual · ±20 Hz",
                                 format!("{:.1}%", 100. * error),
                             ));
                         }
@@ -1000,21 +1012,48 @@ impl Workspace {
                         if let Some(a) = &d.analysis
                             && let Some(i) = d.spin_at(p)
                         {
-                            for c in a
+                            for (k, c) in a
                                 .fit
                                 .system
                                 .couplings
                                 .iter()
-                                .filter(|c| i == c.a || i == c.b)
+                                .enumerate()
+                                .filter(|(_, c)| i == c.a || i == c.b)
                             {
-                                items = items.push(pair(
-                                    &format!(
-                                        "Fitted J  ·  {}–{}",
-                                        crate::simulation::site_label(self, &a.prediction, c.a),
-                                        crate::simulation::site_label(self, &a.prediction, c.b)
-                                    ),
-                                    format!("{:.2} Hz", c.hz),
-                                ));
+                                let sites = format!(
+                                    "{}–{}",
+                                    crate::simulation::site_label(self, &a.prediction, c.a),
+                                    crate::simulation::site_label(self, &a.prediction, c.b)
+                                );
+                                if let Some(reason) = d.coupling_caution(k) {
+                                    let value = if let Some(alt) = a.fit.methylene_alternative {
+                                        format!(
+                                            "{:.2} · trial {:.2} Hz",
+                                            c.hz.abs(),
+                                            alt.magnitude_hz[k]
+                                        )
+                                    } else {
+                                        format!("{:.2} Hz", c.hz)
+                                    };
+                                    let label = if a.fit.methylene_alternative.is_some() {
+                                        "|J|"
+                                    } else {
+                                        "J"
+                                    };
+                                    items = items.push(
+                                        row![
+                                            sub(format!("{label} {sites} · {reason}")).color(WARN),
+                                            gap(),
+                                            num(value)
+                                        ]
+                                        .align_y(Center),
+                                    );
+                                } else {
+                                    items = items.push(pair(
+                                        &format!("Fitted J  ·  {sites}"),
+                                        format!("{:.2} Hz", c.hz),
+                                    ));
+                                }
                             }
                         }
                     } else {
@@ -1282,9 +1321,10 @@ impl Workspace {
                             );
                         }
                         items=items.push(hair())
+                            .push(pair("Local RMS · noise units", format!("{:.2} → {:.2}", alt.profile_rms[0],alt.profile_rms[1])))
                             .push(pair("Trial linewidth", format!("{:.2} Hz", alt.linewidth_hz)))
                             .push(pair("Largest spread", if alt.max_spread_hz<0.01 {"<0.01 Hz".into()} else {format!("{:.2} Hz",alt.max_spread_hz)}))
-                            .push(sub("Trial shows one local refit. Spread is the largest range across the four trials. Shared bias can remain."))
+                            .push(sub("RMS compares the refitted starting signs with the best trial. CH₂ and CH carry equal weight. Spread covers four trials. Shared bias can remain."))
                             .push(sub("Signs unresolved · plot and fitted values unchanged.").color(WARN))
                             .push(hair());
                     }

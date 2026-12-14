@@ -97,7 +97,13 @@ In this isotropic homonuclear model, reversing every J and flipping all spin pro
 
 #### Compare coupling magnitudes
 
-Open **Compare coupling magnitudes** in the fit inspector when ReNMR offers it. Read across a pair in the table. **Current** uses the displayed fit. **Trial** uses the best local refit among four sign patterns. The overlay, assignment and signed values stay unchanged. The analysis export includes the same comparison.
+Open **Compare coupling magnitudes** in the fit inspector when ReNMR offers it. Read across a pair in the table. **Current** uses the displayed fit. **Trial** uses the best local refit among four sign patterns. The overlay, assignment and signed values stay unchanged. The analysis export includes the same comparison. The affected coupling rows carry a caution even when you inspect just one signal. A model that depends on the assumed signs or singlet intensity can produce misleading coupling magnitudes despite a small residual.
+
+[![A selected C3b assignment with a sign-sensitive coupling and its competing magnitude.](images/coupling-caution.png)](images/coupling-caution.png)
+
+A change of at least one quarter of the fitted linewidth gets the **sign-sensitive** label. The smaller changes are marked **sign trial**. This is a display rule for one set of trials. It gives no bound on the true coupling. An **unstable split** means the two starting estimates for the overlapping singlet did not lead to consistent accepted fits.
+
+**Local RMS** compares two local refits, first with the assumed signs and then with the best competing signs. Each value is the square root of the mean of the CH₂ and CH regional mean squared errors, divided by the estimated noise scale. The noise scale uses 1.4826 times the median absolute residual of the original fitted spectrum with a floor of 10⁻⁵ times its peak. This is a diagnostic for that comparison. The plotted fit and its full-trace residual stay unchanged.
 
 [![Synthetic PGMEA. The fitted C2–C3b coupling magnitude is 3.42 Hz. The trial gives 4.86 Hz.](images/compare-magnitude.png)](images/compare-magnitude.png)
 
@@ -212,7 +218,7 @@ In **Assignments**, click a row in a crowded region. The inset shows the observa
 
 [![The C3b model contribution under the measured PGMEA envelope, using the overlay scale.](images/pgmea-site-pair.png)](images/pgmea-site-pair.png)
 
-Choose **C3b only** to expand the purple trace. **Site model · auto Y** indicates that the inset has its own intensity scale. Click another overlapping assignment to compare its pattern, then choose **Overlay** to recover the common scale. The main trace, fit, integrals and export stay fixed.
+Choose **C3b only** to expand the purple trace. **Signed site · auto Y** indicates that the inset has its own intensity scale. Spin mixing can give negative contributions on this projection. The residual in the inspector always evaluates the total fit within ±20 Hz of the selected site. Click another overlapping assignment to compare its pattern, then choose **Overlay** to recover the common scale. The main trace, fit, integrals and export stay fixed.
 
 [![The C3b contribution alone. Notice the shallow negative lobes near C3a.](images/pgmea-site-solo.png)](images/pgmea-site-solo.png)
 

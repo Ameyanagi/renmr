@@ -978,7 +978,7 @@ fn text_report(
                 pair.parent_ppm,100.*pair.abundance, pair.isotope_shift_hz,pair.j_hz,pair.refine_hz,j,
                 if pair.refine_hz == 0. { "none (fixed)" } else if pair.isolated_side > 0 { "higher ppm" } else { "lower ppm" }).unwrap();
         }
-        out.push_str("Local residual is the relative L2 error within ±20 Hz of a site. Overlap can contribute.\n");
+        out.push_str("Local residual compares the total fit to the measured trace within ±20 Hz of a site. Overlap can contribute.\n");
         out.push_str("\nSite\tAtom IDs (parent first)\tCount\tPrior (ppm)\tStart (ppm)\tσ (ppm)\tFit (ppm)\tObserved intensity\tLocal residual\tPinned\n");
         let site = |i: usize| {
             format!(
@@ -1059,17 +1059,26 @@ fn text_report(
             }
         }
         if !fit.system.couplings.is_empty() {
-            out.push_str("\nCouplings\nSites\tPrior (Hz)\tStart (Hz)\tσ (Hz)\tFit (Hz)\n");
-            for ((j, p), init) in fit
+            out.push_str("\nCouplings\nSites\tPrior (Hz)\tStart (Hz)\tσ (Hz)\tFit (Hz)\tReview\n");
+            for (k, ((j, p), init)) in fit
                 .system
                 .couplings
                 .iter()
                 .zip(&pred.system.couplings)
                 .zip(&a.initial.couplings)
+                .enumerate()
             {
+                let review = match (d.coupling_caution(k), fit.methylene_alternative) {
+                    (Some(reason), Some(alt)) => format!(
+                        "Candidate · {reason} · competing |J| {:.3} Hz",
+                        alt.magnitude_hz[k]
+                    ),
+                    (Some(reason), None) => format!("Candidate · {reason}"),
+                    _ => "—".into(),
+                };
                 writeln!(
                     out,
-                    "{}–{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}",
+                    "{}–{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{review}",
                     site(j.a),
                     site(j.b),
                     p.hz,
@@ -1092,6 +1101,7 @@ fn text_report(
                 )
                 .unwrap();
             }
+            writeln!(out, "Local RMS in estimated noise units · assumed signs refit {:.3} · best opposite-sign trial {:.3}. Equal weight for the CH₂ and CH windows. This comparison is separate from the whole-spectrum fit.",alt.profile_rms[0],alt.profile_rms[1]).unwrap();
             writeln!(out, "Trial FWHM {:.3} Hz · largest within-pair magnitude range {:.3} Hz across four trials. This range measures sensitivity to the tested signs. Shared bias can remain.", alt.linewidth_hz,alt.max_spread_hz).unwrap();
         }
         let residuals = d.residual_peaks();
