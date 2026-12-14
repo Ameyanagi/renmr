@@ -17,6 +17,17 @@ Start with the complex acquisition when available. Compare the same weak multipl
 | Global entropy | [Chen et al. (2002)](https://doi.org/10.1016/S1090-7807%2802%2900069-1) developed ACME to minimize entropy derived from normalized spectral derivatives. [nmrglue](https://github.com/jjhelmus/nmrglue/blob/master/nmrglue/process/proc_autophase.py) adds a penalty for negative intensity and permits bounds on first-order phase. A positivity penalty conflicts with genuine negative peaks. |
 | Joint optimization | [Sawall et al. (2018)](https://pubmed.ncbi.nlm.nih.gov/29510348/) optimize phase and baseline together. For a sequential workflow, inspect the phased spectrum with baseline subtraction disabled to expose dispersive wings that a flexible curve might absorb. |
 
+### Check a short carbon acquisition
+
+An FID can end before the signal decays. Its Fourier transform then has side lobes, even with the correct phase. The 1D estimator uses the duration remaining after the digital filter delay. In units of a sampled frequency bin, it multiplies a candidate complex line at pole `p` by `1 − exp(−i k (x − p))` with `k = 2π × retained points / FFT size`. At coarser spacings, `k` scales with the spacing. The fit includes a complex offset and slope. Imported frequency spectra lack this acquisition history and keep the ordinary pole model.
+
+For a crowded positive multiplet, the phases of individual lines can disagree. ReNMR checks the phase of the two outer wings across several separated regions. For edited spectra it uses relative signs and declines ambiguous phase ramps. A single known CH or CH₂ can help verify which polarity corresponds to each group. The pulse program and acquisition still determine the interpretation.
+
+1. Run `python3 scripts/sample-phase.py phase-example` and open each generated directory. Both contain synthetic, deliberately short FIDs.
+2. Check **Process** or the exported study. The ordinary carbon control uses +124° at the carrier and −177° per sweep. The DEPT-like control uses +54° and +136°. Its second and fifth main lines have the opposite sign to the other four. A global inversion can be equivalent for the phase estimate.
+3. Zoom in around 169 ppm. The tail warning and satellite-like oscillations are expected. Try a stronger exponential window and inspect the wider peak. The [Stanford NMR facility guide](https://web.stanford.edu/group/chem-NMR/help_docs/apodization.htm) describes the weighting trade-off.
+4. Run `cargo run --release --locked -p renmr --example phase_challenge -- 157970123 100` for 1,200 synthetic acquisitions. Each row records the applied and estimated angles, phase error across the signal windows, and separate shape and area errors. Missing estimates receive zero correction. The DEPT error allows one global polarity reversal.
+
 ## Baseline choice
 
 [Whittaker smoothing as developed by Eilers (2003)](https://pubmed.ncbi.nlm.nih.gov/14570219/) balances fit against roughness. With a second-difference penalty, increasing λ makes the fit resist curvature. The spacing of the fitted samples matters, so a λ tuned on a full spectrum need not transfer to a grid of medians.

@@ -285,6 +285,7 @@ fn correct_1d(
     options: &Options,
     automatic: bool,
     phase_source: Option<&[C]>,
+    retained_fraction: Option<f64>,
 ) -> Result<Option<[f64; 2]>> {
     let manual = options.phase0 != 0. || options.phase1 != 0.;
     let mut estimated = None;
@@ -300,9 +301,12 @@ fn correct_1d(
         } else {
             let (p0, p1) = if automatic && options.auto_phase {
                 let signed = options.mixed_sign.unwrap_or_else(|| phase_sensitive(out));
-                if let Some([p0, p1]) =
-                    phase::estimate(phase_source.unwrap_or(&out.data), signed, &mut out.warnings)?
-                {
+                if let Some([p0, p1]) = phase::estimate(
+                    phase_source.unwrap_or(&out.data),
+                    signed,
+                    retained_fraction,
+                    &mut out.warnings,
+                )? {
                     estimated = Some([p0.to_degrees(), p1.to_degrees()]);
                     if signed {
                         out.warnings.push("Automatic phase retains mixed signs. Verify the absolute polarity against a known line.".into());
@@ -431,7 +435,7 @@ pub fn process_with_estimates(
             out.axes[1].center_ppm += options.indirect_shift_ppm;
         }
         if !two {
-            estimated.direct = correct_1d(&mut out, options, options.reprocess_1d, None)?;
+            estimated.direct = correct_1d(&mut out, options, options.reprocess_1d, None, None)?;
         }
         return Ok((out, estimated));
     }
@@ -595,7 +599,13 @@ pub fn process_with_estimates(
         } else {
             None
         };
-        estimated.direct = correct_1d(&mut out, options, true, reference.as_deref())?;
+        estimated.direct = correct_1d(
+            &mut out,
+            options,
+            true,
+            reference.as_deref(),
+            Some(count as f64 / width as f64),
+        )?;
         if options.auto_reference
             && direct.nucleus == "1H"
             && input.solvent.eq_ignore_ascii_case("CDCl3")
