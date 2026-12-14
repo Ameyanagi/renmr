@@ -377,10 +377,25 @@ impl Document {
 
     // A model can suggest the count of one isolated, well reproduced signal.
     // Never infer a calibration from a partial fragment or pooled sites.
-    pub(crate) fn suggested_count(&self) -> Option<usize> {
-        let a = self.analysis.as_ref()?;
-        if self.area_calibrated()
-            || a.local_error.is_some()
+    pub(crate) fn suggested_count(&self) -> std::result::Result<usize, &'static str> {
+        let a = self.analysis.as_ref().ok_or("Fit a structure first")?;
+        if self.area_calibrated() {
+            return Err("H count already set");
+        }
+        let g = self.area_group().ok_or("Choose a reference first")?;
+        if self.signal_issue(g).is_some()
+            || g.additional_lines > 0
+            || self.picks.below_cutoff(g.interval_ppm)
+            || g.label == "m"
+            || self.origin(g.ppm) != "Unexplained"
+        {
+            return Err("Check reference purity and edges");
+        }
+        let error = self.local_error(g.ppm).ok_or("Check the reference fit")?;
+        if error > 0.15 {
+            return Err("Reference residual above 15%");
+        }
+        if a.local_error.is_some()
             || a.conflict()
             || a.checks.is_err()
             || a.unresolved_protons()
@@ -396,17 +411,7 @@ impl Document {
             )
             || self.mixture.is_some()
         {
-            return None;
-        }
-        let g = self.area_group()?;
-        if self.signal_issue(g).is_some()
-            || g.additional_lines > 0
-            || self.picks.below_cutoff(g.interval_ppm)
-            || g.label == "m"
-            || self.origin(g.ppm) != "Unexplained"
-            || self.local_error(g.ppm)? > 0.15
-        {
-            return None;
+            return Err("Review the fit before using its counts");
         }
         let [lo, hi] = g.interval_ppm;
         let mut hits = a
@@ -416,8 +421,11 @@ impl Document {
             .iter()
             .zip(&a.fit.support)
             .filter(|(site, _)| (lo..=hi).contains(&site.ppm));
-        let (site, support) = hits.next()?;
-        (*support >= 0.8 && hits.next().is_none()).then_some(site.count)
+        let reason = "Use one well-supported reference site";
+        let (site, support) = hits.next().ok_or(reason)?;
+        (*support >= 0.8 && hits.next().is_none())
+            .then_some(site.count)
+            .ok_or(reason)
     }
 
     pub(crate) fn matched_h(&self) -> Option<(f64, usize)> {
@@ -425,19 +433,19 @@ impl Document {
             return None;
         }
         let reference = self.area_group()?;
-        let mut windows = 0;
         let mut total = 0.;
         let mut count = 0;
         for g in &self.groups {
-            if let Some(n) = self.model_h(g)
+            // The anchor has its assigned count by construction.
+            if g.ppm != reference.ppm
+                && let Some(n) = self.model_h(g)
                 && self.origin(g.ppm) == "Unexplained"
             {
-                windows += 1;
                 count += n;
                 total += g.area;
             }
         }
-        (windows > 1).then_some((total * self.area_units as f64 / reference.area, count))
+        (count > 0).then_some((total * self.area_units as f64 / reference.area, count))
     }
     pub(crate) fn area_label(&self) -> &'static str {
         if self.area_calibrated() {
@@ -1609,9 +1617,10 @@ impl Workspace {
                 .map(|i| i + usize::from(i >= d.secondary_start))
         } else {
             match self.sheet {
-                Sheet::Signals if !d.groups.is_empty() => {
-                    d.groups.iter().position(|g| Some(g.ppm) == self.selected)
-                }
+                Sheet::Signals if !d.groups.is_empty() => self
+                    .selected
+                    .and_then(|p| d.group(p))
+                    .and_then(|group| d.groups.iter().position(|g| g.ppm == group.ppm)),
                 Sheet::Signals | Sheet::Peaks => d
                     .peaks
                     .iter()
@@ -2201,7 +2210,7 @@ impl Workspace {
                 };
                 let n = if let Msg::AreaUnits(n) = msg {
                     n
-                } else if let Some(n) = d.suggested_count() {
+                } else if let Ok(n) = d.suggested_count() {
                     n
                 } else {
                     return Task::none();
