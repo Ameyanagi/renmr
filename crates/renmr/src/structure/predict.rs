@@ -4,6 +4,67 @@
 use super::*;
 use crate::spin::{Coupling, Spin};
 
+impl Prediction {
+    /// Expand a two-proton site in both the empirical model and a matching
+    /// starting system. Each proton gets an independent edge to its neighbors.
+    /// The new site is appended so other site indices are stable.
+    pub fn split_proton_pair(&mut self, i: usize, start: &mut System) -> Result<()> {
+        if !start
+            .spins
+            .get(i)
+            .is_some_and(|s| s.count == 2 && !s.pinned)
+            || !self
+                .system
+                .spins
+                .iter()
+                .map(|s| s.count)
+                .eq(start.spins.iter().map(|s| s.count))
+            || self.atom_ids.get(i).is_none_or(Vec::is_empty)
+        {
+            return Err("Select an unlocked pair of equivalent protons.".into());
+        }
+        let b = start.spins.len();
+        for system in [&mut self.system, &mut *start] {
+            system.spins[i].count = 1;
+            system.spins.push(system.spins[i].clone());
+            // Each proton inherits its own independent J to every former neighbor.
+            for k in 0..system.couplings.len() {
+                let mut j = system.couplings[k].clone();
+                if j.a == i {
+                    j.a = b;
+                } else if j.b == i {
+                    j.b = b;
+                } else {
+                    continue;
+                }
+                system.couplings.push(j);
+            }
+            system.couplings.push(Coupling {
+                a: i,
+                b,
+                hz: -12.,
+                sigma_hz: 4.,
+            });
+        }
+        // Break the symmetry of the start, leaving both shift priors centered
+        // on the pooled prediction. The a/b labels have no stereochemical meaning.
+        start.spins[i].ppm -= 0.02;
+        start.spins[b].ppm += 0.02;
+        let ids = &mut self.atom_ids[i];
+        let parent = ids[0];
+        let explicit = ids.split_off(1);
+        self.atom_ids.push(vec![parent]);
+        let mut warning = format!(
+            "Split parent {parent} into two proton sites. Labels a/b do not assign stereochemistry."
+        );
+        if !explicit.is_empty() {
+            warning.push_str(&format!(" Unassigned proton IDs {explicit:?}."));
+        }
+        self.warnings.push(warning);
+        Ok(())
+    }
+}
+
 impl Molecule {
     /// Generate one site per parent atom. Attached protons are pooled,
     /// including potentially diastereotopic pairs. The carbon model assumes

@@ -1,0 +1,361 @@
+//! Test inequivalence in a CH₃–CH–CH₂ system against its pooled fit.
+//! Singlets may overlap either window. They stay in both whole-trace fits.
+use super::{
+    Fit, Grid, Hamiltonian, Patch, Prediction, ProtonAssignment, Random, Result, System, evolve,
+    regions,
+};
+use crate::spin::{Line, fit_from_with_cancel, limited_resolution};
+
+pub(super) fn try_split(
+    prior: &Prediction,
+    pooled: &Fit,
+    ppm: &[f64],
+    measured: &[f64],
+    mhz: f64,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<ProtonAssignment>> {
+    let sys = &pooled.system;
+    let width = sys.linewidth_hz;
+    let bin = (ppm[1] - ppm[0]).abs() * mhz;
+    if pooled.relative_error < 0.02
+        || pooled.scale <= 0.
+        || limited_resolution(width, bin)
+        || sys.couplings.len() != 2
+    {
+        return Ok(None);
+    }
+    // Only a single saturated chain with a methyl doublet and a central
+    // methine. Additional isolated sites do not enter the coupled block.
+    let mut chain = [usize::MAX; 3];
+    let mut isolated = vec![];
+    for (i, site) in sys.spins.iter().enumerate() {
+        let degree = sys
+            .couplings
+            .iter()
+            .filter(|j| j.a == i || j.b == i)
+            .count();
+        match (site.count, degree) {
+            (_, 0) => isolated.push(Line {
+                ppm: site.ppm,
+                intensity: site.count as f64,
+                spin: i,
+            }),
+            (1, 2) | (2, 1) | (3, 1) => chain[site.count - 1] = i,
+            _ => return Ok(None),
+        }
+    }
+    let [x, a, methyl] = chain;
+    if chain.contains(&usize::MAX)
+        || pooled.support[methyl] < 0.75
+        || prior.system.couplings.iter().any(|j| j.hz >= 12.)
+    {
+        return Ok(None);
+    }
+    let x0 = sys.spins[x].ppm;
+    let a0 = sys.spins[a].ppm;
+    let me = sys.spins[methyl].ppm;
+    if (x0 - a0).abs() * mhz < 70. || (me - a0).abs() * mhz < 40. {
+        return Ok(None);
+    }
+    let grid = Grid::new(ppm, mhz)?;
+    // In the pooled fit a nearby misplaced methylene doublet can pull
+    // the singlet off center. For discovery, estimate each singlet's
+    // center and height from the quadratic reciprocal of its Lorentzian.
+    let flank = (0.5 * width / bin).round().max(1.) as usize;
+    let mut background = isolated.clone();
+    for line in &mut background {
+        let apex = grid.index(line.ppm).round() as usize;
+        if apex < flank || apex >= measured.len().saturating_sub(flank) {
+            continue;
+        }
+        let [l, y, r] = [apex - flank, apex, apex + flank].map(|i| 1. / measured[i]);
+        let curvature = l + r - 2. * y;
+        let offset = 0.5 * (l - r) / curvature;
+        let height = (y - 0.5 * curvature * offset * offset).recip();
+        let ratio = height * std::f64::consts::FRAC_PI_2 * width / (pooled.scale * line.intensity);
+        if curvature > 0. && offset.abs() <= 0.75 && (0.7..=1.4).contains(&ratio) {
+            line.ppm = ppm[apex] + offset * flank as f64 * grid.step;
+            line.intensity *= ratio;
+        }
+    }
+    let mut cleaned = vec![0.; ppm.len()];
+    grid.render(&background, width, &mut cleaned);
+    for (v, &y) in cleaned.iter_mut().zip(measured) {
+        *v = y / pooled.scale - *v;
+    }
+    let window = |center: f64, radius: f64| {
+        let i = grid.index(center);
+        let r = radius / bin;
+        ((i - r).ceil() as usize).min(ppm.len())..((i + r).floor() as usize + 1).min(ppm.len())
+    };
+    // Locate the CH₂ envelope by its measured first moment. Its second
+    // moment gives a scale for the separation even with strong roofing.
+    let nearby = window(a0, 120.);
+    let mut peaks = regions::discover(&ppm[nearby.clone()], &cleaned[nearby], mhz)
+        .into_iter()
+        // A small width error can leave two lobes on one singlet.
+        .filter(|group| {
+            !isolated.iter().any(|line| {
+                group
+                    .peaks
+                    .iter()
+                    .all(|(p, _)| (p - line.ppm).abs() * mhz < 2. * width)
+            })
+        })
+        .flat_map(|group| group.peaks)
+        .filter(|&(p, h)| {
+            (p - x0).abs() * mhz > 26. && (p - me).abs() * mhz > 14. && h * width > 0.009
+        })
+        .collect::<Vec<_>>();
+    peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
+    peaks.truncate(8);
+    if peaks.len() < 5 {
+        return Ok(None);
+    }
+    let sum = peaks.iter().map(|p| p.1).sum::<f64>();
+    let mut mid = peaks.iter().map(|&(p, h)| p * h).sum::<f64>() / sum;
+    // Two resolved lobes each integrate to one proton. Balance their
+    // centers so a hidden transition cannot drag the seed toward the other lobe.
+    if peaks.iter().all(|&(p, _)| (p - mid).abs() * mhz > 5.) {
+        let mut mass = [0.; 2];
+        let mut moment = [0.; 2];
+        for &(p, h) in &peaks {
+            let side = usize::from(p < mid);
+            mass[side] += h;
+            moment[side] += p * h;
+        }
+        mid = 0.5 * (moment[0] / mass[0] + moment[1] / mass[1]);
+    }
+    let gap = 2.
+        * (peaks
+            .iter()
+            .map(|&(p, h)| ((p - mid) * mhz).powi(2) * h)
+            .sum::<f64>()
+            / sum)
+            .sqrt();
+    // A misplaced pooled doublet can anchor a line on an isolated
+    // singlet. In that case check the center against the chemical prior.
+    let vicinal = usize::from(sys.couplings[0].a != a && sys.couplings[0].b != a);
+    let obscured = isolated.iter().any(|l| {
+        ((l.ppm - a0).abs() * mhz - 0.5 * sys.couplings[vicinal].hz.abs()).abs() < 2. * width
+    });
+    let site = &prior.system.spins[a];
+    let nearby = (mid - a0).abs() * mhz <= gap / 2. + 12.;
+    if gap > 130. || !(nearby || obscured && (mid - site.ppm).abs() < 2. * site.sigma_ppm) {
+        return Ok(None);
+    }
+    let x_range = window(x0, 26.);
+    let pair_range = window(mid, 0.5 * gap + 20.);
+    if x_range.start < pair_range.end && pair_range.start < x_range.end {
+        return Ok(None);
+    }
+    let mut mass = 0.;
+    let mut weighted = 0.;
+    for i in x_range.clone() {
+        let h = cleaned[i].max(0.);
+        mass += h;
+        weighted += ppm[i] * h;
+    }
+    if mass <= 0. {
+        return Ok(None);
+    }
+    let center_x = weighted / mass;
+    let mut prediction = prior.clone();
+    let mut seed = sys.clone();
+    let b = seed.spins.len();
+    prediction.split_proton_pair(a, &mut seed)?;
+    let set = |s: &mut System, v: &[f64]| {
+        // For an AB quartet the inner splitting is sqrt(Δν² + J²) − |J|.
+        // Search that distance so changing J can recover weak outer lines
+        // without simultaneously moving the strong inner ones. The actual
+        // objective includes the full six-spin Hamiltonian, including X.
+        let separation = (v[1] * (v[1] + 2. * v[5].abs())).sqrt();
+        s.spins[a].ppm = mid + (v[0] - separation * 0.5) / mhz;
+        s.spins[b].ppm = mid + (v[0] + separation * 0.5) / mhz;
+        s.spins[x].ppm = center_x + v[2] / mhz;
+        s.couplings[vicinal].hz = v[3];
+        s.couplings[2].hz = v[4];
+        s.couplings[3].hz = v[5];
+    };
+    // Evaluate both coupled regions with one Hamiltonian. Keep the methyl
+    // constraints from the pooled fit until the final full-resolution refit.
+    let stride = (0.4 / bin).round().max(1.) as usize;
+    let mut patches = [pair_range.clone(), x_range.clone()].map(|range| {
+        let data: Vec<_> = cleaned[range.clone()]
+            .iter()
+            .step_by(stride)
+            .copied()
+            .collect();
+        Patch {
+            grid: Grid {
+                start: ppm[range.start],
+                step: grid.step * stride as f64,
+                hz: bin * stride as f64,
+            },
+            power: data.iter().map(|v| v * v).sum(),
+            trace: vec![0.; data.len()],
+            data,
+        }
+    });
+    if patches.iter().any(|p| p.power <= 0.) {
+        return Ok(None);
+    }
+    let bounds = [
+        (-4., 4.),
+        (
+            (gap - 16.).max(width).hypot(18.) - 18.,
+            (gap + 12.).hypot(5.) - 5.,
+        ),
+        (-3., 3.),
+        (0., 14.),
+        (0., 14.),
+        (-18., -5.),
+    ];
+    let mut rng = Random(0x4174_bc69_41da_41a3);
+    let mut pop: Vec<_> = (0..36)
+        .map(|i| {
+            let mut v: Vec<_> = bounds
+                .iter()
+                .map(|&(l, h)| l + (h - l) * rng.draw())
+                .collect();
+            if i % 3 != 0 {
+                v[0] *= 0.15;
+                v[2] *= 0.15;
+                // Use the observed second moment as a starting separation,
+                // removing the two vicinal doublets' contribution.
+                v[3] = 0.6 * v[3] + 0.4 * seed.couplings[vicinal].hz;
+                v[4] = 0.6 * v[4] + 0.4 * seed.couplings[vicinal].hz;
+                if i % 3 == 1 {
+                    v[5] = 0.5 * (v[5] + seed.couplings[3].hz);
+                }
+                let d2 = gap * gap - 0.5 * (v[3] * v[3] + v[4] * v[4]);
+                v[1] = ((d2.max(0.) + v[5] * v[5]).sqrt() - v[5].abs())
+                    .clamp(bounds[1].0, bounds[1].1);
+            }
+            (f64::INFINITY, v)
+        })
+        .collect();
+    let ham = Hamiltonian::new(&seed, true)?;
+    let mut objective = |v: &[f64], inflate: f64| -> Result<f64> {
+        set(&mut seed, v);
+        let mut lines = ham.lines(&seed, mhz)?;
+        lines.retain(|l| l.intensity > 1e-5 && [x, a, b].contains(&l.spin));
+        let mut cost = 0.;
+        for p in &mut patches {
+            p.grid.render(&lines, width * inflate, &mut p.trace);
+            cost += p
+                .trace
+                .iter()
+                .zip(&p.data)
+                .map(|(m, y)| (m - y).powi(2))
+                .sum::<f64>()
+                / p.power;
+        }
+        Ok(cost)
+    };
+    for (steps, inflate) in [(24, 1.7), (36, 1.0)] {
+        evolve(
+            &mut pop,
+            &bounds,
+            steps,
+            &mut rng,
+            |v| objective(v, inflate),
+            cancelled,
+        )?;
+    }
+    let (mut score, mut start) = pop.swap_remove(0);
+    // When Δν and |²J| are comparable, a different geminal J can fit both
+    // bright inner lines while entirely missing the weak outer transitions.
+    // Profile ²J at fixed inner splitting, testing both vicinal assignments,
+    // before the common full-resolution shift/J refinement.
+    if start[1] < 2. * start[5].abs() {
+        // For an X projection of ±1/2, use the corresponding effective
+        // AB gap Δν ± (J_AX − J_BX)/2. Preserve both inner splittings
+        // by inverting them independently for each candidate geminal J.
+        let inner = |gap: f64, j: f64| gap.hypot(j) - j.abs();
+        let outer = |d: f64, j: f64| (d * (d + 2. * j.abs())).sqrt();
+        let half_sum = 0.5 * (start[3] + start[4]);
+        let half_diff = 0.5 * (start[3] - start[4]);
+        let gap = outer(start[1], start[5]);
+        let d1 = inner(gap + half_diff, start[5]);
+        let d2 = inner(gap - half_diff, start[5]);
+        let mut probe = start.clone();
+        for i in 0..=26 {
+            if cancelled() {
+                return Err("Fit cancelled".into());
+            }
+            let gem = bounds[5].0 + 0.5 * i as f64;
+            let g1 = outer(d1, gem);
+            let g2 = outer(d2, gem);
+            probe[1] = inner(g1.midpoint(g2), gem);
+            probe[3] = half_sum + 0.5 * (g1 - g2);
+            probe[4] = half_sum - 0.5 * (g1 - g2);
+            probe[5] = gem;
+            if probe
+                .iter()
+                .zip(&bounds)
+                .any(|(&value, &(lo, hi))| value < lo || value > hi)
+            {
+                continue;
+            }
+            let value = objective(&probe, 1.)?;
+            if value < score {
+                score = value;
+                start.clone_from(&probe);
+            }
+        }
+    }
+    set(&mut seed, &start);
+    // The pooled vicinal prediction describes an average. Applying it
+    // twice as an individual restraint can drag a hidden transition back
+    // onto the singlet, even with independent evidence at X. Use a broad
+    // marginal scale (about the SD of a uniform 0–14 Hz search) and retain
+    // the discovery bounds on both final couplings.
+    let vicinals = [vicinal, 2];
+    for i in vicinals {
+        let j = &mut prediction.system.couplings[i];
+        if j.sigma_hz > 0. {
+            j.sigma_hz = j.sigma_hz.max(4.);
+        }
+    }
+    let mut fit = fit_from_with_cancel(&prediction.system, &seed, ppm, measured, mhz, cancelled)?;
+    let split = &fit.system;
+    // Require resolved inner AB lines even when the shifts differ by more than one linewidth.
+    let delta = (split.spins[a].ppm - split.spins[b].ppm).abs() * mhz;
+    let gem = split.couplings[3].hz;
+    if fit.poor_match
+        || fit.support.iter().any(|&s| s < 0.7)
+        || pooled.relative_error - fit.relative_error < 0.02
+        || fit.relative_error > pooled.relative_error * 0.75
+        || delta.hypot(gem) - gem.abs() < split.linewidth_hz.max(2. * bin)
+        || gem >= 0.
+        || vicinals
+            .iter()
+            .any(|&i| !(0.0..=14.0).contains(&split.couplings[i].hz))
+    {
+        return Ok(None);
+    }
+    // Measure both alternatives on identical points of the original data.
+    // A better fit to an overlapping singlet alone cannot justify a split.
+    for range in [pair_range, x_range] {
+        let mut before = 0.;
+        let mut after = 0.;
+        let mut signal = 0.;
+        for i in range {
+            if isolated
+                .iter()
+                .any(|l| (ppm[i] - l.ppm).abs() * mhz < 2. * width)
+            {
+                continue;
+            }
+            before += pooled.residual[i].powi(2);
+            after += fit.residual[i].powi(2);
+            signal += (cleaned[i] * pooled.scale).powi(2);
+        }
+        if signal <= 0. || after > signal * 0.16 || after > before * 0.6 && after > signal * 0.02 {
+            return Ok(None);
+        }
+    }
+    fit.warnings.push(format!("Tested separate CH₂ shifts on C{}. Full-trace residual {:.1}% pooled, {:.1}% split. Separate vicinal J values use broad priors. Negative geminal J assumed. Check overlap and correlations.",prediction.atom_ids[a][0],100.*pooled.relative_error,100.*fit.relative_error));
+    Ok(Some(ProtonAssignment::Whole { prediction, fit }))
+}

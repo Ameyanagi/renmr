@@ -66,6 +66,11 @@ pub struct Line {
 
 #[derive(Clone, Debug)]
 pub struct Fit {
+    /// The starting system passed to the optimizer, before any internal restarts.
+    /// A structure-driven search may have estimated this from the trace.
+    pub initial: System,
+    /// Final transitions from the actual fit engine, excluding external satellites.
+    pub lines: Vec<Line>,
     pub system: System,
     /// Combined spin-system trace and any external satellite contributions.
     pub simulated: Vec<f64>,
@@ -1040,7 +1045,8 @@ fn fit_trace(
     .sqrt();
     let mut support = vec![0.0; system.spins.len()];
     let mut totals = vec![0.0; support.len()];
-    for l in trace.quantum.lines(&system, mhz)? {
+    let lines = trace.quantum.lines(&system, mhz)?;
+    for l in &lines {
         totals[l.spin] += l.intensity;
         let x = trace.grid.index(l.ppm).round();
         if x >= 0.0 && x < ppm.len() as f64 {
@@ -1162,6 +1168,8 @@ fn fit_trace(
         )
     });
     Ok(Fit {
+        initial: initial.clone(),
+        lines,
         local_review,
         satellites,
         satellite_signal,

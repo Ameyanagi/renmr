@@ -37,7 +37,8 @@ fn main() -> Result<()> {
         .map(|(i, s)| {
             json!({
                 "site": i+1, "parent":initial.atom_ids[i][0],
-                "initial_ppm": initial.system.spins[i].ppm, "fit_ppm": s.ppm
+                "count":s.count, "prior_ppm":initial.system.spins[i].ppm,
+                "initial_ppm": fit.initial.spins[i].ppm, "fit_ppm": s.ppm
             })
         })
         .collect();
@@ -45,9 +46,11 @@ fn main() -> Result<()> {
         .system
         .couplings
         .iter()
-        .map(|j| {
+        .enumerate()
+        .map(|(i, j)| {
             json!({
-                "sites":[j.a+1,j.b+1], "j_hz":j.hz
+                "sites":[j.a+1,j.b+1], "prior_hz":initial.system.couplings[i].hz,
+                "initial_hz":fit.initial.couplings[i].hz, "j_hz":j.hz
             })
         })
         .collect();

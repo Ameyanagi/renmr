@@ -128,49 +128,7 @@ impl Model {
     }
 
     pub fn split(&mut self, i: usize) -> Result<()> {
-        let spin = &self.start.spins[i];
-        if spin.count != 2 || spin.pinned {
-            return Err("Select an unlocked pair of equivalent protons.".into());
-        }
-        let b = self.start.spins.len();
-        for system in [&mut self.prediction.system, &mut self.start] {
-            system.spins[i].count = 1;
-            system.spins.push(system.spins[i].clone());
-            // Each proton inherits its own independent J to every former neighbor.
-            for k in 0..system.couplings.len() {
-                let mut j = system.couplings[k].clone();
-                if j.a == i {
-                    j.a = b;
-                } else if j.b == i {
-                    j.b = b;
-                } else {
-                    continue;
-                }
-                system.couplings.push(j);
-            }
-            system.couplings.push(spin::Coupling {
-                a: i,
-                b,
-                hz: -12.,
-                sigma_hz: 4.,
-            });
-        }
-        // Break the symmetry of the start, leaving both shift priors centered
-        // on the pooled prediction. The a/b labels have no stereochemical meaning.
-        self.start.spins[i].ppm -= 0.02;
-        self.start.spins[b].ppm += 0.02;
-        let ids = &mut self.prediction.atom_ids[i];
-        let parent = ids[0];
-        let explicit = ids.split_off(1);
-        self.prediction.atom_ids.push(vec![parent]);
-        let mut warning = format!(
-            "Split parent {parent} into two proton sites. Labels a/b do not assign stereochemistry."
-        );
-        if !explicit.is_empty() {
-            warning.push_str(&format!(" Unassigned proton IDs {explicit:?}."));
-        }
-        self.prediction.warnings.push(warning);
-        Ok(())
+        self.prediction.split_proton_pair(i, &mut self.start)
     }
 
     fn join(&mut self, i: usize, molecule: &Molecule) -> Result<()> {

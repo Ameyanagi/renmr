@@ -377,52 +377,53 @@ impl Search {
         }
         Ok(())
     }
-
-    fn evolve(
-        &mut self,
-        steps: usize,
-        rng: &mut Random,
-        mut evaluate: impl FnMut(&[f64]) -> Result<f64>,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<()> {
-        for (score, x) in &mut self.population {
-            *score = evaluate(x)?;
-        }
-        let pop = &mut self.population;
-        let dim = self.bounds.len();
-        let mut trial = vec![0.; dim];
-        for _ in 0..steps {
-            if cancelled() {
-                return Err("Fragment search cancelled".into());
-            }
-            pop.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for i in 0..pop.len() {
-                let best = rng.pick(pop.len() / 6);
-                let a = rng.pick(pop.len());
-                let b = rng.pick(pop.len());
-                let forced = rng.pick(dim);
-                let f = 0.4 + 0.45 * rng.draw();
-                for (j, t) in trial.iter_mut().enumerate() {
-                    let v = pop[i].1[j];
-                    let (lo, hi) = self.bounds[j];
-                    *t = if j == forced || rng.draw() < 0.7 {
-                        (v + f * (pop[best].1[j] - v + pop[a].1[j] - pop[b].1[j])).clamp(lo, hi)
-                    } else {
-                        v
-                    };
-                }
-                let score = evaluate(&trial)?;
-                if score < pop[i].0 {
-                    std::mem::swap(&mut pop[i].1, &mut trial);
-                    pop[i].0 = score;
-                }
-            }
-        }
-        pop.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Ok(())
-    }
 }
 
+mod methylene;
+
+fn evolve(
+    pop: &mut [(f64, Vec<f64>)],
+    bounds: &[(f64, f64)],
+    steps: usize,
+    rng: &mut Random,
+    mut evaluate: impl FnMut(&[f64]) -> Result<f64>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
+    for (score, x) in pop.iter_mut() {
+        *score = evaluate(x)?;
+    }
+    let dim = bounds.len();
+    let mut trial = vec![0.; dim];
+    for _ in 0..steps {
+        if cancelled() {
+            return Err("Fragment search cancelled".into());
+        }
+        pop.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for i in 0..pop.len() {
+            let best = rng.pick(pop.len() / 6);
+            let a = rng.pick(pop.len());
+            let b = rng.pick(pop.len());
+            let forced = rng.pick(dim);
+            let f = 0.4 + 0.45 * rng.draw();
+            for (j, t) in trial.iter_mut().enumerate() {
+                let v = pop[i].1[j];
+                let (lo, hi) = bounds[j];
+                *t = if j == forced || rng.draw() < 0.7 {
+                    (v + f * (pop[best].1[j] - v + pop[a].1[j] - pop[b].1[j])).clamp(lo, hi)
+                } else {
+                    v
+                };
+            }
+            let score = evaluate(&trial)?;
+            if score < pop[i].0 {
+                std::mem::swap(&mut pop[i].1, &mut trial);
+                pop[i].0 = score;
+            }
+        }
+    }
+    pop.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(())
+}
 /// Find a small coupled CH/CH₂ fragment in a positive, absorptive proton
 /// spectrum. No shift list, parameter file or preselected region is used.
 /// The result is a local hypothesis, even if the residual is small.
@@ -525,7 +526,14 @@ pub fn find_fragment(
                 - 0.5
                     * (shape / indices.len() as f64 + xy / (xx * yy).sqrt().max(f64::MIN_POSITIVE)))
         };
-        job.evolve(steps, rng, &mut loss, &cancelled)?;
+        evolve(
+            &mut job.population,
+            &job.bounds,
+            steps,
+            rng,
+            &mut loss,
+            &cancelled,
+        )?;
         if inflate < 1. {
             job.exchange(&start.system, &mut loss, &cancelled)?;
         }
@@ -668,6 +676,13 @@ pub fn assign_protons(
                 && fit.relative_error <= 0.25
                 && fit.support.iter().all(|&s| s >= 0.7))
         {
+            if !eligible
+                && !metal
+                && let Some(trial) =
+                    methylene::try_split(&prediction, &fit, ppm, measured, mhz, &cancelled)?
+            {
+                return Ok(trial);
+            }
             return Ok(ProtonAssignment::Whole { prediction, fit });
         }
     }

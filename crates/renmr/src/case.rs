@@ -4,7 +4,7 @@
 //! reference. This ranks hypotheses using shift priors and bond distances.
 //! It does not infer stereochemistry, enforce chemical stability, or fit
 //! line shapes. Use [crate::spin::fit] separately to refine a finalist.
-use crate::{Dataset, Result, process, structure};
+use crate::{Dataset, Result, process, spin, structure};
 mod generate;
 
 #[derive(Clone, Debug)]
@@ -50,6 +50,7 @@ pub struct Evidence {
 
 struct Observations {
     edited_carbon: bool,
+    split_explains_lines: bool,
     // Indices of a broad envelope and isolated singlet with areas near 2:3.
     overlap_pairs: Vec<(usize, usize)>,
     kind: Experiment,
@@ -60,10 +61,9 @@ struct Observations {
 
 const LINE_FRACTION: f64 = 0.04;
 const PROTON_WINDOW_HZ: f64 = 18.;
-
 const CLOSE_GAP: f64 = 0.05;
 
-fn observe(s: &Dataset) -> Result<Observations> {
+fn observe(s: &Dataset, split: Option<&spin::Fit>) -> Result<Observations> {
     if !s.processed {
         return Err("Process the spectrum before testing structures".into());
     }
@@ -102,6 +102,7 @@ fn observe(s: &Dataset) -> Result<Observations> {
     let mut warnings = vec![];
     let mut peaks = vec![];
     let mut line_weights = vec![];
+    let mut split_explains_lines = false;
     let mut overlap_pairs = vec![];
     let edited_carbon = kind == Carbon && (process::phase_sensitive(s) || name.contains("dept"));
     if s.axes.len() == 1 {
@@ -120,7 +121,8 @@ fn observe(s: &Dataset) -> Result<Observations> {
         if let Some(reference) = s.assumed_tms_ppm {
             lines.retain(|line| (line.ppm - reference).abs() > s.axes[0].step_ppm());
         }
-        if lines.len() > 256 {
+        let truncated = lines.len() > 256;
+        if truncated {
             lines.truncate(256);
             warnings.push(format!("{kind:?}: limited to 256 strongest lines"));
         }
@@ -130,7 +132,35 @@ fn observe(s: &Dataset) -> Result<Observations> {
         let mut envelopes = vec![];
         if kind == Proton {
             let picks = process::auto_peaks(s);
-            for group in crate::spin::multiplets_from_peaks(s, &picks) {
+            if !truncated
+                && !process::phase_sensitive(s)
+                && let Some(fit) = split
+            {
+                // Keep the independent count intact. Only require transition
+                // positions for resolved maxima. A small ripple on a blended
+                // shoulder can be above the height cutoff without a real valley.
+                // Check every residual sample and the fraction modeled at every
+                // raw maximum, including the ones suppressed by the picker.
+                let limit = LINE_FRACTION * s.data.iter().map(|z| z.re).fold(0., f64::max);
+                split_explains_lines = fit.simulated.len() == s.data.len()
+                    && fit.residual.len() == s.data.len()
+                    && s.data.iter().zip(&fit.simulated).zip(&fit.residual).all(
+                        |((y, &model), &residual)| {
+                            y.re - model == residual && residual.abs() < limit
+                        },
+                    )
+                    && lines
+                        .iter()
+                        .all(|p| fit.residual[p.index].abs() < 0.25 * p.height)
+                    && picks.iter().any(|p| p.height >= limit)
+                    && picks.iter().filter(|p| p.height >= limit).all(|p| {
+                        fit.lines.iter().any(|line| {
+                            (line.ppm - p.ppm).abs() * s.axes[0].frequency_mhz
+                                <= fit.system.linewidth_hz
+                        })
+                    });
+            }
+            for group in spin::multiplets_from_peaks(s, &picks) {
                 // A complex envelope can extend beyond one count window
                 // even when its outer lines are below the screen cutoff.
                 // Their positions bound the envelope but never score a hit.
@@ -279,6 +309,7 @@ fn observe(s: &Dataset) -> Result<Observations> {
     }
     Ok(Observations {
         edited_carbon,
+        split_explains_lines,
         overlap_pairs,
         kind,
         peaks,
@@ -480,6 +511,8 @@ fn evaluate(text: &str, spectra: &[Observations]) -> Result<Candidate> {
                             warnings.push(format!(
                                 "Weak extra signal at {x:.3} ppm. Check for a minor component"
                             ));
+                        } else if spectrum.split_explains_lines {
+                            warnings.push("Extra ¹H centers in the independent count are consistent with split multiplets in the whole-trace fit. Review overlap and assignments.".into());
                         } else {
                             poor_match = true;
                             warnings.push(format!("Poor match to {kind:?} signal count. Extra peak near {x:.3} ppm in a predicted region. Check for splitting or impurities"));
@@ -529,10 +562,11 @@ fn screen<'a>(
     structures: impl IntoIterator<Item = &'a str>,
     spectra: &[&Dataset],
     limit: usize,
+    split: Option<&spin::Fit>,
 ) -> Result<Search> {
     let obs = spectra
         .iter()
-        .map(|s| observe(s))
+        .map(|s| observe(s, split))
         .collect::<Result<Vec<_>>>()?;
     let mut warnings: Vec<_> = obs.iter().flat_map(|o| o.warnings.clone()).collect();
     if obs.iter().all(|o| o.peaks.is_empty()) {
@@ -616,7 +650,74 @@ fn screen<'a>(
 
 /// Check one supplied SMILES, MOL or drawing against processed spectra.
 pub fn check(text: &str, spectra: &[&Dataset]) -> Result<Candidate> {
-    let mut result = rank(&[text], spectra)?;
+    check_one(text, spectra, None)
+}
+
+/// Revisit surplus ¹H centers after a whole-spectrum [spin::assign_protons]
+/// result. Pass the prediction and fit from the same assignment. Keeps the
+/// independent score, unexplained centers, missing sites and other spectra
+/// unchanged. A supported parent split can explain extra signal-count bins.
+/// It cannot establish the identity of a structure or its stereochemistry.
+pub fn check_after_fit(
+    text: &str,
+    spectra: &[&Dataset],
+    prediction: &structure::Prediction,
+    fit: &spin::Fit,
+) -> Result<Candidate> {
+    // Local fragments and edited topologies cannot explain a global count.
+    // A split must preserve the number of nuclei on every original parent.
+    let sites = &fit.system.spins;
+    if fit.poor_match
+        || fit.local_review.is_some()
+        || fit.relative_error > LINE_FRACTION
+        || !fit.unexplained_ppm.is_empty()
+        || fit.support.len() != sites.len()
+        || fit.support.iter().any(|&s| s < 0.7)
+        || prediction.atom_ids.len() != sites.len()
+        || prediction.system.spins.len() != sites.len()
+        || !fit
+            .system
+            .couplings
+            .iter()
+            .map(|j| (j.a, j.b))
+            .eq(prediction.system.couplings.iter().map(|j| (j.a, j.b)))
+    {
+        return check(text, spectra);
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    for ((ids, prior), site) in prediction
+        .atom_ids
+        .iter()
+        .zip(&prediction.system.spins)
+        .zip(sites)
+    {
+        if ids.is_empty()
+            || site.count != prior.count
+            || (site.ppm - prior.ppm).abs() > 2. * prior.sigma_ppm.max(0.15)
+        {
+            return check(text, spectra);
+        }
+        *counts.entry(ids[0]).or_insert(0) += site.count;
+    }
+    if counts.len() == sites.len() {
+        return check(text, spectra);
+    }
+    let mol = structure::parse_unlaid(text)?;
+    if mol.revision != prediction.revision {
+        return check(text, spectra);
+    }
+    let pooled = mol.predict("1H")?;
+    let complete = counts.len() == pooled.atom_ids.len()
+        && pooled
+            .atom_ids
+            .iter()
+            .zip(&pooled.system.spins)
+            .all(|(ids, site)| counts.get(&ids[0]) == Some(&site.count));
+    check_one(text, spectra, complete.then_some(fit))
+}
+
+fn check_one(text: &str, spectra: &[&Dataset], split: Option<&spin::Fit>) -> Result<Candidate> {
+    let mut result = screen([text], spectra, 1, split)?;
     let mut candidate = result.candidates.pop().unwrap();
     candidate.warnings.extend(result.warnings);
     Ok(candidate)
@@ -624,13 +725,13 @@ pub fn check(text: &str, spectra: &[&Dataset]) -> Result<Candidate> {
 
 /// Compare supplied hypotheses on exactly the same picked observations.
 pub fn rank(structures: &[&str], spectra: &[&Dataset]) -> Result<Search> {
-    screen(structures.iter().copied(), spectra, structures.len())
+    screen(structures.iter().copied(), spectra, structures.len(), None)
 }
 
 /// Generate valence-valid candidates. Empty spectra request enumeration only.
 pub fn search(formula: &str, spectra: &[&Dataset]) -> Result<Search> {
     let (graphs, truncated) = generate::generate(formula)?;
-    let mut result = screen(graphs.iter().map(String::as_str), spectra, 100)?;
+    let mut result = screen(graphs.iter().map(String::as_str), spectra, 100, None)?;
     result.warnings.push("Neutral C/H/N/O only, up to 9 heavy atoms and one ring. No stability or stereochemical screening".into());
     if truncated {
         result

@@ -2957,14 +2957,16 @@ impl Workspace {
                                 spin::ProtonAssignment::Whole { prediction, fit } => Analysis {
                                     fragment: None,
                                     local_error: None,
-                                    initial: prediction.system.clone(),
-                                    lines: spin::lines(&fit.system, a.frequency_mhz)?,
-                                    prediction,
-                                    fit,
-                                    checks: case::check(
+                                    initial: fit.initial.clone(),
+                                    lines: fit.lines.clone(),
+                                    checks: case::check_after_fit(
                                         &text,
                                         &all.iter().map(Arc::as_ref).collect::<Vec<_>>(),
+                                        &prediction,
+                                        &fit,
                                     ),
+                                    prediction,
+                                    fit,
                                 },
                             };
                         Ok(Work::Fit(Arc::new(analysis)))
@@ -3039,7 +3041,12 @@ impl Workspace {
                     let checks = if local {
                         Err("Local refinement does not test whole-structure identity.".into())
                     } else {
-                        case::check(&text, &all.iter().map(Arc::as_ref).collect::<Vec<_>>())
+                        case::check_after_fit(
+                            &text,
+                            &all.iter().map(Arc::as_ref).collect::<Vec<_>>(),
+                            &prediction,
+                            &fit,
+                        )
                     };
                     Ok(Work::Fit(Arc::new(Analysis {
                         fragment: if local {
@@ -3263,8 +3270,10 @@ impl Workspace {
                             "Tentative local assignment. Select a site to inspect its multiplet. Unmodeled signals remain."
                         }else if a.local_error.is_some() {
                             "Local fit only. Inspect the residual and check signals outside the fitted windows."
+                        } else if a.fit.poor_match {
+                            "Poor spectral fit. Review unexplained signals."
                         } else if a.conflict() {
-                            "Poor match. Review unexplained signal."
+                            "Check structure. The independent shift and signal count screen found a conflict."
                         } else {
                             "Fit complete. Review residual and assignments."
                         }

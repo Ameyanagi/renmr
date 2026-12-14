@@ -33,7 +33,27 @@ The practice trace is a synthetic 500 MHz spectrum with noise and a strong unrel
 
 ### How the automatic fit chooses a model
 
-The usual whole-trace fit pools protons on each parent. For a single connected network of 2–5 carbon-bound CH and CH₂ protons, the automatic path keeps that simpler result when all sites are well supported (at least 70% support, no poor-match flag, at most 25% full residual). Otherwise it tests separate CH₂ sites. Larger or unrelated networks, methyl and exchangeable groups use the whole-trace model.
+The usual whole-trace fit pools protons on each parent. For a single connected network of 2–5 carbon-bound CH and CH₂ protons, the automatic path keeps that simpler result when all sites are well supported (at least 70% support, no poor-match flag, at most 25% full residual). Otherwise it tests separate CH₂ sites. Larger networks and exchangeable groups use the whole-trace model. One additional whole-trace test covers a single coupled CH₃–CH–CH₂ chain with optional singlets.
+
+### Inspect the two methylene protons in PGMEA
+
+1. Run `python3 scripts/sample-measurements.py target/practice` with NumPy installed. Open **PGMEA-overlap.dx**. Paste `CC(COC)OC(=O)C` in **Structure** and select **Fit & assign**. Leave all starts at their defaults.
+2. Zoom around 3.46 ppm. **Assignments** lists two protons on C3 and a methoxy group on C5. The measured area covers all five protons together. A good total area alone cannot separate these sites.
+3. In **Simulation**, compare the estimated starts and the fitted shifts, couplings and width. Use **Offset** to check whether the smaller lines near 3.52 ppm agree. Inspect the methine near 5.04 ppm too. Both regions constrain the vicinal couplings.
+4. Check the report for the pooled and split residuals. In this synthetic 400 MHz example they are about 19% and 1.35%. The fitted couplings from the methine to C3a and C3b are about 3.93 and 6.80 Hz. The generator used 3.80 and 6.80 Hz. The assumed negative geminal sign and the a/b labels do not establish stereochemistry.
+
+The [split test](../crates/renmr/src/spin/fragment/methylene.rs) estimates the singlets, searches the methine and methylene regions together and refits the original spectrum with a common intensity and width. Each new vicinal coupling can move independently around the pooled estimate, with a search scale of at least 4 Hz for free couplings. The trial needs resolved inner lines and at least 70% signal support at every site. The whole-trace residual must fall by at least two percentage points and by at least a quarter of its original value. The fit must also pass both local checks. This test has limited scope. Strong overlap or an incorrect line shape can still mask a split or bias a coupling.
+
+The independent count screen keeps its original observations and score. Extra centers explained by resolved transitions of the same well-supported, low-residual split fit receive a review note. Separate missing sites, major unexplained lines and conflicts in other experiments remain visible.
+
+For a reproducible stress test, build the `find_fragment` example and run the generated spectra through it.
+
+```sh
+cargo build --release --locked -p renmr --example find_fragment
+python3 scripts/check-methylenes.py target/release/examples/find_fragment --count 120 --seed 29472061
+```
+
+Each random draw produces a resolved split, an equivalent pair, an equivalent pair with impurities and an unresolved pair. The generator and scorer use Python and NumPy. The fitting process receives only an anonymous JCAMP spectrum and one of three SMILES orderings. Errors are maxima across the whole model in Hz. A blank error cell means the split was absent or the control has no resolved split to score.
 
 An explicitly bonded Ru atom can supply ligand connectivity in ReShiki, V2000 or bracketed SMILES. Ru contributes no predicted shifts or couplings. Inspect hydrogen counts when coordination is drawn differently from ordinary single bonds. When a single supported ligand network is present, ReNMR searches it directly and excludes uncoupled parent sites. The search does not model Ru–H signals or simulate the full metal complex.
 
