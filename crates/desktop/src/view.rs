@@ -38,6 +38,8 @@ const BOLD: Font = Font {
     ..UI_FONT
 };
 type El<'a> = Element<'a, Msg>;
+// Both panes must show the same prediction or the same reason it failed.
+type ModelView<'a> = Result<Option<&'a renmr::structure::Prediction>, &'a str>;
 fn txt<'a>(v: impl Into<String>, size: f32, c: Color) -> iced::widget::Text<'a> {
     text(v.into()).font(UI_FONT).size(size).color(c)
 }
@@ -637,6 +639,19 @@ impl Workspace {
                 vec![]
             };
             let chart: Element<'_, plot::Action> = canvas(plot).width(Fill).height(Fill).into();
+            let prediction = self
+                .molecule
+                .as_ref()
+                .filter(|_| {
+                    d.analysis.is_none()
+                        && (s.axes.len() == 1 || (!self.closed && self.tab == Tab::Structure))
+                })
+                .map(|m| m.predict(&s.axes[0].nucleus));
+            let model = match &prediction {
+                Some(Ok(p)) => Ok(Some(p)),
+                Some(Err(reason)) => Err(reason.as_str()),
+                None => Ok(d.analysis.as_ref().map(|a| &a.prediction)),
+            };
             work = work
                 .push(chart.map(|action| match action {
                     plot::Action::CrossPeak(..) | plot::Action::Select(_) => Msg::Locate(action),
@@ -646,13 +661,17 @@ impl Workspace {
                 .push(if recording {
                     self.recording(d, w, sheet_height)
                 } else {
-                    self.sheet_view(d, w, size.height)
+                    self.sheet_view(d, w, size.height, model)
                 });
             let mut body = row![work.width(Fill).height(Fill)];
             if !self.closed {
-                body = body
-                    .push(divider(Fill))
-                    .push(self.inspector(d, side, size.height, &shared))
+                body = body.push(divider(Fill)).push(self.inspector(
+                    d,
+                    side,
+                    size.height,
+                    &shared,
+                    model,
+                ))
             }
             let mode = if self.integrate {
                 "Drag across a signal to integrate   ·   Esc to finish"

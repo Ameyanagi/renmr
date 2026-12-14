@@ -34,7 +34,9 @@ fn big_endian_nmrpipe_extraction_uses_last_sample_not_carrier() {
         &[1., 2., 3., 4.],
         true,
     );
+    bytes[64..70].copy_from_slice(b"PROTON");
     let s = read(&[("sample.ft1", &bytes)]).unwrap();
+    assert_eq!(s.axes[0].nucleus, "1H");
     assert!(s.processed);
     assert_eq!(s.axes[0].ppm(3), 1.);
     assert_eq!(s.axes[0].ppm(0), 7.);

@@ -2,6 +2,14 @@
 
 Start from a phased, referenced 1D spectrum. Select the recordings for the same sample in **Experiments** first. Paste your proposed structure under **Structure** or use the bundled example. Choose **Fit & assign**, then open **Simulation**.
 
+**If Fit & assign is missing**, check the nucleus beside the spectrum name. For a 1D proton spectrum, ReNMR recognizes labels such as `proton`, `H1`, `^1H` and `¹H`. Paste a SMILES string under **Structure**. For example, `CC(COC)OC(=O)C` (PGMEA) starts with five proton-bearing sites and twelve protons. **Structure** and **Simulation** show the same explanation if the nucleus is missing or the drawing has no suitable sites. Check the acquisition metadata before correcting a missing label.
+
+To reproduce the import check, run the command below and open the resulting `.dx` file. It is a synthetic 500 MHz example with the two CH₂ protons deliberately pooled. The file contains intensities and an axis labeled `proton`. Only the simulation that creates it uses the known shifts and couplings.
+
+```sh
+cargo run --locked --release -p renmr --example pgmea > PGMEA-proton.dx
+```
+
 ## Does the fit optimize linewidth?
 
 **Yes.** Look for **FWHM · Start → fit** in **Simulation**. Full width at half maximum (FWHM) is the width in Hz of a single transition measured halfway up its peak. ReNMR optimizes one shared Lorentzian width for the whole spin system alongside free shifts and couplings. A quartet's total span includes the coupling and is much wider than the linewidth.

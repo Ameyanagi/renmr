@@ -42,18 +42,17 @@ fn mini(d: &Document, p: f64, residual: bool) -> El<'_> {
     lens.map(move |_| Msg::Inspect(p))
 }
 impl Workspace {
-    pub(super) fn sheet_view<'a>(&'a self, d: &'a Document, w: f32, height: f32) -> El<'a> {
+    pub(super) fn sheet_view<'a>(
+        &'a self,
+        d: &'a Document,
+        w: f32,
+        height: f32,
+        prediction: ModelView<'_>,
+    ) -> El<'a> {
         use Sheet::*;
         let one = d.spectrum.axes.len() == 1;
         let fitted = d.analysis.as_ref();
-        let predictions = if one && fitted.is_none() {
-            self.molecule
-                .as_ref()
-                .and_then(|m| m.predict(&d.spectrum.axes[0].nucleus).ok())
-        } else {
-            None
-        };
-        let model = fitted.map(|a| &a.prediction).or(predictions.as_ref());
+        let model = prediction.ok().flatten();
         let mut tabs = row![].spacing(4).align_y(Center);
         let mut tab = |s, name: &str| {
             let on = self.sheet == s;
@@ -409,7 +408,7 @@ impl Workspace {
             match self.sheet {
                 Simulation => {
                     return sheet
-                        .push(self.simulation_view(d, model, w))
+                        .push(self.simulation_view(d, prediction, w))
                         .height(sheet_height)
                         .width(Fill)
                         .into();
