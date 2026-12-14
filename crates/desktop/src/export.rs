@@ -622,7 +622,13 @@ fn text_report(
         }
         out.push_str("\nEndpoint comparison · signed area above a line joining the two endpoints. Sensitive to peaks and noise at the edges. Used for review only. Calibration uses the original area.\n");
         for (i, &(hi, lo, _)) in d.regions.iter().enumerate() {
-            if let Some(v) = renmr::process::integral_review(&d.spectrum, hi, lo) {
+            if let Some(check) = d.region_checks[i] {
+                let v = check.review;
+                for (high, ppm) in check.high_edges.into_iter().zip([hi, lo]) {
+                    if high {
+                        writeln!(out,"Region {} · signal at range edge {ppm:.6} ppm. Check for a clipped line or sloping baseline.",i+1).unwrap();
+                    }
+                }
                 writeln!(
                     out,
                     "Region {} above endpoint line   {:.8e} intensity × ppm",
@@ -630,7 +636,12 @@ fn text_report(
                     v.above_line
                 )
                 .unwrap();
-                if v.sign_changed() {
+                if check.baseline_sensitive {
+                    out.push_str(
+                        "Baseline-sensitive area. Report the range and verify its edges.\n",
+                    );
+                }
+                if check.baseline_sensitive && v.sign_changed() {
                     out.push_str(
                         "The area changes sign. Check both edges before using this range.\n",
                     );
@@ -786,6 +797,16 @@ fn text_report(
                     "{prefix}Possible ¹³C satellite of {:.5} ppm · pair separation {:.3} Hz · midpoint minus parent {:+.3} Hz",
                     d.groups[h.parent].ppm, h.separation_hz, h.midpoint_offset_hz
                 )
+            } else {
+                note
+            };
+            let note = if let Some(issue) = d.signal_issue(m) {
+                let prefix = if note == "—" {
+                    String::new()
+                } else {
+                    format!("{note} · ")
+                };
+                format!("{prefix}{issue} · check integral boundaries")
             } else {
                 note
             };
@@ -1455,6 +1476,8 @@ mod tests {
             integral_basis: crate::work::AreaBasis::Ratio,
             region_reference: 0,
             regions: vec![],
+            region_checks: vec![],
+            signal_checks: vec![],
             view: Default::default(),
             analysis: None,
             include: false,

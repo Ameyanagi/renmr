@@ -129,6 +129,7 @@ impl Document {
         self.adjusted_signals = false;
         self.groups = spin::multiplets_from_peaks(&self.spectrum, &lines);
         self.picks.satellite_hints = spin::check_satellites(&self.spectrum, &self.groups);
+        self.refresh_signal_checks();
     }
 
     /// Exact picked singlet identity only. Proximity to a candidate cannot
@@ -191,6 +192,7 @@ impl Document {
 
     fn load_signal_ranges(&mut self) {
         self.custom_ranges = false;
+        self.region_checks.clone_from(&self.signal_checks);
         self.regions = self
             .groups
             .iter()
@@ -202,6 +204,30 @@ impl Document {
             .unwrap_or(0);
         self.integral_units = self.area_calibrated().then_some(self.area_units);
         self.integral_basis = self.area_basis;
+    }
+
+    fn assess_range(&self, hi: f64, lo: f64) -> Option<process::IntegralDiagnostics> {
+        process::integral_diagnostics(&self.spectrum, hi, lo, self.quality.as_ref()?.noise_sd)
+    }
+
+    fn refresh_signal_checks(&mut self) {
+        self.signal_checks = self
+            .groups
+            .iter()
+            .map(|g| {
+                let [lo, hi] = g.interval_ppm;
+                self.assess_range(hi, lo)
+            })
+            .collect();
+    }
+
+    pub(crate) fn signal_issue(&self, g: &spin::Multiplet) -> Option<&'static str> {
+        let i = self.groups.iter().position(|other| other.ppm == g.ppm)?;
+        area_issue(*self.signal_checks.get(i)?)
+    }
+
+    pub(crate) fn region_issue(&self, i: usize) -> Option<&'static str> {
+        area_issue(*self.region_checks.get(i)?)
     }
 
     pub fn integral_scale(&self) -> Option<f64> {
@@ -232,6 +258,19 @@ impl Document {
         self.regions
             .iter()
             .position(|&(hi, lo, _)| (lo..=hi).contains(&ppm))
+    }
+}
+
+fn area_issue(check: Option<process::IntegralDiagnostics>) -> Option<&'static str> {
+    let check = check?;
+    if check.baseline_sensitive && check.review.sign_changed() {
+        Some("Area changes sign with endpoint baseline")
+    } else if check.baseline_sensitive {
+        Some("Baseline-sensitive area")
+    } else if check.high_edges.contains(&true) {
+        Some("Signal at range edge")
+    } else {
+        None
     }
 }
 
@@ -474,6 +513,7 @@ impl Workspace {
                 }
             }
             d.picks.satellite_hints = spin::check_satellites(&d.spectrum, &d.groups);
+            d.refresh_signal_checks();
             d.adjusted_signals = true;
             d.load_signal_ranges();
             self.sheet = Sheet::Signals;
@@ -680,6 +720,22 @@ impl Workspace {
             self.tool = Tool::Integrate;
         }
         d.regions = regions;
+        d.region_checks = d
+            .regions
+            .iter()
+            .map(|&(hi, lo, _)| d.assess_range(hi, lo))
+            .collect();
+        // A sloping background and unequal neighboring peaks can hide a cut
+        // from the per-window check. Mark the same edge in both ranges.
+        for i in 0..d.regions.len() {
+            let (hi, _, _) = d.regions[i];
+            let cuts: Vec<_> = d.cuts_with_signal(i).collect();
+            for cut in cuts {
+                if let Some(check) = &mut d.region_checks[i] {
+                    check.high_edges[usize::from(cut != hi)] = true;
+                }
+            }
+        }
         d.region_reference = reference;
         d.integral_units = units;
         if let Some(i) = focus
@@ -687,6 +743,8 @@ impl Workspace {
         {
             self.status
                 .push_str(" · Signal at shared edge. Review overlap.");
+        } else if let Some(note) = focus.and_then(|i| d.region_issue(i)) {
+            self.status.push_str(&format!(" · {note}"));
         }
         self.selected = focus.map(|i| (d.regions[i].0 + d.regions[i].1) * 0.5);
         self.atom = None;
@@ -704,6 +762,43 @@ mod tests {
     use crate::work::{Msg, Sheet, Workspace};
     use renmr::{Axis, C, Dataset};
     use std::f64::consts::{PI, TAU};
+
+    #[test]
+    fn edge_review_follows_an_edited_signal_without_replacing_its_area() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let _ = w.update(Msg::Integration);
+        let d = &w.docs[0];
+        let i = d
+            .groups
+            .iter()
+            .position(|g| (g.ppm - 2.28).abs() < 0.003)
+            .unwrap();
+        let (_, lo, _) = d.regions[i];
+        let ppm = d.groups[i].ppm;
+        let hi = ppm + 0.7 / d.spectrum.axes[0].frequency_mhz;
+        let _ = w.update(Msg::Plot(Action::Resize(i, hi, lo)));
+        let d = &w.docs[0];
+        let area = d.regions[i].2;
+        assert!(!w.compare_integral);
+        let check = d.region_checks[i].unwrap();
+        assert!(check.high_edges[0] && check.baseline_sensitive);
+        assert!(d.region_issue(i).is_some());
+        let report =
+            |w: &Workspace| String::from_utf8(crate::export::workspace_report(w).1).unwrap();
+        let flagged = report(&w);
+        assert!(flagged.contains("signal at range edge"));
+        let _ = w.update(Msg::CompareIntegral);
+        assert_eq!(flagged, report(&w));
+        let _ = w.update(Msg::ApplySignalRanges);
+        assert_eq!(w.sheet, Sheet::Signals);
+        let d = &w.docs[0];
+        assert_eq!(d.groups[i].area, area);
+        let note = d.signal_issue(&d.groups[i]).unwrap();
+        assert!(report(&w).contains(note));
+        let _ = w.update(Msg::Restore);
+        assert_eq!(report(&w), flagged);
+    }
 
     #[test]
     fn a_satellite_note_requires_both_current_lines_and_stays_out_of_the_fit() {

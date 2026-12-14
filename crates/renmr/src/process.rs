@@ -98,7 +98,10 @@ fn rotate(data: &mut [C], offset: f64, slope: f64) {
 mod integral;
 mod phase;
 mod ringing;
-pub use integral::{IntegralReview, integral_review, integrate, signal_at_cut};
+pub use integral::{
+    IntegralDiagnostics, IntegralReview, integral_diagnostics, integral_review, integrate,
+    signal_at_cut,
+};
 pub use ringing::{RingingCheck, RingingStatus, check_ringing, review_ringing};
 mod picking;
 pub use picking::{PeakDetection, auto_peaks, detect_peaks, peaks_in_range};

@@ -57,6 +57,11 @@ pub fn integrate(s: &Dataset, a_ppm: f64, b_ppm: f64) -> f64 {
 /// bounds. Tails, noise or overlapping signals can bias either endpoint.
 pub fn integral_review(s: &Dataset, a_ppm: f64, b_ppm: f64) -> Option<IntegralReview> {
     let range = Interval::new(s, a_ppm, b_ppm)?;
+    Some(measure(&range))
+}
+
+fn measure(range: &Interval<'_>) -> IntegralReview {
+    let s = range.s;
     let (a, b) = (range.a, range.b);
     let mut area = 0.;
     for i in a.floor() as usize..b.ceil() as usize {
@@ -68,10 +73,57 @@ pub fn integral_review(s: &Dataset, a_ppm: f64, b_ppm: f64) -> Option<IntegralRe
     area *= step;
     let heights = [range.height(a), range.height(b)];
     let above_line = area - (b - a) * step * heights[0].midpoint(heights[1]);
-    Some(IntegralReview {
+    IntegralReview {
         area,
         above_line,
         heights,
+    }
+}
+
+/// Sensitivity checks on the original bounds. They never change an area or
+/// identify a component. Pass the quiet-region SD of the real trace.
+#[derive(Clone, Copy, Debug)]
+pub struct IntegralDiagnostics {
+    pub review: IntegralReview,
+    /// Endpoints high relative to zero, high ppm first. An offset or a
+    /// neighboring line can also raise an endpoint.
+    pub high_edges: [bool; 2],
+    /// The endpoint line reverses the area sign, or changes it by more
+    /// than 15% with an endpoint mean above three noise SDs in magnitude.
+    pub baseline_sensitive: bool,
+}
+
+const EDGE_FRACTION: f64 = 0.10;
+
+/// Flag either sign above six noise SDs and at least a tenth of the largest
+/// absolute intensity inside this interval. Use signal_at_cut to compare a
+/// shared edge with the baseline across both ranges.
+pub fn integral_diagnostics(
+    s: &Dataset,
+    a_ppm: f64,
+    b_ppm: f64,
+    noise_sd: f64,
+) -> Option<IntegralDiagnostics> {
+    let range = Interval::new(s, a_ppm, b_ppm)?;
+    let review = measure(&range);
+    let [high, low] = review.heights;
+    let peak = (range.a.ceil() as usize..=range.b.floor() as usize)
+        .map(|i| s.data[i].re.abs())
+        .fold(high.abs().max(low.abs()), f64::max);
+    let floor = 6. * noise_sd;
+    let high_edges = review
+        .heights
+        .map(|y| y.abs() > floor && y.abs() >= EDGE_FRACTION * peak);
+    // A long interval magnifies even random endpoint errors. Require a
+    // large excursion, and gate ordinary shifts on the endpoint mean.
+    let baseline_sensitive = peak > floor
+        && (review.sign_changed()
+            || (high.midpoint(low).abs() > 3. * noise_sd
+                && (review.area - review.above_line).abs() > 0.15 * review.area.abs()));
+    Some(IntegralDiagnostics {
+        review,
+        high_edges,
+        baseline_sensitive,
     })
 }
 
@@ -102,5 +154,5 @@ pub fn signal_at_cut(s: &Dataset, a_ppm: f64, cut_ppm: f64, b_ppm: f64, noise_sd
         let side = usize::from(i as f64 > cut);
         maxima[side] = maxima[side].max(deviation(i as f64, s.data[i].re));
     }
-    signal >= 0.2 * maxima[0].min(maxima[1])
+    signal >= EDGE_FRACTION * maxima[0].min(maxima[1])
 }
