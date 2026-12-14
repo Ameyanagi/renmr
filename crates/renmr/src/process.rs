@@ -96,6 +96,8 @@ fn rotate(data: &mut [C], offset: f64, slope: f64) {
 }
 
 mod phase;
+mod picking;
+pub use picking::{PeakDetection, auto_peaks, detect_peaks, peaks_in_range};
 mod plane;
 
 /// Common polarization-transfer and edited sequences may contain negative peaks.
@@ -662,22 +664,31 @@ fn pick_1d(s: &Dataset, relative_threshold: f64, signed: bool) -> Vec<Peak> {
             .iter()
             .map(|z| if signed { z.re.abs() } else { z.re })
             .fold(0., f64::max);
-    let axis = &s.axes[0];
     let mut found = Vec::new();
     for (i, w) in s.data.windows(3).enumerate() {
         let sign = if signed && w[1].re < 0. { -1. } else { 1. };
-        let [l, m, r] = [w[0].re * sign, w[1].re * sign, w[2].re * sign];
-        if m >= threshold && m > l && m >= r && m > 0. {
-            let delta = refine(l, m, r);
-            found.push(Peak {
-                index: i + 1,
-                ppm: axis.ppm(i + 1) - delta * axis.step_ppm(),
-                height: sign * (m + 0.25 * (r - l) * delta),
-            });
+        if w[1].re * sign >= threshold
+            && let Some(peak) = local_peak(s, i + 1, sign, false)
+        {
+            found.push(peak);
         }
     }
     found.sort_unstable_by(|a, b| b.height.abs().total_cmp(&a.height.abs()));
     found
+}
+
+fn local_peak(s: &Dataset, i: usize, sign: f64, strict: bool) -> Option<Peak> {
+    let [l, m, r] = [i - 1, i, i + 1].map(|j| sign * s.data[j].re);
+    if !(m > 0. && m > l && m >= r) || (strict && m == r) {
+        return None;
+    }
+    let axis = &s.axes[0];
+    let delta = refine(l, m, r);
+    Some(Peak {
+        index: i,
+        ppm: axis.ppm(i) - delta * axis.step_ppm(),
+        height: sign * (m + 0.25 * (r - l) * delta),
+    })
 }
 
 /// Find signed extrema in a 3x3 neighbourhood and refine both positions.

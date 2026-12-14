@@ -11,6 +11,7 @@ fn demo() -> Workspace {
 #[test]
 fn unlinked_imports_cannot_confirm_an_unknown() {
     let mut w = demo();
+    assert!((w.docs[0].initial_signal().unwrap() - 4.208).abs() < 0.003);
     let carbon = &w.docs[1];
     assert!((carbon.carbon_solvent().unwrap() - 77.063).abs() < 0.01);
     assert!(carbon.initial_signal().unwrap() > 100.);
@@ -84,7 +85,7 @@ fn undo_restores_normalization_and_regions() {
     assert_eq!(w.docs[0].area_units, 1);
     let _ = w.update(Msg::Restore);
     assert_eq!(w.docs[0].area_units, 3);
-    assert!(w.docs[0].area_reference.is_none());
+    assert!((w.docs[0].area_reference.unwrap() - 2.280).abs() < 0.01);
 }
 
 #[test]
@@ -146,7 +147,24 @@ fn side_lobes_stay_inspectable_without_counting_as_site_evidence() {
     }
     assert!(flagged >= 3);
     assert!(w.docs[1].shared_carbon_window(14.247, map));
-    assert!(!w.docs[1].shared_carbon_window(61.365, map));
+    let carbon = &w.docs[1];
+    for (hsqc, center) in [(61.365, 61.429), (50.191, 50.168), (30.178, 30.192)] {
+        assert!(!carbon.shared_carbon_window(hsqc, map));
+        let flank = carbon
+            .peaks
+            .iter()
+            .copied()
+            .find(|&x| {
+                carbon
+                    .weak_flank_parent(x)
+                    .is_some_and(|p| (p - center).abs() < 0.005)
+            })
+            .unwrap();
+        assert!(w.correlation(carbon, flank).is_none());
+        assert!(w.correlation(carbon, center).is_some());
+    }
+    assert_eq!(carbon.weak_flank_parent(14.286), None);
+    assert_eq!(carbon.weak_flank_parent(14.105), None);
 }
 #[test]
 fn carbon_proximity_uses_the_dominant_peak_without_silently_picking_between_alternatives() {

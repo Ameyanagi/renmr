@@ -22,7 +22,7 @@ use quantum::Hamiltonian;
 mod compare;
 pub use compare::{CandidateFit, Comparison, compare, compare_with_cancel};
 mod report;
-pub use report::{Multiplet, multiplets};
+pub use report::{Multiplet, multiplets, multiplets_from_peaks};
 
 #[derive(Clone, Debug)]
 pub struct Spin {

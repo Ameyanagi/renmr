@@ -64,7 +64,7 @@ Change one assumption at a time. Save each result before restoring the same star
 
 In an earlier build of the bundled ¹H example, a C1–C3 starting value of 7.200 Hz refined to 7.145 Hz. The full-trace relative residual was 16.4%. Splitting C3 alone gave 16.4% at the displayed precision. Adding C2–C4 alone gave 13.6% with J = 0.383 Hz and a common linewidth of 0.889 Hz. Changing both gave 18.6%. The runs can settle in different local minima. Linewidth and small couplings can compensate for one another. These numbers cannot establish the presence of a particular interaction.
 
-For the Signals table, the measured area uses the picked group plus 5 Hz on either side. The model count sums supported fitted site centers inside that same interval, including both members of a split pair. A dash indicates no fitted center or inadequate support for at least one center. Areas include any overlapping signals. This comparison does not change the fit.
+For the Signals table, ReNMR measures areas from the trace using [linewidths and neighboring valleys](processing.md#read-the-1d-peaks-and-signals). The model count sums supported fitted site centers inside that same interval, including both members of a split pair. A dash indicates no fitted center or inadequate support for at least one center. Areas include any overlapping signals. This comparison does not change the fit.
 
 ## Methods and independent implementations
 

@@ -210,7 +210,21 @@ impl Workspace {
                 }
             } else {
                 tabs = tabs.push(sub(match self.sheet {
-                    Signals | Peaks => format!("{} picked lines", d.peaks.len()),
+                    Signals | Peaks => {
+                        if d.peaks.len() < d.picks.total {
+                            format!(
+                                "{} of {} lines · strongest retained",
+                                d.peaks.len(),
+                                d.picks.total
+                            )
+                        } else {
+                            format!(
+                                "{} {} · ≥6σ and ≥0.1%",
+                                d.peaks.len(),
+                                if d.peaks.len() == 1 { "line" } else { "lines" }
+                            )
+                        }
+                    }
                     Assignments if fitted.is_some() => "Local residual · ±20 Hz".into(),
                     Assignments => "Select a site to locate its prediction".into(),
                     Residual => "Height relative to measured maximum".into(),
@@ -483,7 +497,9 @@ impl Workspace {
                     right_from = 1;
                     let solvent = d.carbon_solvent();
                     for &p in &d.peaks {
-                        let note = if d.origin(p) == "Possible CDCl₃" {
+                        let note = if d.weak_flank_parent(p).is_some() {
+                            "Weak flank pair".into()
+                        } else if d.origin(p) == "Possible CDCl₃" {
                             if solvent.is_some_and(|c| c != p) {
                                 continue;
                             }

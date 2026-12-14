@@ -1,4 +1,5 @@
 mod corrections;
+mod measure;
 
 use super::{platform, plot};
 use iced::{Subscription, Task};
@@ -27,6 +28,7 @@ pub struct Document {
     pub estimated_phase: Option<[f64; 2]>,
     pub history: Vec<Options>,
     pub peaks: Vec<f64>,
+    pub(crate) picks: measure::Picks,
     pub groups: Vec<spin::Multiplet>,
     pub cross: Vec<process::Peak2D>,
     pub secondary_start: usize,
@@ -50,22 +52,9 @@ impl Document {
     fn new(name: String, raw: Arc<Dataset>, settings: Options) -> Result<Self> {
         let (spectrum, estimated_phase) = process::process_with_phase(&raw, &settings)?;
         let spectrum = Arc::new(spectrum);
-        let mixed = settings
-            .mixed_sign
-            .unwrap_or_else(|| process::phase_sensitive(&spectrum));
-        let pick = if mixed {
-            process::signed_peaks
-        } else {
-            process::peaks
-        };
-        let mut peaks: Vec<_> = pick(&spectrum, 0.025)
-            .iter()
-            .take(300)
-            .map(|p| p.ppm)
-            .collect();
-        peaks.sort_unstable_by(|a, b| b.total_cmp(a));
         let mut doc = Self {
-            groups: spin::multiplets(&spectrum),
+            picks: measure::Picks::new(&spectrum),
+            groups: Vec::new(),
             name,
             mixture: None,
             parked: Default::default(),
@@ -78,7 +67,7 @@ impl Document {
             difference: None,
             estimated_phase,
             history: Vec::new(),
-            peaks,
+            peaks: Vec::new(),
             cross: vec![],
             secondary_start: 0,
             pick_percent: 2,
@@ -90,6 +79,7 @@ impl Document {
             analysis: None,
             include: false,
         };
+        doc.regroup();
         doc.repick();
         Ok(doc)
     }
@@ -264,19 +254,18 @@ impl Document {
                 .map_or_else(|| "unknown".into(), |g| g.to_string())
         )
     }
-    pub fn carbon_height(&self, ppm: f64) -> f64 {
+    fn carbon_intensity(&self, ppm: f64) -> f64 {
         let axis = &self.spectrum.axes[0];
-        let height = |p: f64| {
-            self.spectrum.data
-                [(((axis.ppm(0) - p) / axis.step_ppm()).round() as usize).min(axis.points - 1)]
-            .re
-        };
+        let index = ((axis.ppm(0) - ppm) / axis.step_ppm()).round() as usize;
+        self.spectrum.data[index.min(axis.points - 1)].re
+    }
+    pub fn carbon_height(&self, ppm: f64) -> f64 {
         let max = self
             .peaks
             .iter()
-            .map(|&p| height(p).abs())
+            .map(|&p| self.carbon_intensity(p).abs())
             .fold(f64::MIN_POSITIVE, f64::max);
-        100. * height(ppm) / max
+        100. * self.carbon_intensity(ppm) / max
     }
     pub fn carbon_solvent(&self) -> Option<f64> {
         carbon_solvent(&self.spectrum, &self.peaks)
@@ -300,7 +289,7 @@ impl Document {
     }
     pub fn area_group(&self) -> Option<&spin::Multiplet> {
         if let Some(p) = self.area_reference {
-            return self.groups.iter().find(|g| g.ppm == p);
+            return self.groups.iter().find(|g| g.ppm == p && g.area > 0.);
         }
         self.groups
             .iter()
@@ -337,12 +326,45 @@ impl Document {
             })
             .map(|p| (p, (p.height / apex.height).abs()))
     }
+    // The sensitive picker can resolve weak pairs flanking an intense carbon.
+    // Their origin (satellites, ringing, other compound) is uncertain. Only
+    // discount them if the parent also falls inside this HSQC search window.
+    pub fn weak_flank_parent(&self, ppm: f64) -> Option<f64> {
+        let a = &self.spectrum.axes[0];
+        if a.nucleus != "13C" || self.spectrum.axes.len() != 1 {
+            return None;
+        }
+        let h = self.carbon_intensity(ppm);
+        if h <= 0. {
+            return None;
+        }
+        self.peaks.iter().copied().find(|&parent| {
+            let delta = (parent - ppm).abs() * a.frequency_mhz;
+            if !(3.0..=50.).contains(&delta) || self.carbon_intensity(parent) < 60. * h {
+                return false;
+            }
+            self.peaks.iter().any(|&other| {
+                let r = (other - parent) / (ppm - parent);
+                (0.8..=1.25).contains(&-r)
+                    && (0.5 * h..=2. * h).contains(&self.carbon_intensity(other))
+            })
+        })
+    }
+
+    fn carbon_candidate(&self, ppm: f64, y: f64, hsqc: &Document) -> bool {
+        let tol = hsqc.spectrum.axes[1].step_ppm().clamp(0.15, 0.7);
+        (ppm - y).abs() < tol
+            && self
+                .weak_flank_parent(ppm)
+                .is_none_or(|p| (p - y).abs() >= tol)
+    }
+
     pub fn shared_carbon_window(&self, y: f64, hsqc: &Document) -> bool {
         self.spectrum.axes[0].nucleus == "13C"
             && self
                 .peaks
                 .iter()
-                .filter(|&&p| (p - y).abs() < hsqc.spectrum.axes[1].step_ppm().clamp(0.15, 0.7))
+                .filter(|&&p| self.carbon_candidate(p, y, hsqc))
                 .nth(1)
                 .is_some()
     }
@@ -420,9 +442,18 @@ impl Document {
             })
     }
     pub fn initial_signal(&self) -> Option<f64> {
+        // Avoid opening on a tiny flank or satellite ahead of the
+        // first substantial multiplet on the descending ppm axis.
+        let max = self.groups.iter().map(|g| g.area).fold(0., f64::max);
         self.groups
             .iter()
-            .find(|g| g.j_hz.is_some())
+            .find(|g| g.j_hz.is_some() && g.area >= max * 0.1)
+            .or_else(|| {
+                self.groups
+                    .iter()
+                    .filter(|g| self.origin(g.ppm) == "Unexplained")
+                    .max_by(|a, b| a.area.total_cmp(&b.area))
+            })
             .map(|g| g.ppm)
             .or_else(|| {
                 self.peaks
@@ -783,6 +814,12 @@ fn example() -> Result<Document> {
 fn example_set() -> Result<Vec<Document>> {
     let mut h = example()?;
     // Explicit calibration for this teaching example only, never inferred from a proposed structure.
+    // In the practice sample the ethyl triplet overlaps a second component.
+    h.area_reference = h
+        .groups
+        .iter()
+        .find(|g| (g.ppm - 2.28).abs() < 0.01 && g.label == "s")
+        .map(|g| g.ppm);
     h.area_units = 3;
     h.name = "Ethyl acetoacetate/¹H".into();
     let carbon = renmr::read(&[
@@ -1036,7 +1073,7 @@ impl Workspace {
                     .iter()
                     .filter(move |c| {
                         if nuc == "13C" {
-                            (c.y_ppm - x).abs() < doc.spectrum.axes[1].step_ppm().clamp(0.15, 0.7)
+                            d.carbon_candidate(x, c.y_ppm, doc)
                         } else {
                             (c.x_ppm - x).abs() < 0.015
                         }
@@ -1092,13 +1129,12 @@ impl Workspace {
                 let axis = &s.spectrum.axes[0];
                 if axis.nucleus == "13C" {
                     // A single indirect bin can cover several carbon peaks.
-                    // Keep every alternative, even if the weakest is closest.
-                    let tol = d.spectrum.axes[1].step_ppm().clamp(0.15, 0.7);
+                    // Preserve weak alternatives unless they flank another candidate.
                     return s
                         .peaks
                         .iter()
                         .copied()
-                        .filter(|p| (p - y).abs() < tol)
+                        .filter(|p| s.carbon_candidate(*p, y, d))
                         .map(|p| (i, p))
                         .collect::<Vec<_>>();
                 }

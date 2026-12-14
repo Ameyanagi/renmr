@@ -127,8 +127,8 @@ fn observe(s: &Dataset) -> Result<Observations> {
         // The fitter still uses every measured point, including minor peaks.
         let mut envelopes = vec![];
         if kind == Proton {
-            let picks = process::peaks(s, 0.02);
-            for group in crate::spin::multiplets(s) {
+            let picks = process::auto_peaks(s);
+            for group in crate::spin::multiplets_from_peaks(s, &picks) {
                 // A complex envelope can extend beyond one count window
                 // even when its outer lines are below the screen cutoff.
                 // Their positions bound the envelope but never score a hit.

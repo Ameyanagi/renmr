@@ -573,13 +573,17 @@ fn text_report(
             .unwrap();
         }
     }
-    if !d.peaks.is_empty() {
-        out.push_str("\nPicked lines in ppm, descending shift\n");
-        for row in d.peaks.chunks(8) {
-            for p in row {
-                write!(out, "{p:10.5} ").unwrap();
+    if d.spectrum.axes.len() == 1 {
+        writeln!(out, "\nPicked lines in ppm, descending shift\n{} automatic detections (limit 500), {} displayed · minimum filtered excursion {:.4e}\nShift (ppm)\tHeight (a.u.)", d.picks.total, d.peaks.len(), d.picks.threshold).unwrap();
+        for line in d.picks.lines() {
+            writeln!(out, "{:.6}\t{:.7e}", line.ppm, line.height).unwrap();
+        }
+    }
+    if d.spectrum.axes[0].nucleus == "13C" && d.spectrum.axes.len() == 1 {
+        for &p in &d.peaks {
+            if let Some(parent) = d.weak_flank_parent(p) {
+                writeln!(out, "Weak flank pair   {p:.5} ppm near {parent:.5} ppm · excluded from HSQC proximity when both are in the same window").unwrap();
             }
-            out.push('\n');
         }
     }
     if !d.cross.is_empty() {
@@ -987,6 +991,9 @@ mod tests {
         }));
         let quartet = d.groups.iter().find(|g| g.label == "q").unwrap();
         assert_eq!(d.model_h(quartet), Some(2));
+        // Exercise the discrepancy column with an explicitly wrong
+        // normalization, independent of integration-boundary improvements.
+        d.area_units = 4;
         let report = String::from_utf8(encode(d, true, &w.source, None).1).unwrap();
         let relative = quartet.area * d.area_units as f64 / d.area_group().unwrap().area;
         assert!(report.contains(&format!("{relative:.2}\t2\tDiffers by >15%")));
@@ -1163,6 +1170,7 @@ mod tests {
             settings: Default::default(),
             estimated_phase: None,
             history: vec![],
+            picks: Default::default(),
             peaks: vec![],
             groups: vec![],
             cross: vec![],
