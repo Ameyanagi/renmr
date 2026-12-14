@@ -241,6 +241,34 @@ impl Workspace {
                     for issue in &q.issues {
                         checks = checks.push(warning(issue));
                     }
+                    if let Some(trial) = d.review_broadening_hz {
+                        let original = renmr::process::default_broadening(&d.raw);
+                        let field = self.params[3].trim().parse::<f64>().ok();
+                        let use_default = field.is_some_and(|v| (v - trial).abs() <= 0.005);
+                        let (label, step) = if use_default {
+                            (
+                                format!("Restore {original} Hz"),
+                                Msg::Auto(ProcessStep::Window),
+                            )
+                        } else {
+                            (
+                                format!("Try {trial:.2} Hz"),
+                                Msg::Parameter(3, format!("{trial:.2}")),
+                            )
+                        };
+                        checks = checks.push(
+                            row![
+                                ghost(label, step),
+                                sub(if field != Some(d.settings.lb_hz.unwrap_or(original)) {
+                                    "Apply to update"
+                                } else {
+                                    "Review broad lines"
+                                })
+                            ]
+                            .align_y(Center)
+                            .spacing(4),
+                        );
+                    }
                     body = body.push(checks).push(hair());
                 }
                 if !two && axis.nucleus == "13C" {

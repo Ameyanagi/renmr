@@ -26,6 +26,7 @@ pub struct Document {
     pub settings: Options,
     pub difference: Option<String>,
     pub estimated_phase: Option<[f64; 2]>,
+    pub review_broadening_hz: Option<f64>,
     pub history: Vec<Options>,
     pub peaks: Vec<f64>,
     pub(crate) picks: measure::Picks,
@@ -50,7 +51,7 @@ impl Document {
         }
     }
     fn new(name: String, raw: Arc<Dataset>, settings: Options) -> Result<Self> {
-        let (spectrum, estimated_phase) = process::process_with_phase(&raw, &settings)?;
+        let (spectrum, estimated) = process::process_with_estimates(&raw, &settings)?;
         let spectrum = Arc::new(spectrum);
         let mut doc = Self {
             picks: measure::Picks::new(&spectrum),
@@ -65,7 +66,8 @@ impl Document {
             spectrum,
             settings,
             difference: None,
-            estimated_phase,
+            estimated_phase: estimated.direct,
+            review_broadening_hz: estimated.review_broadening_hz,
             history: Vec::new(),
             peaks: Vec::new(),
             cross: vec![],
