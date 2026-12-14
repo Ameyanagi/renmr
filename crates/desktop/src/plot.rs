@@ -82,6 +82,8 @@ pub struct Plot<'a> {
     pub groups: &'a [Multiplet],
     pub assignments: Vec<(f64, String)>,
     pub integral_scale: Option<f64>,
+    pub checks: &'a [Option<process::IntegralDiagnostics>],
+    pub compare_integral: bool,
     pub regions: &'a [(f64, f64, f64)],
     pub selected: Option<f64>,
     pub pivot: Option<f64>,
@@ -1352,7 +1354,10 @@ impl<'a> Plot<'a> {
         // Use one signed scale for every integral, including clipped windows
         // and non-monotone curves whose extrema exceed their final area.
         let (mut min_area, mut max_area) = (0_f64, 0_f64);
-        for &(a, b, area_value) in self.regions {
+        for (index, &(a, b, area_value)) in self.regions.iter().enumerate() {
+            let check = self.checks.get(index).copied().flatten();
+            let high = check.map_or([false; 2], |c| c.high_edges);
+            let caution = high.contains(&true) || check.is_some_and(|c| c.baseline_sensitive);
             min_area = min_area.min(area_value);
             max_area = max_area.max(area_value);
             let l = x.at_ppm(a.max(b)).max(area.x);
@@ -1361,7 +1366,7 @@ impl<'a> Plot<'a> {
                 continue;
             }
             let active = self.selected.is_some_and(|p| (b..=a).contains(&p));
-            regions.push((active, (l + r) * 0.5, area_value));
+            regions.push((active, (l + r) * 0.5, area_value, caution));
             frame.fill_rectangle(
                 Point::new(l, area.y),
                 Size::new(r - l, main_end - area.y),
@@ -1384,19 +1389,33 @@ impl<'a> Plot<'a> {
                 }
                 curves.push(points);
             }
-            for px in [x.at_ppm(a), x.at_ppm(b)] {
+            if self.compare_integral
+                && active
+                && let Some(c) = check
+            {
+                let [from, to] = c.review.heights;
+                // Clip in ppm so a zoomed view still shows the original chord.
+                let y =
+                    |px| value_y(from + (to - from) * ((x.ppm(px) - a) / (b - a)).clamp(0., 1.));
+                line(frame, l, y(l), r, y(r), PREVIEW);
+            }
+            for (px, risk) in [x.at_ppm(a), x.at_ppm(b)].into_iter().zip(high) {
                 if px < area.x || px > right {
                     continue;
                 }
-                if self.tool == Tool::Integrate {
-                    line(frame, px, area.y, px, end, INTEGRAL.scale_alpha(0.34));
-                    frame.fill_rectangle(
-                        Point::new(px - 2., end - 7.),
-                        Size::new(4., 12.),
-                        INTEGRAL,
+                let edge = if risk { PREVIEW } else { INTEGRAL };
+                if self.tool == Tool::Integrate || risk {
+                    line(
+                        frame,
+                        px,
+                        area.y,
+                        px,
+                        end,
+                        edge.scale_alpha(if risk { 0.8 } else { 0.34 }),
                     );
+                    frame.fill_rectangle(Point::new(px - 2., end - 7.), Size::new(4., 12.), edge);
                 }
-                line(frame, px, end, px, end + 6., INTEGRAL);
+                line(frame, px, end, px, end + 6., edge);
             }
             line(frame, l, end + 6., r, end + 6., INTEGRAL);
         }
@@ -1423,11 +1442,16 @@ impl<'a> Plot<'a> {
         regions.sort_by_key(|r| !r.0);
         let anchors: Vec<_> = regions.iter().map(|r| r.1).collect();
         let centers = spread_labels(&anchors, 37., frame.width());
-        for ((_, px, area_value), center) in regions.into_iter().zip(centers) {
+        for ((_, px, area_value, caution), center) in regions.into_iter().zip(centers) {
             let value = self.integral_scale.map_or_else(
                 || "—".into(),
                 |scale| crate::work::area_number(area_value * scale, 2),
             );
+            let value = if caution && self.integral_scale.is_some() {
+                format!("≈{value}")
+            } else {
+                value
+            };
             let half = 2. + 3.7 * value.chars().count() as f32;
             let cx = center.clamp(half, (frame.width() - half).max(half));
             let Some(rect) = label_row(
@@ -1442,7 +1466,13 @@ impl<'a> Plot<'a> {
                 line(frame, px, end + 6., cx, rect.y, INTEGRAL.scale_alpha(0.75));
             }
             frame.fill_rectangle(rect.position(), rect.size(), Color::WHITE);
-            label(frame, cx, rect.center_y(), value, INTEGRAL);
+            label(
+                frame,
+                cx,
+                rect.center_y(),
+                value,
+                if caution { PREVIEW } else { INTEGRAL },
+            );
         }
         line(frame, area.x, zero, right, zero, RULE);
         // Emit both extrema of each bucket in acquisition order. Taking every
@@ -2001,6 +2031,8 @@ mod tests {
             secondary_start: usize::MAX,
             cross: &[],
             integral_scale: Some(1.),
+            checks: &[],
+            compare_integral: false,
             regions: &[],
             selected: None,
             pivot: None,

@@ -11,6 +11,22 @@ pub(super) fn shift(p: f64) -> String {
 fn cell<'a>(v: impl Into<String>) -> El<'a> {
     num(v).width(Fill).align_x(Right).into()
 }
+fn area_cell<'a>(value: Option<f64>, places: usize, issue: Option<&str>) -> El<'a> {
+    let Some(v) = value else {
+        return cell("—");
+    };
+    let text = crate::work::area_number(v, places);
+    match issue {
+        Some(note) => hint(
+            num(format!("≈{text}"))
+                .width(Fill)
+                .align_x(Right)
+                .color(WARN),
+            format!("{note}. Inspect both edges in Integrals."),
+        ),
+        None => cell(text),
+    }
+}
 fn label<'a>(v: &str) -> El<'a> {
     txt(v, 13., INK).width(Fill).into()
 }
@@ -648,10 +664,7 @@ impl Workspace {
                             .push(cell(
                                 g.j_hz.map_or_else(|| "–".into(), |j| format!("{j:.2}")),
                             ))
-                            .push(cell(reading.value.map_or_else(
-                                || "—".into(),
-                                |v| crate::work::area_number(v, 2),
-                            )));
+                            .push(area_cell(reading.value, 2, d.signal_issue(g)));
                         if fitted.is_some() {
                             let count = reading
                                 .model_h
@@ -964,22 +977,32 @@ impl Workspace {
                             (a + b) * 0.5,
                             None,
                             row![
-                                label(&format!(
-                                    "{}{}",
-                                    i + 1,
-                                    if i == d.region_reference {
-                                        " · ref"
+                                {
+                                    let name = if i == d.region_reference {
+                                        format!("{} · ref", i + 1)
                                     } else {
-                                        ""
+                                        (i + 1).to_string()
+                                    };
+                                    if let Some(note) = d.region_issue(i) {
+                                        let why = if d.region_checks[i]
+                                            .is_some_and(|c| c.high_edges.contains(&true))
+                                        {
+                                            "edge"
+                                        } else {
+                                            "baseline"
+                                        };
+                                        hint(
+                                            txt(format!("{name} · {why}"), 13., WARN).width(Fill),
+                                            note,
+                                        )
+                                    } else {
+                                        label(&name)
                                     }
-                                )),
+                                },
                                 cell(format!("{a:.4}")),
                                 cell(format!("{b:.4}")),
                                 cell(format!("{v:.3e}")),
-                                cell(d.relative_integral(i).map_or_else(
-                                    || "—".into(),
-                                    |value| crate::work::area_number(value, 3)
-                                ))
+                                area_cell(d.relative_integral(i), 3, d.region_issue(i))
                             ],
                             None,
                         );

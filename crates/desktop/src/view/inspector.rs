@@ -499,11 +499,10 @@ impl Workspace {
                     } else if self.sheet == Sheet::Integrals {
                         if let Some(i) = self.focus().and_then(|p| d.region_at(p)) {
                             let (hi, lo, area) = d.regions[i];
-                            let review = if self.compare_integral {
-                                renmr::process::integral_review(&d.spectrum, hi, lo)
-                            } else {
-                                None
-                            };
+                            let diagnostics = d.region_checks[i];
+                            let review = diagnostics
+                                .map(|c| c.review)
+                                .filter(|_| self.compare_integral);
                             let center = (hi + lo) * 0.5;
                             let axis = &d.spectrum.axes[0];
                             let lens: Element<'_, ()> = canvas(Lens {
@@ -529,7 +528,14 @@ impl Workspace {
                             };
                             let relative = d.relative_integral(i).map_or_else(
                                 || "—".into(),
-                                |value| crate::work::area_number(value, 3),
+                                |value| {
+                                    let text = crate::work::area_number(value, 3);
+                                    if d.region_issue(i).is_some() {
+                                        format!("≈{text}")
+                                    } else {
+                                        text
+                                    }
+                                },
                             );
                             items = items
                                 .push(
@@ -546,8 +552,32 @@ impl Workspace {
                                 .push(lens.map(move |_| Msg::Inspect(center)))
                                 .push(pair(unit, relative))
                                 .push(pair("Area · a.u. × ppm", format!("{area:.4e}")));
-                            for cut in d.cuts_with_signal(i) {
-                                items=items.push(sub(format!("Signal at shared edge ({cut:.4} ppm). Check whether the cut divides a line.")).color(WARN));
+                            if let Some(c) = diagnostics {
+                                let [left, right] = c.high_edges;
+                                if left || right {
+                                    let at = match (left, right) {
+                                        (true, true) => "both edges".to_owned(),
+                                        (true, false) => format!("{hi:.4} ppm"),
+                                        _ => format!("{lo:.4} ppm"),
+                                    };
+                                    items = items.push(sub(format!("Signal at {at}. Check for a clipped line or sloping baseline.")).color(WARN));
+                                }
+                                if c.baseline_sensitive {
+                                    let delta = if c.review.sign_changed() {
+                                        "Area changes sign".to_string()
+                                    } else if area == 0. {
+                                        "Zero area becomes nonzero".to_string()
+                                    } else {
+                                        format!(
+                                            "Area changes by {:.0}%",
+                                            100. * (c.review.above_line - area).abs() / area.abs()
+                                        )
+                                    };
+                                    items = items.push(
+                                        sub(format!("{delta} with the endpoint baseline."))
+                                            .color(WARN),
+                                    );
+                                }
                             }
                             items = items.push(check(
                                 "Compare endpoint baseline",
@@ -560,9 +590,6 @@ impl Workspace {
                                     "Above line · a.u. × ppm",
                                     format!("{:.4e}", v.above_line),
                                 ));
-                                if v.sign_changed() {
-                                    items = items.push(sub("The area changes sign. Check both edges before using this range.").color(WARN));
-                                }
                                 items = items.push(sub("The brown line joins the endpoints. Peaks or noise there bias this estimate. Calibration uses the original area."));
                             }
                             if d.picks.below_cutoff([lo, hi]) {
@@ -727,6 +754,12 @@ impl Workspace {
                             || !line && group.is_some_and(|g| d.picks.below_cutoff(g.interval_ppm))
                         {
                             items = items.push(sub("Below auto cutoff. Check noise and nearby tails before trusting this area.").color(WARN));
+                        }
+                        if let Some(issue) = group.and_then(|g| d.signal_issue(g)) {
+                            items = items.push(
+                                sub(format!("{issue}. Review the limits in Integrals."))
+                                    .color(WARN),
+                            );
                         }
                         if line && let Some(g) = group {
                             items = items.push(pair(

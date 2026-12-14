@@ -1,7 +1,7 @@
 //! Raw integrals stay additive. Chord comparisons are signed, local diagnostics.
 use renmr::{
     Axis, C, Dataset,
-    process::{integral_review, integrate, signal_at_cut},
+    process::{integral_diagnostics, integral_review, integrate, signal_at_cut},
 };
 
 fn trace(f: impl Fn(f64) -> f64) -> Dataset {
@@ -66,4 +66,43 @@ fn a_weaker_neighbor_still_matters_when_the_edge_cuts_its_peak() {
     assert!(!signal_at_cut(&sample, 0., 0.5, 1., 0.005));
     assert!(!signal_at_cut(&sample, 0.72, 0.72, 1., 0.005));
     assert!(!signal_at_cut(&sample, 0., 1.001, 1., 0.005));
+}
+
+#[test]
+fn flank_is_high_from_either_side_but_valley_is_clear() {
+    for sign in [-1., 1.] {
+        let sample = trace(|x| {
+            let line = |p: f64| (1. - 10. * (x - p).abs()).max(0.);
+            sign * (line(0.39) + line(0.61))
+        });
+        let cut = 0.477; // 13% of maximum at a fractional sample
+        assert!(signal_at_cut(&sample, 0., cut, 1., 0.01));
+        assert!(!signal_at_cut(&sample, 0., 0.5, 1., 0.01));
+        for (a, b, expected) in [
+            (0., cut, [true, false]),
+            (1., cut, [false, true]),
+            (0.5, 1., [false, false]),
+        ] {
+            let check = integral_diagnostics(&sample, a, b, 0.01).unwrap();
+            assert_eq!(check.high_edges, expected);
+            assert_eq!(check.review.area, integrate(&sample, a, b));
+        }
+    }
+}
+
+#[test]
+fn endpoint_sensitivity_is_distinct_from_high_edges_and_random_sign_changes() {
+    for sign in [-1., 1.] {
+        let sample = trace(|x| 0.03 + sign * (1. - 10. * (x - 0.5).abs()).max(0.));
+        let check = integral_diagnostics(&sample, 0., 1., 0.005).unwrap();
+        assert!(check.baseline_sensitive);
+        assert!(!check.review.sign_changed());
+        assert_eq!(check.high_edges, [false; 2]);
+    }
+    let sample = trace(|x| 0.001 + 0.003 * (std::f64::consts::TAU * x).cos());
+    for (noise, sensitive) in [(0.001, false), (0.0001, true)] {
+        let check = integral_diagnostics(&sample, 1., 0., noise).unwrap();
+        assert!(check.review.sign_changed());
+        assert_eq!(check.baseline_sensitive, sensitive);
+    }
 }

@@ -47,6 +47,9 @@ pub struct Document {
     pub(crate) integral_basis: AreaBasis,
     pub region_reference: usize,
     pub regions: Vec<(f64, f64, f64)>,
+    pub(crate) region_checks: Vec<Option<process::IntegralDiagnostics>>,
+    // Signal and custom integral boundaries can diverge. Keep their checks separate.
+    pub(crate) signal_checks: Vec<Option<process::IntegralDiagnostics>>,
     pub view: plot::View,
     pub analysis: Option<Arc<Analysis>>,
     pub include: bool,
@@ -90,6 +93,8 @@ impl Document {
             integral_basis: AreaBasis::Ratio,
             region_reference: 0,
             regions: vec![],
+            region_checks: vec![],
+            signal_checks: vec![],
             view: Default::default(),
             analysis: None,
             include: false,
@@ -371,7 +376,8 @@ impl Document {
             return None;
         }
         let g = self.area_group()?;
-        if g.additional_lines > 0
+        if self.signal_issue(g).is_some()
+            || g.additional_lines > 0
             || self.picks.below_cutoff(g.interval_ppm)
             || g.label == "m"
             || self.origin(g.ppm) != "Unexplained"
@@ -2501,7 +2507,10 @@ impl Workspace {
                 self.hide_residual = !self.hide_residual;
                 self.cache.clear()
             }
-            Msg::CompareIntegral => self.compare_integral = !self.compare_integral,
+            Msg::CompareIntegral => {
+                self.compare_integral = !self.compare_integral;
+                self.cache.clear();
+            }
             Msg::BeforeBaseline | Msg::RemovedBaseline => {
                 let view = if matches!(msg, Msg::BeforeBaseline) {
                     CorrectionView::BeforeBaseline

@@ -99,7 +99,10 @@ mod phase;
 mod ringing;
 pub use ringing::{RingingCheck, check_ringing};
 mod integral;
-pub use integral::{IntegralReview, integral_review, integrate, signal_at_cut};
+pub use integral::{
+    IntegralDiagnostics, IntegralReview, integral_diagnostics, integral_review, integrate,
+    signal_at_cut,
+};
 mod picking;
 pub use picking::{PeakDetection, auto_peaks, detect_peaks, peaks_in_range};
 mod plane;

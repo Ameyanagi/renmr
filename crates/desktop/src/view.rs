@@ -617,6 +617,8 @@ impl Workspace {
                     &[]
                 },
                 integral_scale: d.integral_scale(),
+                checks: &d.region_checks,
+                compare_integral: self.compare_integral,
                 selected: self.focus(),
                 pivot: phase_mode.then_some(self.phase_pivot.unwrap_or(s.axes[0].center_ppm)),
                 phase_angles: if phase_mode {
