@@ -59,7 +59,7 @@ Open **Process** and look for the **A inside a circular arrow**. Blue means you 
 | Automatic TMS reference | Clear the direct offset and run the TMS check for eligible ¹H data in CDCl₃. |
 | Shift offset | Clear only the indicated axis offset. The TMS setting stays as selected. |
 
-The Auto controls in the results table act immediately. They restore the 2% cross-peak threshold or return a manually selected integral reference to automatic selection at 1 H.
+The Auto controls in the results table act immediately. They restore the 2% cross-peak threshold or return signal integrals to area ratios with an automatically chosen reference. An automatic area of 1.00 has no assigned proton count.
 
 ## Repair the phase
 

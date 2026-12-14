@@ -118,7 +118,14 @@ ReNMR removes a straight local baseline from a ±5 Hz copy of the parent and sca
 
 ## Integrate and refine
 
-Under **Signals**, set the target icon on an isolated signal and choose its proton count. Check that overlap or solvent does not bias this reference. For manual regions, press **I** and drag across each group. Set the count in **Integrals**. Relative areas depend on acquisition, phase and baseline.
+Imported ¹H spectra start with **Area ratio**. An area of 1.00 is the current reference. For a signal with integrated area A and a reference with area R and known count n, **Relative H** is n × A/R. The built-in teaching example declares its own reference.
+
+1. Under **Signals**, click the target on an isolated line group and choose a count. Selecting **1 H** explicitly matters. The count buttons include 6 H and 9 H. Use − or + for other counts. **Auto** returns to ratios.
+2. After fitting, compare **Relative H** with **Model H**. A split site's counts add within a single window. A difference above 15% gets an asterisk. The **Matched** total uses only windows with supported model sites and omits suspected references and solvents. Unmodeled lines inside those windows can still bias the sum.
+3. **Use model count** is optional. It sets the reference from a single supported site in a clean window of a whole-trace fit. The suggestion requires a local residual at most 15%, at least 80% site support and clear structure checks. Accept it only if you recognize the group. The report records this choice. The resulting scale depends on the proposed structure and cannot independently confirm it.
+4. For manual regions, press **I** and drag across each group. Set the count in **Integrals**. Relaxation, overlap, phase and baseline can bias areas. Verify that the acquisition supports quantitative use.
+
+For a check with known areas, run `python3 scripts/sample-areas.py target/area-demo`. Open `ethyl-acetate.dx`, paste `CCOC(=O)C`, and choose **Fit & assign**. Set the 1.255 ppm triplet to 3 H. Expect about 2, 3 and 3 H in descending ppm order. Repeat with `biased-singlet.dx`. The synthetic singlet has only 1.8 H of intensity. Calibrating the triplet should expose this difference.
 
 If one chemical shift is reliable, lock it under **Assignments** after the first fit. Change one parameter or assumption at a time under **Simulation**, then choose **Fit spectrum**. The last fitted trace remains visible while edits are pending. **Restore previous fit** recovers the preceding result when offered. Export each trial separately to keep a record.
 

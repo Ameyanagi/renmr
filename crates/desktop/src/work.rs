@@ -34,7 +34,9 @@ pub struct Document {
     pub cross: Vec<process::Peak2D>,
     pub secondary_start: usize,
     pub pick_percent: u8,
+    // A unit area ratio and a known 1 H reference have different meanings.
     pub area_units: usize,
+    pub(crate) area_basis: AreaBasis,
     pub area_reference: Option<f64>,
     pub integral_units: usize,
     pub regions: Vec<(f64, f64, f64)>,
@@ -73,6 +75,7 @@ impl Document {
             secondary_start: 0,
             pick_percent: 2,
             area_units: 1,
+            area_basis: AreaBasis::Ratio,
             area_reference: None,
             integral_units: 1,
             regions: vec![],
@@ -132,6 +135,21 @@ impl Document {
 pub enum FragmentStatus {
     Tentative,
     Ambiguous,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AreaBasis {
+    Ratio,
+    Manual,
+    Example,
+    Model,
+}
+
+pub(crate) struct AreaReading {
+    pub value: Option<f64>,
+    pub model_h: Option<usize>,
+    pub discrepancy: bool,
+    pub origin: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -287,6 +305,94 @@ impl Document {
             }
         }
         (count > 0).then_some(count)
+    }
+    fn reset_area(&mut self) {
+        self.area_units = 1;
+        self.area_basis = AreaBasis::Ratio;
+        self.area_reference = None;
+    }
+    pub fn area_calibrated(&self) -> bool {
+        self.area_basis != AreaBasis::Ratio
+    }
+
+    // A model can suggest the count of one isolated, well reproduced signal.
+    // Never infer a calibration from a partial fragment or pooled sites.
+    pub(crate) fn suggested_count(&self) -> Option<usize> {
+        let a = self.analysis.as_ref()?;
+        if self.area_calibrated()
+            || a.local_error.is_some()
+            || a.conflict()
+            || a.checks.is_err()
+            || a.unresolved_protons()
+            || self.mixture.is_some()
+        {
+            return None;
+        }
+        let g = self.area_group()?;
+        if g.additional_lines > 0
+            || g.label == "m"
+            || self.origin(g.ppm) != "Unexplained"
+            || self.local_error(g.ppm)? > 0.15
+        {
+            return None;
+        }
+        let [lo, hi] = g.interval_ppm;
+        let mut hits = a
+            .fit
+            .system
+            .spins
+            .iter()
+            .zip(&a.fit.support)
+            .filter(|(site, _)| (lo..=hi).contains(&site.ppm));
+        let (site, support) = hits.next()?;
+        (*support >= 0.8 && hits.next().is_none()).then_some(site.count)
+    }
+
+    pub(crate) fn matched_h(&self) -> Option<(f64, usize)> {
+        if !self.area_calibrated() {
+            return None;
+        }
+        let reference = self.area_group()?;
+        let mut windows = 0;
+        let mut total = 0.;
+        let mut count = 0;
+        for g in &self.groups {
+            if let Some(n) = self.model_h(g)
+                && self.origin(g.ppm) == "Unexplained"
+            {
+                windows += 1;
+                count += n;
+                total += g.area;
+            }
+        }
+        (windows > 1).then_some((total * self.area_units as f64 / reference.area, count))
+    }
+    pub(crate) fn area_label(&self) -> &'static str {
+        if self.area_calibrated() {
+            "Relative H"
+        } else {
+            "Area ratio"
+        }
+    }
+    pub(crate) fn area_reading(
+        &self,
+        group: &spin::Multiplet,
+        reference: Option<&spin::Multiplet>,
+    ) -> AreaReading {
+        let value = reference.map(|g| group.area * self.area_units as f64 / g.area);
+        let model_h = self.model_h(group);
+        let origin = self.origin(group.ppm);
+        let discrepancy = self.area_calibrated()
+            && origin == "Unexplained"
+            && value
+                .zip(model_h)
+                .is_some_and(|(v, n)| (v - n as f64).abs() > 0.15 * n as f64);
+        AreaReading {
+            value,
+            model_h,
+            discrepancy,
+            origin,
+        }
     }
     pub fn area_group(&self) -> Option<&spin::Multiplet> {
         if let Some(p) = self.area_reference {
@@ -595,6 +701,9 @@ pub enum Msg {
     RipplePage(usize),
     KeepRipple(usize),
     AreaUnits(usize),
+    AutoArea,
+    UseModelCount,
+    ReviewArea(f64),
     Normalize(f64),
     Follow(usize, f64, Option<f64>),
     Acquisition,
@@ -826,6 +935,7 @@ fn example_set() -> Result<Vec<Document>> {
         .find(|g| (g.ppm - 2.28).abs() < 0.01 && g.label == "s")
         .map(|g| g.ppm);
     h.area_units = 3;
+    h.area_basis = AreaBasis::Example;
     h.name = "Ethyl acetoacetate/¹H".into();
     let carbon = renmr::read(&[
         (
@@ -1902,19 +2012,67 @@ impl Workspace {
                 }
                 return self.reveal_row();
             }
+            Msg::ReviewArea(ppm) => {
+                let _ = self.update(Msg::Sheet(Sheet::Signals));
+                let _ = self.update(Msg::Plot(plot::Action::Select(ppm)));
+                return self.reveal_row();
+            }
             Msg::Normalize(p) => {
+                let Some(d) = self.docs.get(self.active) else {
+                    return Task::none();
+                };
+                if d.area_reference == Some(p) {
+                    return self.update(Msg::AutoArea);
+                }
+                if !d.groups.iter().any(|g| g.ppm == p && g.area > 0.) {
+                    return Task::none();
+                }
                 self.checkpoint();
                 let d = &mut self.docs[self.active];
-                if d.area_reference == Some(p) {
-                    d.area_reference = None;
-                } else {
-                    d.area_reference = Some(p);
-                }
-                d.area_units = 1;
+                d.reset_area();
+                d.area_reference = Some(p);
             }
-            Msg::AreaUnits(n) => {
+            Msg::AutoArea => {
+                if self
+                    .docs
+                    .get(self.active)
+                    .is_some_and(|d| d.area_reference.is_some() || d.area_calibrated())
+                {
+                    self.checkpoint();
+                    self.docs[self.active].reset_area();
+                }
+            }
+            msg @ (Msg::AreaUnits(_) | Msg::UseModelCount) => {
+                let Some(d) = self.docs.get(self.active) else {
+                    return Task::none();
+                };
+                let n = if let Msg::AreaUnits(n) = msg {
+                    n
+                } else if let Some(n) = d.suggested_count() {
+                    n
+                } else {
+                    return Task::none();
+                };
+                if n == 0 || (d.area_calibrated() && d.area_units == n) {
+                    return Task::none();
+                }
+                let Some(ppm) = d.area_group().map(|g| g.ppm) else {
+                    return Task::none();
+                };
                 self.checkpoint();
-                self.docs[self.active].area_units = n;
+                let d = &mut self.docs[self.active];
+                d.area_reference = Some(ppm);
+                d.area_units = n;
+                d.area_basis = if matches!(msg, Msg::UseModelCount) {
+                    self.sheet = Sheet::Signals;
+                    self.sheet_hidden = false;
+                    self.status = format!(
+                        "Using the proposed {n} H at {ppm:.3} ppm · verify this reference independently"
+                    );
+                    AreaBasis::Model
+                } else {
+                    AreaBasis::Manual
+                };
             }
             Msg::ZeroFill(n) => {
                 let d = &self.docs[self.active];
@@ -2889,9 +3047,12 @@ impl Workspace {
                             d.history.push(old.settings.clone())
                         }
                         d.include = old.include;
-                        d.area_units = old.area_units;
+                        d.reset_area();
                         let mut normalization = "";
-                        if let Some(p) = old.area_reference {
+                        // The demo also has a known count on its initial automatic pick.
+                        if (old.area_reference.is_some() || old.area_calibrated())
+                            && let Some(p) = old.area_group().map(|g| g.ppm)
+                        {
                             let axis = &d.spectrum.axes[0];
                             let tolerance = (1. / axis.frequency_mhz).max(1.5 * axis.step_ppm());
                             let mut near = d
@@ -2902,10 +3063,11 @@ impl Workspace {
                                 && near.next().is_none()
                             {
                                 d.area_reference = Some(g.ppm);
+                                d.area_units = old.area_units;
+                                d.area_basis = old.area_basis;
                             } else {
-                                d.area_units = 1;
                                 normalization =
-                                    " · integration reference lost, reset to automatic 1 H";
+                                    " · integration reference lost, reset to area ratios";
                             }
                         }
                         if old.pick_percent != d.pick_percent {
@@ -3342,6 +3504,39 @@ mod tests {
     }
 
     #[test]
+    fn imported_areas_need_explicit_calibration_and_a_valid_reference() {
+        let mut w = imported(0.);
+        assert!(!w.docs[0].area_calibrated());
+        let p = w.docs[0].area_group().unwrap().ppm;
+        let _ = w.update(Msg::AreaUnits(6));
+        assert_eq!(w.docs[0].area_reference, Some(p));
+        let mut changed = w.docs[0].clone();
+        changed.groups.retain(|g| g.ppm != p);
+        let _ = w.update(Msg::Finished(
+            w.job,
+            Ok(Work::Process(Box::new(changed), false)),
+        ));
+        let d = &w.docs[0];
+        assert_ne!(d.area_group().unwrap().ppm, p);
+        assert!(d.area_reference.is_none());
+        assert!(!d.area_calibrated());
+        assert_eq!(d.area_units, 1);
+        assert!(w.status.contains("reference lost"));
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[0].area_reference, Some(p));
+        assert_eq!(w.docs[0].area_units, 6);
+        assert!(w.docs[0].area_calibrated());
+        let _ = w.update(Msg::AutoArea);
+        for group in &mut w.docs[0].groups {
+            group.area = 0.;
+        }
+        let _ = w.update(Msg::Normalize(p));
+        let _ = w.update(Msg::AreaUnits(2));
+        assert!(w.docs[0].area_reference.is_none());
+        assert!(!w.docs[0].area_calibrated());
+    }
+
+    #[test]
     fn correcting_a_trace_keeps_the_normalization_target_and_undo_restores_the_fit() {
         let mut w = Workspace::default();
         let _ = w.update(Msg::Demo);
@@ -3379,6 +3574,7 @@ mod tests {
         ));
         assert!(w.docs[0].mixture.is_none());
         assert_eq!(w.docs[0].area_units, 2);
+        assert!(w.docs[0].area_calibrated());
         assert!((w.docs[0].area_reference.unwrap() - p - 0.05).abs() < 0.001);
         let _ = w.update(Msg::Restore);
         assert!(w.docs[0].mixture.is_some());
@@ -3390,6 +3586,8 @@ mod tests {
             Ok(Work::Process(Box::new(new), false)),
         ));
         assert_eq!(w.docs[0].area_units, 1);
+        assert!(w.docs[0].area_reference.is_none());
+        assert!(!w.docs[0].area_calibrated());
         assert!(w.status.contains("reference lost"));
     }
 

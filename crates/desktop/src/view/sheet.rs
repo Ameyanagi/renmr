@@ -1,6 +1,10 @@
 use super::*;
 use iced::widget::column;
 
+pub(super) fn table_height(height: f32) -> f32 {
+    (height * 0.32).clamp(172., 272.)
+}
+
 fn shift(p: f64) -> String {
     format!("{:.3}", if p.abs() < 0.0005 { 0. } else { p })
 }
@@ -175,72 +179,34 @@ impl Workspace {
                 }));
             }
         } else if !self.sheet_hidden && w > if fitted.is_some() { 880. } else { 780. } {
-            if self.sheet == Signals
-                && let Some(g) = d.area_group()
-            {
-                tabs = tabs
-                    .push(hint(
-                        sub(format!(
-                            "{} · {} ppm =",
-                            if d.area_reference.is_none() {
-                                "Auto ref"
-                            } else {
-                                "Ref"
-                            },
-                            shift(g.ppm)
-                        )),
-                        "Set the H count here. Use a target in the table to choose another signal.",
-                    ))
-                    .push(tool(
-                        Icon::Minus,
-                        "",
-                        Msg::AreaUnits(d.area_units.saturating_sub(1).max(1)),
-                        false,
-                    ))
-                    .push(num(format!("{} H", d.area_units)))
-                    .push(tool(
-                        Icon::Plus,
-                        "",
-                        Msg::AreaUnits(d.area_units + 1),
-                        false,
-                    ));
-                if let Some(ppm) = d.area_reference {
-                    tabs = tabs.push(auto_icon(
-                        Msg::Normalize(ppm),
-                        false,
-                        "Auto · choose the integral reference again and set it to 1 H",
-                    ));
+            tabs = tabs.push(sub(match self.sheet {
+                Signals | Peaks => {
+                    if d.peaks.len() < d.picks.total {
+                        format!(
+                            "{} of {} lines · strongest retained",
+                            d.peaks.len(),
+                            d.picks.total
+                        )
+                    } else {
+                        format!(
+                            "{} {} · ≥6σ and ≥0.1%",
+                            d.peaks.len(),
+                            if d.peaks.len() == 1 { "line" } else { "lines" }
+                        )
+                    }
                 }
-            } else {
-                tabs = tabs.push(sub(match self.sheet {
-                    Signals | Peaks => {
-                        if d.peaks.len() < d.picks.total {
-                            format!(
-                                "{} of {} lines · strongest retained",
-                                d.peaks.len(),
-                                d.picks.total
-                            )
-                        } else {
-                            format!(
-                                "{} {} · ≥6σ and ≥0.1%",
-                                d.peaks.len(),
-                                if d.peaks.len() == 1 { "line" } else { "lines" }
-                            )
-                        }
-                    }
-                    Ripples => "Possible truncation · trace unchanged".into(),
-                    Assignments if fitted.is_some() => "Local residual · ±20 Hz".into(),
-                    Assignments => "Select a site to locate its prediction".into(),
-                    Residual => "Height relative to measured maximum".into(),
-                    Simulation if self.simulation.model.is_some() => {
-                        "Pending model · last fit still shown".into()
-                    }
-                    Simulation if fitted.is_some() => "Quantum fit · last result".into(),
-                    Simulation if model.is_some() => "Quantum fit · starting estimates".into(),
-                    Simulation => String::new(),
-                    Integrals => "Relative to region 1".into(),
-                }));
-            }
+                Ripples => "Possible truncation · trace unchanged".into(),
+                Assignments if fitted.is_some() => "Local residual · ±20 Hz".into(),
+                Assignments => "Select a site to locate its prediction".into(),
+                Residual => "Height relative to measured maximum".into(),
+                Simulation if self.simulation.model.is_some() => {
+                    "Pending model · last fit still shown".into()
+                }
+                Simulation if fitted.is_some() => "Quantum fit · last result".into(),
+                Simulation if model.is_some() => "Quantum fit · starting estimates".into(),
+                Simulation => String::new(),
+                Integrals => "Relative to region 1".into(),
+            }));
         }
         tabs = tabs.push(hint(
             tool(
@@ -259,7 +225,7 @@ impl Workspace {
         if self.sheet_hidden {
             return sheet.into();
         }
-        let sheet_height = (height * 0.29).clamp(166., 248.);
+        let sheet_height = table_height(height);
         let mut rows: Vec<El> = Vec::new();
         let mut head: Vec<&str>;
         let mut waveform = one;
@@ -497,66 +463,104 @@ impl Workspace {
                 }
                 Signals if !d.groups.is_empty() => {
                     right_from = 1;
-                    if let Some(g) = d.area_group().filter(|g| g.additional_lines > 0) {
-                        let flag = if fitted.is_some() {
-                            "   * Over 15% from model H."
-                        } else {
-                            ""
-                        };
-                        sheet=sheet.push(container(txt(format!("Reference at {:.3} ppm includes {} extra line(s). Check overlap or choose another target.{flag}",g.ppm,g.additional_lines),12.,WARN)).padding([4,20]));
-                    } else if fitted.is_some() {
-                        sheet=sheet.push(container(sub("* Over 15% from model H in this window. Split sites add together. A dash means no reliable comparison.")).padding([4,20]));
+                    let reference = d.area_group();
+                    if let Some(g) = reference {
+                        let automatic = d.area_reference.is_none() && !d.area_calibrated();
+                        let mut controls = row![
+                            hint(
+                                sub(format!("{} · {} ppm", if automatic { "Auto ref" } else if d.area_basis == AreaBasis::Model { "Model ref" } else { "Ref" }, shift(g.ppm))).width(155),
+                                "Set a known H count for this signal. Use a target in the table to choose another signal.",
+                            )
+                        ].align_y(Center).spacing(4).padding([1, 16]);
+                        for n in [1, 2, 3, 4, 6, 9] {
+                            let selected = d.area_calibrated() && d.area_units == n;
+                            controls = controls.push(
+                                button(txt(format!("{n} H"), 13., BLUE).font(MED))
+                                    .padding([5, 7])
+                                    .style(flat(selected))
+                                    .on_press(Msg::AreaUnits(n)),
+                            );
+                        }
+                        if d.area_calibrated() {
+                            controls = controls
+                                .push(tool(
+                                    Icon::Minus,
+                                    "",
+                                    Msg::AreaUnits(d.area_units.saturating_sub(1)),
+                                    false,
+                                ))
+                                .push(num(format!("{} H", d.area_units)))
+                                .push(tool(
+                                    Icon::Plus,
+                                    "",
+                                    Msg::AreaUnits(d.area_units.saturating_add(1)),
+                                    false,
+                                ));
+                        }
+                        controls = controls.push(auto_icon(
+                            Msg::AutoArea,
+                            automatic,
+                            "Auto · choose a reference automatically and return to area ratios",
+                        ));
+                        if w > 795. {
+                            controls = controls.push(gap());
+                            if let Some((value, count)) = d.matched_h() {
+                                controls = controls.push(hint(sub(format!("Matched · {value:.2} / {count} H")),
+                                    "Sum over windows with supported model sites. It includes the reference when matched. An asterisk marks a difference above 15%."));
+                            } else if let Some(n) = d.suggested_count() {
+                                controls = controls.push(ghost(
+                                    format!("Use model count · {n} H"),
+                                    Msg::UseModelCount,
+                                ));
+                            } else if !d.area_calibrated() {
+                                controls =
+                                    controls.push(sub("Set a known H count for this signal"));
+                            }
+                        }
+                        sheet = sheet.push(controls);
+                        if g.additional_lines > 0 {
+                            sheet=sheet.push(container(txt(format!("Reference at {:.3} ppm includes {} extra line(s). Check overlap or choose another target.",g.ppm,g.additional_lines),12.,WARN)).padding([4,20]));
+                        }
                     }
-                    head = vec![
-                        "Pattern",
-                        "Center (ppm)",
-                        "J (Hz)",
-                        if fitted.is_some() {
-                            "Relative H / model"
-                        } else {
-                            "Relative H"
-                        },
-                    ];
-                    let reference = d.area_group().map(|g| g.area);
+                    waveform = w > 600.;
+                    head = vec!["Pattern", "Center (ppm)", "J (Hz)", d.area_label()];
+                    if fitted.is_some() {
+                        head.push("Model H");
+                    }
                     for g in &d.groups {
                         let p = g.ppm;
-                        let note = match d.origin(p) {
+                        let reading = d.area_reading(g, reference);
+                        let note = match reading.origin {
                             "Unexplained" => inspector::pattern(&g.label),
                             s => s,
                         };
-                        record(
-                            p,
-                            None,
-                            row![
-                                mini(d, p, false),
-                                label(note),
-                                cell(shift(p)),
-                                cell(g.j_hz.map_or_else(|| "–".into(), |j| format!("{j:.2}"))),
-                                cell(reference.map_or_else(
-                                    || "–".into(),
-                                    |area| {
-                                        let value = g.area * d.area_units as f64 / area;
-                                        if let Some(n) = d.model_h(g) {
-                                            format!(
-                                                "{value:.2} / {n}{}",
-                                                if (value - n as f64).abs() > 0.15 * n as f64 {
-                                                    " *"
-                                                } else {
-                                                    ""
-                                                }
-                                            )
-                                        } else {
-                                            if fitted.is_some() {
-                                                format!("{value:.2} / —")
-                                            } else {
-                                                format!("{value:.2}")
-                                            }
-                                        }
-                                    }
-                                ))
-                            ],
-                            None,
-                        )
+                        let mut content = row![];
+                        if waveform {
+                            content = content.push(mini(d, p, false));
+                        }
+                        content = content
+                            .push(label(note))
+                            .push(cell(shift(p)))
+                            .push(cell(
+                                g.j_hz.map_or_else(|| "–".into(), |j| format!("{j:.2}")),
+                            ))
+                            .push(cell(
+                                reading
+                                    .value
+                                    .map_or_else(|| "—".into(), |v| format!("{v:.2}")),
+                            ));
+                        if fitted.is_some() {
+                            let count = reading
+                                .model_h
+                                .map_or_else(|| "—".into(), |n| n.to_string());
+                            content = content.push(if reading.discrepancy {
+                                hint(num(format!("{count} *")).width(Fill).align_x(Right).color(WARN),
+                                    "Relative H differs from model H by over 15%. Check the reference, overlap or relaxation.")
+                            } else {
+                                cell(count)
+                            });
+                        }
+                        record(p, None, content, None);
                     }
                 }
                 Signals | Peaks if d.spectrum.axes[0].nucleus == "13C" => {

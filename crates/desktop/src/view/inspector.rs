@@ -309,36 +309,53 @@ impl Workspace {
                                 );
                             }
                             if let Some(g) = d.area_group() {
-                                let count = d
-                                    .groups
-                                    .iter()
-                                    .filter(|group| {
-                                        let Some(n) = d.model_h(group) else {
-                                            return false;
-                                        };
-                                        let n = n as f64;
-                                        (group.area * d.area_units as f64 / g.area - n).abs()
-                                            > 0.15 * n
-                                    })
-                                    .count();
-                                if count > 0 {
-                                    let noun = if count == 1 {
-                                        "discrepancy"
-                                    } else {
-                                        "discrepancies"
-                                    };
-                                    items = items.push(
-                                        button(txt(
+                                if let Some(n) = d.suggested_count() {
+                                    items = items.push(hint(button(txt(format!("Use model count · {:.3} ppm = {n} H",g.ppm),13.,BLUE).font(MED)).style(flat(false)).on_press(Msg::UseModelCount).padding([3,0]),
+                                        "Use this proposed count only if you recognize the reference. This assumption will set the scale for all signal areas."));
+                                } else {
+                                    let mut issues = d
+                                        .groups
+                                        .iter()
+                                        .filter(|m| d.area_reading(m, Some(g)).discrepancy);
+                                    let (label, color, target) = if !d.area_calibrated() {
+                                        (
                                             format!(
-                                                "{count} H-count {noun} · check {:.3} ppm ref ›",
+                                                "Set H count for {:.3} ppm in Signals ›",
                                                 g.ppm
                                             ),
-                                            12.,
+                                            BLUE,
+                                            g.ppm,
+                                        )
+                                    } else if let Some(first) = issues.next() {
+                                        let count = 1 + issues.count();
+                                        let noun = if count == 1 {
+                                            "discrepancy"
+                                        } else {
+                                            "discrepancies"
+                                        };
+                                        (
+                                            format!(
+                                                "{count} H-count {noun} · inspect {:.3} ppm ›",
+                                                first.ppm
+                                            ),
                                             WARN,
-                                        ))
-                                        .on_press(Msg::Sheet(Sheet::Signals))
-                                        .style(flat(false))
-                                        .padding([1, 0]),
+                                            first.ppm,
+                                        )
+                                    } else {
+                                        (
+                                            format!(
+                                                "H reference · {:.3} ppm = {} H ›",
+                                                g.ppm, d.area_units
+                                            ),
+                                            BLUE,
+                                            g.ppm,
+                                        )
+                                    };
+                                    items = items.push(
+                                        button(txt(label, 12., color))
+                                            .on_press(Msg::ReviewArea(target))
+                                            .style(flat(false))
+                                            .padding([1, 0]),
                                     );
                                 }
                             }

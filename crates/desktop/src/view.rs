@@ -623,7 +623,7 @@ impl Workspace {
             let sheet_height = if self.sheet_hidden && !recording {
                 39.
             } else {
-                (size.height * 0.29).clamp(166., 248.)
+                sheet::table_height(size.height)
             };
             let shared = if s.axes.len() == 2 && !self.closed {
                 plot.clusters(Size::new(w - 1., size.height - 158. - sheet_height))

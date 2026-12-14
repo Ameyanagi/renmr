@@ -115,8 +115,7 @@ impl Workspace {
             && d.area_group()
                 .is_none_or(|x| x.interval_ppm != g.interval_ppm)
         {
-            d.area_reference = None;
-            d.area_units = 1;
+            d.reset_area();
             self.status.push_str(" · check the changed area reference");
         }
         self.selected = Some(r.peak.ppm);

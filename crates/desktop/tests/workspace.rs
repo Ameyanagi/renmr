@@ -75,17 +75,45 @@ fn undo_restores_normalization_and_regions() {
     let p = w.docs[0].groups[1].ppm;
     let _ = w.update(Msg::Normalize(p));
     assert_eq!(w.docs[0].area_group().unwrap().ppm, p);
+    assert!(!w.docs[0].area_calibrated());
     let _ = w.update(Msg::AreaUnits(2));
     let _ = w.update(Msg::Plot(plot::Action::Integrate(4.3, 4.1)));
     assert_eq!(w.sheet, Sheet::Integrals);
     let _ = w.update(Msg::Restore);
     assert!(w.docs[0].regions.is_empty());
     assert_eq!(w.docs[0].area_units, 2);
+    assert!(w.docs[0].area_calibrated());
     let _ = w.update(Msg::Restore);
     assert_eq!(w.docs[0].area_units, 1);
+    assert!(!w.docs[0].area_calibrated());
     let _ = w.update(Msg::Restore);
     assert_eq!(w.docs[0].area_units, 3);
+    assert!(w.docs[0].area_calibrated());
     assert!((w.docs[0].area_reference.unwrap() - 2.280).abs() < 0.01);
+}
+
+#[test]
+fn confirming_one_h_pins_the_automatic_signal_and_ignores_invalid_changes() {
+    let mut w = demo();
+    let _ = w.update(Msg::AutoArea);
+    let ppm = w.docs[0].area_group().unwrap().ppm;
+    assert_eq!(w.docs[0].area_units, 1);
+    assert_eq!(w.docs[0].area_reference, None);
+    assert!(!w.docs[0].area_calibrated());
+    let _ = w.update(Msg::AreaUnits(1));
+    assert_eq!(w.docs[0].area_reference, Some(ppm));
+    assert!(w.docs[0].area_calibrated());
+    let _ = w.update(Msg::AreaUnits(0));
+    let _ = w.update(Msg::Normalize(ppm + 100.));
+    let _ = w.update(Msg::AreaUnits(1));
+    assert_eq!(w.docs[0].area_units, 1);
+    assert_eq!(w.docs[0].area_reference, Some(ppm));
+    let _ = w.update(Msg::Restore);
+    assert_eq!(w.docs[0].area_reference, None);
+    assert!(!w.docs[0].area_calibrated());
+    let _ = w.update(Msg::Restore);
+    assert_eq!(w.docs[0].area_units, 3);
+    assert!(w.docs[0].area_calibrated());
 }
 
 #[test]

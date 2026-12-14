@@ -622,43 +622,57 @@ fn text_report(
     let groups = &d.groups;
     let reference = d.area_group();
     if let Some(g) = reference {
-        writeln!(
+        write!(
             out,
-            "\nRelative integration reference ({})   {:.5} ppm = {} H",
-            if d.area_reference.is_some() {
+            "\nRelative integration reference ({})   {:.5} ppm",
+            if d.area_basis == crate::work::AreaBasis::Model {
+                "count adopted from proposed model"
+            } else if d.area_basis == crate::work::AreaBasis::Example {
+                "example preset"
+            } else if d.area_reference.is_some() {
                 "selected"
             } else {
                 "automatic · favors large isolated groups"
             },
-            g.ppm,
-            d.area_units
+            g.ppm
         )
         .unwrap();
+        if d.area_calibrated() {
+            writeln!(out, " = {} H", d.area_units).unwrap();
+        } else {
+            out.push_str(" = 1.00 area ratio · H count not set\n");
+        }
+    }
+    if let Some((measured, model)) = d.matched_h() {
+        writeln!(out,"Matched windows only   {measured:.2} relative H / {model} model H · includes the reference if matched. Check overlap and relaxation.").unwrap();
     }
     if let Some(g) = reference.filter(|g| g.additional_lines > 0) {
-        writeln!(out,"Reference includes {} additional picked line(s) outside the main pattern. Check for overlap before interpreting H counts.",g.additional_lines).unwrap();
+        writeln!(out,"Reference includes {} additional picked line(s) outside the main pattern. Check for overlap before interpreting areas.",g.additional_lines).unwrap();
     }
     if !groups.is_empty() {
-        out.push_str("\nObserved multiplets, first-order estimates\nModel H sums fitted site counts within each integration window, including split pairs. A dash means no reliable comparison.\nCenter (ppm)\tPattern\tJ (Hz)\tArea (intensity × ppm)\tRelative H\tModel H\tNote\n");
+        out.push_str("\nObserved multiplets, first-order estimates\nModel H sums fitted site counts within each integration window, including split pairs. A dash means no reliable comparison.\n");
+        writeln!(
+            out,
+            "Center (ppm)\tPattern\tJ (Hz)\tArea (intensity × ppm)\t{}\tModel H\tNote",
+            d.area_label()
+        )
+        .unwrap();
         for m in groups {
             let j = m.j_hz.map_or_else(|| "—".into(), |v| format!("{v:.3}"));
-            let relative = reference
-                .filter(|g| g.area > 0.)
-                .map(|g| m.area * d.area_units as f64 / g.area);
-            let value = relative.map_or_else(|| "—".into(), |v| format!("{v:.2}"));
-            let model = d.model_h(m);
-            let note = match d.origin(m.ppm) {
-                "Unexplained"
-                    if relative
-                        .zip(model)
-                        .is_some_and(|(v, n)| (v - n as f64).abs() > 0.15 * n as f64) =>
-                {
+            let reading = d.area_reading(m, reference);
+            let value = reading
+                .value
+                .map_or_else(|| "—".into(), |v| format!("{v:.2}"));
+            let note = match reading.origin {
+                "Unexplained" if reading.discrepancy => {
                     "Differs by >15% from model H · check normalization, overlap or relaxation"
                 }
                 "Unexplained" => "—",
                 origin => origin,
             };
-            let count = model.map_or_else(|| "—".into(), |n| n.to_string());
+            let count = reading
+                .model_h
+                .map_or_else(|| "—".into(), |n| n.to_string());
             writeln!(
                 out,
                 "{:.5}\t{}\t{j}\t{:.8e}\t{value}\t{count}\t{note}",
@@ -1056,7 +1070,7 @@ mod tests {
         assert!(name.ends_with(".txt"));
         let center = d.area_group().unwrap().ppm;
         assert!((center - 2.280).abs() < 0.001);
-        assert!(report.contains(&format!("{center:.5} ppm = 3 H")));
+        assert!(report.contains(&format!("(example preset)   {center:.5} ppm = 3 H")));
         for label in [
             "Candidate comparison   2 examined",
             "Processing history",
@@ -1137,6 +1151,40 @@ mod tests {
         assert!(linked.contains("Linked experiments"));
         assert!(linked.contains("¹H residual 4.982"));
         assert!(!linked.contains(&carbon[3]));
+
+        // An automatic reference has unit area even when the fit predicts 3 H.
+        let _ = w.update(Msg::AutoArea);
+        let ratios = String::from_utf8(workspace_report(&w).1).unwrap();
+        assert!(ratios.contains("Area ratio\tModel H"));
+        assert!(ratios.contains("1.00\t3\t—"));
+        assert!(!ratios.contains("ppm = 1 H"));
+        assert!(!ratios.contains("Differs by >15%"));
+        // A count applied from a proposed fit has a traceable origin.
+        let g = w.docs[0].group(2.28).unwrap().ppm;
+        let _ = w.update(Msg::Normalize(g));
+        assert_eq!(w.docs[0].suggested_count(), Some(3));
+        let _ = w.update(Msg::UseModelCount);
+        let model = String::from_utf8(workspace_report(&w).1).unwrap();
+        assert!(model.contains("count adopted from proposed model"));
+        assert!(model.contains("Matched windows only"));
+        assert!(model.contains("ppm = 3 H"));
+        assert!(w.docs[0].suggested_count().is_none());
+        let _ = w.update(Msg::Restore);
+        assert!(!w.docs[0].area_calibrated());
+        let _ = w.update(Msg::Restore);
+        assert_eq!(String::from_utf8(workspace_report(&w).1).unwrap(), ratios);
+        let _ = w.update(Msg::AreaUnits(1));
+        let calibrated = String::from_utf8(workspace_report(&w).1).unwrap();
+        assert!(calibrated.contains("Relative H\tModel H"));
+        assert!(calibrated.contains("ppm = 1 H"));
+        assert!(calibrated.contains("1.00\t3\tDiffers by >15%"));
+        let _ = w.update(Msg::AreaUnits(3));
+        let corrected = String::from_utf8(workspace_report(&w).1).unwrap();
+        assert!(corrected.contains("3.00\t3\t—"));
+        let selected = w.docs[0].area_group().unwrap().ppm;
+        let _ = w.update(Msg::Normalize(selected));
+        let reset = String::from_utf8(workspace_report(&w).1).unwrap();
+        assert_eq!(reset, ratios);
     }
 
     #[test]
@@ -1196,6 +1244,7 @@ mod tests {
             secondary_start: 0,
             pick_percent: 2,
             area_units: 1,
+            area_basis: crate::work::AreaBasis::Ratio,
             area_reference: None,
             integral_units: 1,
             regions: vec![],
