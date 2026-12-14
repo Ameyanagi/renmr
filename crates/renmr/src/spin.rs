@@ -7,6 +7,7 @@ use std::ops::Range;
 
 mod detect;
 mod fragment;
+pub mod heteronuclear;
 mod regions;
 mod splittings;
 pub use detect::{LocalReview, WeakTrial};

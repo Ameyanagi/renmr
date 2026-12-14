@@ -60,6 +60,7 @@ nav:
       - 2D and DEPT: signed.md
       - Reference and alignment: references.md
       - Fit and assign: fitting.md
+      - Phosphorus, fluorine and hydrides: heteronuclear.md
       - ReShiki integration: reshiki.md
   - Reference and methods:
       - Mixtures and validation: validation.md

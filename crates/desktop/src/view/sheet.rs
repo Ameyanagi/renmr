@@ -129,7 +129,14 @@ impl Workspace {
             if fitted.is_some() {
                 tab(Residual, "Residuals")
             }
-            tab(Simulation, "Simulation")
+            if d.coupling_channel() {
+                tab(Couplings, "Simulation")
+            } else {
+                if self.molecule.as_ref().is_some_and(|m| d.has_hydride(m)) {
+                    tab(Couplings, "Hydride")
+                }
+                tab(Simulation, "Simulation")
+            }
         }
         tabs = tabs.push(gap());
         if !one {
@@ -222,6 +229,7 @@ impl Workspace {
                     }
                     Simulation if fitted.is_some() => "Quantum fit · last result".into(),
                     Simulation if model.is_some() => "Quantum fit · starting estimates".into(),
+                    Couplings => "Single site · visible range".into(),
                     Simulation => String::new(),
                     Integrals if d.regions.is_empty() => {
                         "Drag across a signal to measure it".into()
@@ -551,6 +559,13 @@ impl Workspace {
                             .into(),
                         );
                     }
+                }
+                Couplings => {
+                    return sheet
+                        .push(self.coupled_view(d, w))
+                        .height(sheet_height)
+                        .width(Fill)
+                        .into();
                 }
                 Simulation => {
                     return sheet

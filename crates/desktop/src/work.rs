@@ -1,4 +1,6 @@
 mod corrections;
+mod coupled;
+pub use coupled::{Coupled, Splitting};
 mod measure;
 pub(crate) use measure::Picks;
 use plot::Tool;
@@ -27,6 +29,7 @@ pub struct Document {
     pub spectrum: Arc<Dataset>,
     pub settings: Options,
     pub difference: Option<String>,
+    pub coupled: Coupled,
     pub estimated_phase: Option<[f64; 2]>,
     pub review_broadening_hz: Option<f64>,
     pub history: Vec<Options>,
@@ -94,6 +97,7 @@ impl Document {
             spectrum,
             settings,
             difference: None,
+            coupled: Coupled::default(),
             estimated_phase: estimated.direct,
             review_broadening_hz: estimated.review_broadening_hz,
             history: Vec::new(),
@@ -750,6 +754,7 @@ pub enum Work {
     Load(Vec<Document>, Vec<String>),
     Process(Box<Document>, bool),
     Difference(Box<Document>),
+    Coupled(Arc<Splitting>),
     Fit(Arc<Analysis>),
     Search(Rankings),
     Mixture(Arc<spin::LibraryFit>, Arc<Vec<u8>>),
@@ -890,6 +895,9 @@ pub enum Msg {
     Include(usize),
     Candidate(String),
     FindFragment,
+    Partner(&'static str),
+    FitCoupled,
+    FittedWindow,
     Fit,
     FitNear,
     FitFull,
@@ -929,6 +937,7 @@ pub enum Sheet {
     Assignments,
     Residual,
     Simulation,
+    Couplings,
     Integrals,
 }
 
@@ -1243,7 +1252,16 @@ impl Workspace {
             if matches!(self.tool, Tool::Integrate | Tool::Pick | Tool::Split) {
                 self.tool = Tool::Zoom;
             }
-            self.sheet = Sheet::Signals;
+            self.sheet = if self.molecule.is_some()
+                && self
+                    .docs
+                    .get(self.active)
+                    .is_some_and(Document::coupling_channel)
+            {
+                Sheet::Couplings
+            } else {
+                Sheet::Signals
+            };
         }
         self.tab = Tab::Structure;
     }
@@ -1488,6 +1506,7 @@ impl Workspace {
         let mut cleared_count = false;
         for d in &mut self.docs {
             cleared_count |= d.replace_analysis(None);
+            d.coupled.result = None;
             d.parked = Default::default();
         }
         self.cache.clear();
@@ -1531,7 +1550,11 @@ impl Workspace {
         self.zooms.clear();
         self.last_zoom = None;
         self.overlay = None;
-        self.sheet = if self.docs[i].mixture.is_some()
+        self.sheet = if self.docs[i].coupled.result.is_some()
+            || (self.docs[i].coupling_channel() && self.molecule.is_some())
+        {
+            Sheet::Couplings
+        } else if self.docs[i].mixture.is_some()
             || self.simulation.model.is_some()
             || !self.simulation.edits.is_empty()
         {
@@ -1634,7 +1657,7 @@ impl Workspace {
                     .regions
                     .iter()
                     .position(|(a, b, _)| Some((a + b) * 0.5) == self.selected),
-                Sheet::Simulation => None,
+                Sheet::Simulation | Sheet::Couplings => None,
             }
         };
         let Some(row) = row else {
@@ -2970,7 +2993,36 @@ impl Workspace {
                     )?)))
                 });
             }
+            Msg::Partner(nucleus) => {
+                self.cancel();
+                self.checkpoint();
+                let coupled = &mut self.docs[self.active].coupled;
+                if let Some(i) = coupled.excluded.iter().position(|&n| n == nucleus) {
+                    coupled.excluded.remove(i);
+                } else {
+                    coupled.excluded.push(nucleus);
+                }
+                coupled.result = None;
+                self.status = "Coupling assumptions changed. Fit again or Undo.".into();
+                self.cache.clear();
+            }
+            Msg::FittedWindow => {
+                let d = &self.docs[self.active];
+                if let Some(result) = &d.coupled.result {
+                    let view = plot::View {
+                        x: result.x,
+                        ..Default::default()
+                    };
+                    self.change_view(view);
+                }
+            }
+            Msg::FitCoupled => return self.fit_splitting(),
             Msg::Fit | Msg::FitNear | Msg::FitFull => {
+                if matches!(msg, Msg::Fit)
+                    && (self.docs[self.active].coupling_channel() || self.sheet == Sheet::Couplings)
+                {
+                    return self.fit_splitting();
+                }
                 let automatic = matches!(msg, Msg::Fit)
                     && self.simulation.edits.is_empty()
                     && self.simulation.model.is_none();
@@ -3131,6 +3183,23 @@ impl Workspace {
                         }
                         self.status = e;
                     }
+                    Ok(Work::Coupled(result)) => {
+                        self.checkpoint();
+                        self.status = format!(
+                            "{} · conditional on the selected partners. Check phase and decoupling.",
+                            result.label()
+                        );
+                        self.docs[self.active].coupled.result = Some(result);
+                        self.sheet = Sheet::Couplings;
+                        self.sheet_hidden = false;
+                        self.tab = Tab::Structure;
+                        self.closed = false;
+                        self.phase_preview = None;
+                        self.hide_simulation = false;
+                        self.hide_residual = false;
+                        self.overlay = None;
+                        self.cache.clear();
+                    }
                     Ok(Work::Mixture(result, library)) => {
                         if self.docs[self.active].mixture.is_some() {
                             self.checkpoint();
@@ -3238,6 +3307,8 @@ impl Workspace {
                         }
                         d.include = old.include;
                         d.reset_area();
+                        // Partner decoupling is specific to the acquisition, not to phase or baseline.
+                        d.coupled.excluded = std::mem::take(&mut old.coupled.excluded);
                         let mut normalization = "";
                         // The demo also has a known count on its initial automatic pick.
                         if (old.area_reference.is_some() || old.area_calibrated())

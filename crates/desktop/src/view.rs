@@ -15,6 +15,7 @@ use iced::{
     },
 };
 mod advanced;
+mod coupled;
 mod inspector;
 mod recording;
 mod sheet;
@@ -390,13 +391,22 @@ impl Workspace {
             let part = mixture
                 .zip(self.component)
                 .filter(|_| preview.is_none() && !self.hide_simulation);
-            let traces = mixture
-                .map(|m| (&m.fit.simulated, &m.fit.residual))
-                .or_else(|| {
-                    d.analysis
-                        .as_ref()
-                        .map(|a| (&a.fit.simulated, &a.fit.residual))
-                });
+            let coupled = d
+                .coupled
+                .result
+                .as_ref()
+                .filter(|_| self.sheet == Sheet::Couplings);
+            let traces = if self.sheet == Sheet::Couplings {
+                coupled.and_then(|x| x.traces(d))
+            } else {
+                mixture
+                    .map(|m| (&m.fit.simulated, &m.fit.residual))
+                    .or_else(|| {
+                        d.analysis
+                            .as_ref()
+                            .map(|a| (&a.fit.simulated, &a.fit.residual))
+                    })
+            };
             // Reserve the legend while phasing so the first preview does not
             // move or recreate the canvas under an active drag.
             if phase_mode
@@ -428,7 +438,9 @@ impl Workspace {
                 if traces.is_some() && preview.is_none() {
                     layers = layers
                         .push(check(
-                            if mixture.is_some() {
+                            if coupled.is_some() {
+                                "Window fit"
+                            } else if mixture.is_some() {
                                 "Mixture fit"
                             } else {
                                 "Fitted trace"
@@ -592,6 +604,7 @@ impl Workspace {
                 assignments: d
                     .analysis
                     .iter()
+                    .filter(|_| self.sheet != Sheet::Couplings)
                     .filter(|_| mixture.is_none())
                     .flat_map(|a| {
                         a.fit

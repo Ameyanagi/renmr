@@ -395,9 +395,12 @@ fn smiles_atom(chars: &mut Chars<'_>, id: u64) -> Result<(Atom, bool)> {
     if matches!(
         (letter, chars.peek()),
         ('C', Some('l')) | ('B', Some('r')) | ('S', Some('i'))
-    ) || (bracket && letter == 'R' && chars.peek() == Some(&'u'))
+    ) || (bracket && !aromatic && chars.peek().is_some_and(char::is_ascii_lowercase))
     {
         element.push(chars.next().unwrap());
+    }
+    if !bracket && is_metal(&element) {
+        return Err(format!("Use brackets for metal [{element}]"));
     }
     let mut a = Atom {
         id,

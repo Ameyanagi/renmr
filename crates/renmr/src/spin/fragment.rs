@@ -675,7 +675,10 @@ pub fn assign_protons(
                 .iter()
                 .any(|j| j.a == i || j.b == i)
         });
-    let metal = molecule.atoms.iter().any(|a| a.element == "Ru");
+    let metal = molecule
+        .atoms
+        .iter()
+        .any(|a| crate::structure::is_metal(&a.element));
     if !eligible || !metal {
         let mut fit = super::fit_with_cancel(&prediction.system, ppm, measured, mhz, &cancelled)?;
         if !eligible

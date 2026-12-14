@@ -98,7 +98,7 @@ impl Molecule {
         for (i, atom) in self.atoms.iter().enumerate() {
             let mut ids = vec![atom.id];
             let count = if proton {
-                if matches!(atom.element.as_str(), "H" | "Ru") {
+                if atom.element == "H" || is_metal(&atom.element) {
                     continue;
                 }
                 ids.extend(graph[i].iter().filter_map(|&(j, _)| {
