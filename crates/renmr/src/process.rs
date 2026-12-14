@@ -98,6 +98,10 @@ fn rotate(data: &mut [C], offset: f64, slope: f64) {
 mod phase;
 mod ringing;
 pub use ringing::{RingingCheck, check_ringing};
+mod carbon_reference;
+pub use carbon_reference::{CarbonReference, CarbonReferenceTier, carbon_reference};
+mod proton_reference;
+pub use proton_reference::{ProtonReference, proton_reference};
 mod integral;
 pub use integral::{
     IntegralDiagnostics, IntegralReview, integral_diagnostics, integral_review, integrate,

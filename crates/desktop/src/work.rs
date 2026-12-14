@@ -17,6 +17,66 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+/// Evidence on the original axis. Retain it when the user applies this
+/// exact offset so the study can distinguish a choice from a live suggestion.
+#[derive(Debug, Clone)]
+pub(crate) struct ReferenceMarker {
+    pub standard: &'static str,
+    pub observed: f64,
+    pub target: f64,
+    pub evidence: String,
+    pub reason: &'static str,
+}
+
+impl ReferenceMarker {
+    fn detect(spectrum: &Dataset) -> Option<Self> {
+        let positions = |p: &[f64]| {
+            p.iter()
+                .map(|x| format!("{x:.4}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if let Some(m) = process::proton_reference(spectrum) {
+            let (expected, observed) = m.evidence_ppm.split_at(2);
+            let pattern = if m.standard == "DSS candidate" {
+                "Propyl groups"
+            } else {
+                "Si pair and solvent"
+            };
+            return Some(Self {
+                standard: m.standard,
+                observed: m.observed_ppm,
+                target: m.target_ppm,
+                evidence: format!(
+                    "{pattern} at {} ppm. ¹³C satellite tests at {} ppm.",
+                    positions(observed),
+                    positions(expected)
+                ),
+                reason: m.reason,
+            });
+        }
+        let m = process::carbon_reference(spectrum)?;
+        let evidence = match m.solvent_target_ppm {
+            Some(target) => {
+                let center = m.solvent_pattern_ppm[m.solvent_pattern_ppm.len() / 2];
+                format!(
+                    "Solvent pattern at {} ppm. Center to {target:.2} ppm would shift by {:+.4} ppm.",
+                    positions(&m.solvent_pattern_ppm),
+                    target - center
+                )
+            }
+            None => "One isolated line within 4 ppm of zero.".into(),
+        };
+        Some(Self {
+            standard: m.standard,
+            observed: m.observed_ppm,
+            target: m.target_ppm,
+            evidence,
+            reason: m.reason,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub name: String,
@@ -29,6 +89,7 @@ pub struct Document {
     pub(crate) quality: Option<process::Quality>,
     pub spectrum: Arc<Dataset>,
     pub settings: Options,
+    pub(crate) marker: Option<ReferenceMarker>,
     pub difference: Option<String>,
     pub estimated_phase: Option<[f64; 2]>,
     pub history: Vec<Options>,
@@ -72,6 +133,11 @@ impl Document {
         let (spectrum, estimated_phase) = process::process_with_phase(&raw, &settings)?;
         let spectrum = Arc::new(spectrum);
         let mut doc = Self {
+            marker: if settings.shift_ppm == 0. {
+                ReferenceMarker::detect(&spectrum)
+            } else {
+                None
+            },
             picks: Picks::new(&raw, &spectrum),
             groups: Vec::new(),
             name,
@@ -2153,13 +2219,19 @@ impl Workspace {
                         self.status = "Reference unchanged · analysis kept".into();
                         return Task::none();
                     }
+                    let marker = d
+                        .marker
+                        .as_ref()
+                        .filter(|m| opts.shift_ppm == 0. && m.observed == ppm && m.target == target)
+                        .cloned();
                     opts.shift_ppm += target - ppm;
                     let (name, raw) = (d.name.clone(), d.raw.clone());
                     return self.run("Referencing", move |_| {
-                        Ok(Work::Process(
-                            Box::new(Document::new(name, raw, opts)?),
-                            false,
-                        ))
+                        let mut next = Document::new(name, raw, opts)?;
+                        if marker.is_some() {
+                            next.marker = marker;
+                        }
+                        Ok(Work::Process(Box::new(next), false))
                     });
                 }
                 self.status = "Select a line and enter its reference in ppm".into()
@@ -3312,6 +3384,11 @@ impl Workspace {
                         } else {
                             None
                         };
+                        if d.settings.shift_ppm != 0.
+                            && d.settings.shift_ppm == old.settings.shift_ppm
+                        {
+                            d.marker = old.marker.clone();
+                        }
                         d.difference = old.difference.clone();
                         d.history = std::mem::take(&mut old.history);
                         if undo {
@@ -3819,6 +3896,43 @@ mod tests {
         let _ = w.update(Msg::Auto(ProcessStep::IndirectReference));
         assert_eq!(w.params[2], "0.03");
         assert_eq!(w.params[4], "0");
+    }
+
+    #[test]
+    fn stage_carbon_marker_without_moving_the_axis_or_overwriting_the_selected_offset() {
+        let mut w = Workspace {
+            docs: example_set().unwrap(),
+            ..Workspace::default()
+        };
+        w.select(1);
+        assert!(w.docs[0].marker.is_none());
+        assert!(w.docs[2].marker.is_none());
+        let d = &w.docs[1];
+        let m = d.marker.clone().unwrap();
+        assert_eq!(m.standard, "TMS candidate");
+        assert!((m.observed - 0.010).abs() < 0.002);
+        assert!(m.evidence.contains("77.16"));
+        let before = d.spectrum.clone();
+        let _ = w.update(Msg::Tab(Tab::Reference));
+        let _ = w.update(Msg::SolventReference(m.observed, m.target));
+        assert_eq!(w.selected, Some(m.observed));
+        assert_eq!(w.reference, "0");
+        assert!(Arc::ptr_eq(&before, &w.docs[1].spectrum));
+        let d = &w.docs[1];
+        let mut settings = d.settings.clone();
+        settings.shift_ppm = 0.22;
+        let changed = Document::new(d.name.clone(), d.raw.clone(), settings).unwrap();
+        assert!(changed.marker.is_none());
+        let _ = w.update(Msg::Finished(
+            w.job,
+            Ok(Work::Process(Box::new(changed), false)),
+        ));
+        assert!(
+            (w.docs[1].spectrum.axes[0].center_ppm - before.axes[0].center_ppm - 0.22).abs() < 1e-9
+        );
+        let _ = w.update(Msg::Restore);
+        assert!(w.docs[1].marker.is_some());
+        assert_eq!(w.docs[1].settings.shift_ppm, 0.);
     }
 
     #[test]
