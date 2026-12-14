@@ -1,5 +1,5 @@
 # Preserve original file bytes, including JCAMP and instrument line endings.
-bmse000944/** binary
+bmse*/** binary
 jeol/*.jdf binary
 varian/bmr27037/** binary
 zenodo-24366286/** binary
