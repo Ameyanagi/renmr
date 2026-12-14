@@ -54,12 +54,23 @@ fn main() -> Result<()> {
             })
         })
         .collect();
+    let magnitude_comparison = fit.methylene_alternative.map(|alt| {
+        let pairs: Vec<_> = fit
+            .system
+            .couplings
+            .iter()
+            .zip(alt.magnitude_hz)
+            .map(|(edge, value)| json!({"sites":[edge.a+1,edge.b+1], "alternative_abs_hz":value}))
+            .collect();
+        json!({"pairs":pairs,"max_spread_hz":alt.max_spread_hz,
+            "linewidth_hz":alt.linewidth_hz})
+    });
     let methylene = fit.methylene.map(|review| match review {
         spin::MethyleneReview::Unresolved => json!({"decision":"review_pooled"}),
         spin::MethyleneReview::Split {
             pooled_error, sensitive_to_singlet, local_residual, relative_signs, diagnostic_dispersion_deg
         } => json!({
-            "decision":"split", "diagnostic_dispersion_deg":diagnostic_dispersion_deg, "relative_sign_check":format!("{relative_signs:?}"), "assumed_j_signs":{"geminal":"negative","vicinal":"nonnegative"},
+            "decision":"split", "magnitude_comparison":magnitude_comparison, "diagnostic_dispersion_deg":diagnostic_dispersion_deg, "relative_sign_check":format!("{relative_signs:?}"), "assumed_j_signs":{"geminal":"negative","vicinal":"nonnegative"},
             "pooled_error":pooled_error, "sensitive_to_singlet":sensitive_to_singlet, "local_residual":local_residual
         }),
     });

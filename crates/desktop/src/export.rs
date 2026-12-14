@@ -993,6 +993,20 @@ fn text_report(
                 .unwrap();
             }
         }
+        if let Some(alt) = fit.methylene_alternative {
+            out.push_str("\nAlternative coupling magnitudes · review only\nFour opposite-vicinal-sign profiles agree. Values come from the best local profile. Current fit unchanged. Absolute signs unresolved.\nSites\tCurrent |J| (Hz)\tTrial |J| (Hz)\n");
+            for (edge, value) in fit.system.couplings.iter().zip(alt.magnitude_hz) {
+                writeln!(
+                    out,
+                    "{}–{}\t{:.3}\t{value:.3}",
+                    site(edge.a),
+                    site(edge.b),
+                    edge.hz.abs()
+                )
+                .unwrap();
+            }
+            writeln!(out, "Trial FWHM {:.3} Hz · largest within-pair magnitude range {:.3} Hz across four trials. This range measures sensitivity to the tested signs. Shared bias can remain.", alt.linewidth_hz,alt.max_spread_hz).unwrap();
+        }
         let residuals = d.residual_peaks();
         if !residuals.is_empty() {
             let max = s
