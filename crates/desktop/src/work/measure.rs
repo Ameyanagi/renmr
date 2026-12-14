@@ -17,9 +17,41 @@ pub(crate) struct Ripple {
     pub residual_fraction: f64,
 }
 
+/// A missing marker is evidence about the pick list, not proof of a resonance.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Omission {
+    pub peak: Peak,
+    pub count: usize,
+    pub capped: usize,
+}
+
+impl Omission {
+    pub fn note(self) -> String {
+        let mut text = if self.count == 1 {
+            format!("1 auto line omitted at {:.6} ppm", self.peak.ppm)
+        } else {
+            format!(
+                "{} auto lines omitted · strongest at {:.6} ppm",
+                self.count, self.peak.ppm
+            )
+        };
+        if self.capped > 0 {
+            text.push_str(&format!(
+                " · {} beyond the {MAX_LINES}-line limit",
+                self.capped
+            ));
+        }
+        text.push_str(" · measured intensity remains in the area");
+        text
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Picks {
     automatic: Arc<[Peak]>,
+    // Positive detections after ripple exclusion, sorted by ppm for range
+    // queries. The flag distinguishes overflow from an explicit deletion.
+    candidates: Arc<[(Peak, bool)]>,
     // Include both signs, possible ripples and detections beyond the UI limit.
     resolved: Arc<[usize]>,
     pub ripples: Arc<[Ripple]>,
@@ -58,11 +90,19 @@ impl Picks {
         let mut flags = matched.into_iter();
         detected.retain(|_| !flags.next().unwrap());
         let total = detected.len();
+        let mut candidates: Vec<_> = detected
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.height > 0.)
+            .map(|(i, &p)| (p, i >= MAX_LINES))
+            .collect();
+        candidates.sort_unstable_by(|a, b| b.0.ppm.total_cmp(&a.0.ppm));
         detected.truncate(MAX_LINES);
         let max = s.data.iter().map(|z| z.re.abs()).fold(0., f64::max);
         Self {
             percent: if max > 0. { 100. / max } else { 0. },
             automatic: detected.into(),
+            candidates: candidates.into(),
             resolved: resolved.into(),
             ripples: ripples.into(),
             ringing,
@@ -91,6 +131,39 @@ impl Picks {
             .flatten()
             .any(|p| (lo..=hi).contains(&p.ppm) && self.weak(p))
     }
+    /// Use the current inclusive signal window, including any applied edits.
+    /// Raw and smoothed sub-bin apices may differ. The acquisition index
+    /// identifies a replacement without merging nearby distinct maxima.
+    pub fn omission(&self, [lo, hi]: [f64; 2]) -> Option<Omission> {
+        if self.edits.is_empty() && self.total <= MAX_LINES {
+            return None;
+        }
+        let i = self.candidates.partition_point(|(p, _)| p.ppm > hi);
+        let mut strongest: Option<Peak> = None;
+        let (mut count, mut capped) = (0, 0);
+        for &(p, overflow) in &self.candidates[i..] {
+            if p.ppm < lo {
+                break;
+            }
+            let absent = match self.edits.get(&p.index) {
+                Some(edit) => edit.is_none(),
+                None => overflow,
+            };
+            if absent {
+                count += 1;
+                capped += usize::from(overflow);
+                if strongest.is_none_or(|best| p.height > best.height) {
+                    strongest = Some(p);
+                }
+            }
+        }
+        Some(Omission {
+            peak: strongest?,
+            count,
+            capped,
+        })
+    }
+
     pub fn missing_notice(&self) -> Option<String> {
         let count = self.edits.values().filter(|p| p.is_none()).count();
         if count == 0 {
@@ -142,7 +215,6 @@ impl Document {
             local_edit && windows::preserve(&self.groups, &self.peaks, &mut groups, &peaks);
         self.peaks = peaks;
         self.groups = groups;
-        self.picks.satellite_hints = spin::check_satellites(&self.spectrum, &self.groups);
         self.refresh_signal_checks();
     }
 
@@ -261,6 +333,13 @@ impl Document {
     }
 
     fn refresh_signal_checks(&mut self) {
+        let mut hints = spin::check_satellites(&self.spectrum, &self.groups);
+        hints.retain(|h| {
+            [h.high, h.low, h.parent]
+                .iter()
+                .all(|&i| self.picks.omission(self.groups[i].interval_ppm).is_none())
+        });
+        self.picks.satellite_hints = hints;
         self.signal_checks = self
             .groups
             .iter()
@@ -468,6 +547,32 @@ impl Workspace {
                     .extend(lines.into_iter().map(|p| (p.index, Some(p))));
                 message
             }
+            Msg::RestoreOmitted(ppm) => {
+                let Some(p) = d
+                    .groups
+                    .iter()
+                    .filter_map(|g| picks.omission(g.interval_ppm))
+                    .map(|missing| missing.peak)
+                    .find(|p| p.ppm == ppm)
+                else {
+                    return Task::none();
+                };
+                if d.peaks.len() >= MAX_LINES {
+                    self.status =
+                        format!("Peak list full · remove a line first ({MAX_LINES} maximum)");
+                    return Task::none();
+                }
+                // Remove just this deletion marker. An overflow detection has no
+                // slot in the default list and becomes an explicit pick.
+                if picks.edits.remove(&p.index).is_none() {
+                    picks.edits.insert(p.index, Some(p));
+                }
+                selected = Some(p.ppm);
+                format!(
+                    "Added {} ppm to Peaks · Undo restores the previous list",
+                    d.line_shift(ppm)
+                )
+            }
             Msg::DeletePeak(ppm) => {
                 let Some(p) = picks.lines().into_iter().find(|p| p.ppm == ppm) else {
                     return Task::none();
@@ -497,14 +602,28 @@ impl Workspace {
         };
         self.checkpoint(match msg {
             Msg::DeletePeak(_) => "peak deletion",
+            Msg::RestoreOmitted(_) => "omitted peak restoration",
             Msg::AutoPeaks => "automatic peak reset",
             Msg::ClearPeaks => "clear peaks",
             _ => "peak picking",
         });
         let d = &mut self.docs[self.active];
-        let local_edit = matches!(msg, Msg::DeletePeak(_) | Msg::Plot(Action::Pick(..)));
+        let local_edit = matches!(
+            msg,
+            Msg::RestoreOmitted(_) | Msg::DeletePeak(_) | Msg::Plot(Action::Pick(..))
+        );
         d.replace_picks(picks, local_edit, &mut self.status);
-        self.sheet = Sheet::Peaks;
+        if matches!(msg, Msg::RestoreOmitted(_)) && self.sheet == Sheet::Signals {
+            selected = selected
+                .and_then(|p| {
+                    d.groups
+                        .iter()
+                        .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&p))
+                })
+                .map(|g| g.ppm);
+        } else {
+            self.sheet = Sheet::Peaks;
+        }
         self.sheet_hidden = false;
         self.selected = selected;
         self.hover = None;
@@ -539,7 +658,6 @@ impl Workspace {
                     d.area_units = d.integral_units.unwrap_or(1);
                 }
             }
-            d.picks.satellite_hints = spin::check_satellites(&d.spectrum, &d.groups);
             d.refresh_signal_checks();
             d.adjusted_signals = true;
             d.load_signal_ranges();
@@ -913,6 +1031,145 @@ mod tests {
         assert!(w.status.contains("signal reference changed"));
         let _ = w.update(Msg::Restore);
         assert_eq!(w.docs[0].integral_units, Some(3));
+    }
+
+    #[test]
+    fn missing_auto_line_inside_a_signal_is_restorable_and_undoable() {
+        let mut w = separated_groups();
+        let data = w.docs[0].spectrum.clone();
+        let before = w.docs[0].groups.clone();
+        let missing = w.docs[0].peaks[1];
+        let _ = w.update(Msg::DeletePeak(missing));
+        let d = &w.docs[0];
+        let interval = d.groups[1].interval_ppm;
+        let area = d.groups[1].area;
+        let omitted = d.picks.omission(interval).unwrap();
+        assert_eq!(omitted.peak.ppm, missing);
+        assert_eq!(omitted.count, 1);
+        assert_eq!(area, process::integrate(&data, interval[0], interval[1]));
+        assert!(d.picks.omission(d.groups[0].interval_ppm).is_none());
+        assert_eq!(d.groups[0].area, before[0].area);
+        let _ = w.update(Msg::RestoreOmitted(omitted.peak.ppm));
+        let d = &w.docs[0];
+        assert!(d.picks.omission(d.groups[1].interval_ppm).is_none());
+        assert_eq!(d.groups[1].label, "d");
+        assert_eq!(d.groups[1].area, before[1].area);
+        assert!(Arc::ptr_eq(&data, &d.spectrum));
+        let _ = w.update(Msg::RestoreOmitted(missing));
+        let _ = w.update(Msg::Restore);
+        let d = &w.docs[0];
+        assert_eq!(d.groups[1].area, area);
+        assert!(d.picks.omission(interval).is_some());
+        let _ = w.update(Msg::Redo);
+        assert_eq!(w.docs[0].groups[1].label, "d");
+    }
+
+    #[test]
+    fn omissions_follow_applied_bounds_and_same_sample_replacements() {
+        let mut w = separated_groups();
+        let ppm = w.docs[0].peaks[1];
+        let _ = w.update(Msg::DeletePeak(ppm));
+        let _ = w.update(Msg::Integration);
+        let d = &w.docs[0];
+        let (hi, lo, _) = d.regions[1];
+        let removed = d.picks.omission([lo, hi]).unwrap().peak;
+        let step = d.spectrum.axes[0].step_ppm();
+        let mut picks = d.picks.clone();
+        picks.edits.insert(
+            removed.index,
+            Some(Peak {
+                ppm: ppm + 0.4 * step,
+                ..removed
+            }),
+        );
+        assert!(picks.omission([lo, hi]).is_none());
+        assert!(d.picks.omission([lo, ppm]).is_some());
+        let _ = w.update(Msg::Plot(Action::Resize(1, ppm - step, lo)));
+        let _ = w.update(Msg::ApplySignalRanges);
+        let d = &w.docs[0];
+        assert!(d.picks.omission(d.groups[1].interval_ppm).is_none());
+        let _ = w.update(Msg::RestoreOmitted(ppm));
+        assert_eq!(w.docs[0].peaks.len(), 2);
+        let _ = w.update(Msg::Restore);
+        assert!(w.docs[0].picks.omission([lo, hi]).is_some());
+    }
+
+    #[test]
+    fn overflow_is_distinct_from_a_deletion_and_cannot_exceed_the_peak_limit() {
+        let mut trace = Dataset {
+            axes: vec![Axis {
+                nucleus: "1H".into(),
+                points: 8192,
+                width_hz: 8192.,
+                frequency_mhz: 500.,
+                ..Default::default()
+            }],
+            data: vec![C::default(); 8192],
+            processed: true,
+            ..Default::default()
+        };
+        for i in 0..MAX_LINES {
+            trace.data[100 + i * 8] = C::from(if i == 250 { 0.4 } else { 1. });
+        }
+        trace.data[6750] = C::from(1.);
+        let mut w = Workspace::default();
+        w.docs.push(
+            Document::new(
+                "Capped".into(),
+                Arc::new(trace),
+                process::Options::default(),
+            )
+            .unwrap(),
+        );
+        w.select(0);
+        let d = &w.docs[0];
+        assert_eq!(d.picks.total, MAX_LINES + 1);
+        assert!(!d.picks.edited());
+        assert!(d.picks.missing_notice().is_none());
+        let missing = d.picks.omission(d.groups[0].interval_ppm).unwrap();
+        assert_eq!((missing.capped, missing.count), (1, 1));
+        let remove = *d.peaks.last().unwrap();
+        let _ = w.update(Msg::RestoreOmitted(missing.peak.ppm));
+        assert!(w.status.contains("full"));
+        assert_eq!(w.docs[0].peaks.len(), MAX_LINES);
+        let _ = w.update(Msg::DeletePeak(remove));
+        let _ = w.update(Msg::RestoreOmitted(missing.peak.ppm));
+        let d = &w.docs[0];
+        assert_eq!(d.peaks.len(), MAX_LINES);
+        assert!(d.peaks.contains(&missing.peak.ppm));
+        assert!(d.picks.omission(d.groups[0].interval_ppm).is_none());
+    }
+
+    #[test]
+    fn the_report_does_not_promote_two_remaining_lines_to_a_complete_doublet() {
+        let mut trace = Dataset {
+            axes: vec![Axis {
+                nucleus: "1H".into(),
+                points: 4096,
+                width_hz: 512.,
+                frequency_mhz: 500.,
+                ..Default::default()
+            }],
+            data: vec![C::default(); 4096],
+            processed: true,
+            ..Default::default()
+        };
+        for i in [1498, 1530, 1562] {
+            trace.data[i] = C::from(1.);
+        }
+        let mut w = Workspace::default();
+        w.docs.push(
+            Document::new("Trio".into(), Arc::new(trace), process::Options::default()).unwrap(),
+        );
+        w.select(0);
+        let middle = w.docs[0].peaks[1];
+        let _ = w.update(Msg::DeletePeak(middle));
+        let d = &w.docs[0];
+        assert!((d.groups[0].j_hz.unwrap() - 8.).abs() < 1e-8);
+        let report = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
+        assert!(report.contains("\tIncomplete\t—\t"));
+        assert!(report.contains("1 auto line omitted at"));
+        assert!(!report.contains("\td\t8.000\t"));
     }
 
     #[test]

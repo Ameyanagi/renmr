@@ -654,7 +654,18 @@ impl Workspace {
                             }
                         }
                         sheet = sheet.push(controls);
-                        if g.additional_lines > 0 {
+                        if let Some(missing) = d.picks.omission(g.interval_ppm) {
+                            sheet = sheet.push(
+                                container(
+                                    sub(format!(
+                                        "Reference pattern incomplete. {}",
+                                        missing.note()
+                                    ))
+                                    .color(WARN),
+                                )
+                                .padding([4, 20]),
+                            );
+                        } else if g.additional_lines > 0 {
                             sheet=sheet.push(container(txt(format!("Reference at {:.3} ppm includes {} extra line(s). Check overlap or choose another target.",g.ppm,g.additional_lines),12.,WARN)).padding([4,20]));
                         }
                     } else if !d.groups.is_empty() {
@@ -668,6 +679,7 @@ impl Workspace {
                     for g in &d.groups {
                         let p = g.ppm;
                         let reading = d.area_reading(g, reference);
+                        let missing = d.picks.omission(g.interval_ppm);
                         let satellite;
                         let note = match reading.origin {
                             "Unexplained" if d.satellite_for(p).is_some() => {
@@ -683,7 +695,9 @@ impl Workspace {
                             content = content.push(mini(d, p, self.sheet));
                         }
                         content = content
-                            .push(if g.additional_lines > 0 {
+                            .push(if let Some(missing) = missing {
+                                hint(txt("Incomplete", 13., WARN).width(Fill), missing.note())
+                            } else if g.additional_lines > 0 {
                                 let suffix = if weak {" · weak"} else {""};
                                 hint(txt(format!("{note} +{} extra{suffix}",g.additional_lines),13.,WARN).width(Fill),
                                  "Additional lines outside the main pattern. Check overlap before using the spacing or area.")
@@ -694,7 +708,7 @@ impl Workspace {
                             })
                             .push(cell(shift(p)))
                             .push(cell(
-                                g.j_hz.map_or_else(|| "–".into(), |j| format!("{j:.2}")),
+                                g.j_hz.filter(|_| missing.is_none()).map_or_else(|| "–".into(), |j| format!("{j:.2}")),
                             ))
                             .push(area_cell(reading.value, 2, d.signal_issue(g)));
                         if fitted.is_some() {

@@ -33,6 +33,12 @@ Start with the complex acquisition whenever possible. ReNMR corrects supported d
 3. Select a row and press **Delete** or **Backspace** to remove that line. **Clear peaks** empties the list. **Reset to auto** replaces manual picks with the original automatic list. Use **Undo** to reverse an edit or reset. **Esc** returns to zoom.
 4. Check **Signals** again. A line position can differ from its multiplet center. Adding or removing a peak can change grouping and the integration reference. The spectrum, custom integrals and fitted spin model stay intact. The study report distinguishes manual and automatic picks.
 
+**Incomplete** means an automatic positive peak lies inside this signal’s integration range but is absent from **Peaks**. Its intensity still contributes to the measured area. ReNMR leaves the pattern and spacing unresolved. Inspect the raw trace before deciding whether to add the suggested line. It could be a shoulder or an artifact.
+
+[![One doublet member was removed. Signal detail shows both maxima and offers to add the missing peak.](images/incomplete-picks.png)](images/incomplete-picks.png)
+
+In this synthetic PGMEA example, select the incomplete row and choose **Add peak at 1.23326 ppm**. ReNMR regroups the current list and recovers the doublet at 1.22538 ppm. Other deleted peaks stay deleted. Undo restores the previous list and ranges. The check can only find omissions among the automatic detections, including candidates beyond the first 500. A full list needs a free slot before you add another peak.
+
 **Weak** marks a manual line that the automatic height and prominence checks did not resolve after smoothing and background subtraction. ReNMR checks both signs before filtering possible ripples or limiting the list to 500 lines. Compare it with local noise and the tails of nearby peaks. Its measured area can be biased even when the apex is clear. ReNMR keeps the value in the report with a caution and skips that group when choosing an automatic reference. Inspect the picked coordinates at the precision supported by the digital grid. Numeric exports retain interpolated positions for reproducibility.
 
 If the only line left is below the automatic cutoff, **Signals** and linked **Integrals** leave its ratio empty. A dash means no reference. Choose a suitable reference with a row's target icon. When you delete a custom reference, select another explicitly. **Undo** restores both the reference and its count.

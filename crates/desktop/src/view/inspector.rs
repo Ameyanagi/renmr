@@ -800,7 +800,8 @@ impl Workspace {
                         });
                         let fitted_site = fitted.as_ref().map(|(_, label)| label.as_str());
                         let freq = d.spectrum.axes[0].frequency_mhz;
-                        let j = group.and_then(|g| g.j_hz);
+                        let missing = group.and_then(|g| d.picks.omission(g.interval_ppm));
+                        let j = group.filter(|_| missing.is_none()).and_then(|g| g.j_hz);
                         let span = (j.unwrap_or(if d.origin(p) == "Possible CDCl₃" {
                             24.
                         } else {
@@ -809,6 +810,7 @@ impl Workspace {
                             .max(40.)
                             .max(18. * d.spectrum.axes[0].step_ppm() * freq);
                         let span = if (line || d.picks.below_cutoff([p, p]))
+                            && missing.is_none()
                             && group.is_none_or(|g| g.label == "s")
                         {
                             Lens::line_span_hz(&d.spectrum.axes[0], &d.peaks, p, span)
@@ -928,6 +930,8 @@ impl Workspace {
                                             format!("Model · {site}")
                                         } else if d.origin(p) != "Unexplained" {
                                             d.origin(p).to_owned()
+                                        } else if missing.is_some() {
+                                            "Incomplete".to_owned()
                                         } else {
                                             group.map_or("", |g| pattern(&g.label)).to_owned()
                                         },
@@ -954,7 +958,18 @@ impl Workspace {
                                     .color(WARN),
                             );
                         }
-                        if line && let Some(g) = group {
+                        if let Some(missing) = missing {
+                            items = items.push(
+                                sub(format!("Pattern incomplete. {}", missing.note())).color(WARN),
+                            );
+                            if matches!(self.sheet, Sheet::Signals | Sheet::Peaks) {
+                                let add = ghost(
+                                    format!("Add peak at {} ppm", d.line_shift(missing.peak.ppm)),
+                                    Msg::RestoreOmitted(missing.peak.ppm),
+                                );
+                                items = items.push(hint(add, "Regroup after adding this peak. Undo restores the previous picks and bounds."));
+                            }
+                        } else if line && let Some(g) = group {
                             items = items.push(pair(
                                 &format!("{} center", pattern(&g.label)),
                                 format!("{} ppm", shift(g.ppm)),
