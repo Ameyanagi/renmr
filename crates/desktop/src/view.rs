@@ -340,7 +340,7 @@ impl Workspace {
                         Msg::Tab(Tab::Help),
                         self.tab == Tab::Help && !self.closed,
                     ),
-                    "Keyboard shortcuts   ?",
+                    "Fitting tutorial and keyboard shortcuts   ?",
                 ))
                 .push(sep())
                 .push(tool(

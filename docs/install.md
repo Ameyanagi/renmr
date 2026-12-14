@@ -2,6 +2,12 @@
 
 If you already have ReNMR, launch the desktop application or open the standalone **ReNMR.html** in a current browser and [try the bundled study](index.md). This documentation site does not run the analysis.
 
+## Development builds
+
+Look for **ReNMR Dev** on the [downloads page](https://github.com/Ameyanagi/renmr/releases). The 12 characters after `dev-` in each filename identify the source commit. The same revision appears in the Help panel, and the full identifier is in `COMMIT.txt`. Extract the archive in its own folder to keep other installations intact.
+
+Start the application for your platform, or open **ReNMR.html** in the Web package. The separate [ReNMR-DE.html](ReNMR-DE.html) works offline and includes a practice spectrum for automatic assignment. Development snapshots are experimental. Keep your original data and check assignments against the spectrum.
+
 ## Desktop
 
 The commands here and in the methods pages require a full ReNMR source checkout with its Cargo workspace, scripts and fixtures. Use a current stable Rust toolchain. If you already have a checkout, start in its root and skip the first two commands. Cargo downloads dependencies on the first build.

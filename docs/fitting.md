@@ -18,6 +18,14 @@ See the [linewidth study](linewidth-study.md) for a worked comparison of Lorentz
 
 ## Assign multiplets from a drawing
 
+[Replay a five-spin fit](ReNMR-DE.html){ .md-button .md-button--primary }
+
+The interactive guide runs offline in English or Japanese. Choose **Download practice spectrum (.dx)**, open that file in a development build of ReNMR and paste `ClC(Br)CCCl` into **Structure**. Choose **Fit & assign** without entering shifts or couplings. The **?** panel can also save a copy of the guide.
+
+The practice trace is a synthetic 500 MHz spectrum with noise and a strong unrelated singlet. The recorded search reaches a local residual of 0.82% while the whole trace still has a 96.08% residual. The unmodeled singlet at 6.80 ppm dominates that difference. Use **Search & fit → Restart** in the animation to see why the initial population can miss a coupling even after 158 generations.
+
+### Fit your spectrum
+
 1. Open a raw 1D ¹H acquisition and check the automatic phase and baseline. Under **Structure**, paste a ReShiki drawing or enter SMILES. Check the carbon hydrogen counts, especially at cut bonds.
 2. Choose **Fit & assign** or press **⌘/Ctrl + Enter**. A fresh fit needs no starting shifts, J values, parameter file, assigned peaks or selected windows. Subsequent fits respect manual edits and locks. **Simulation → Search fragment again** starts a separate search when there are no pending changes or locks.
 3. Select a site in **Assignments** to inspect its multiplet. In **Simulation**, compare **Overlay** and **Offset**. For a fragment, **Start** comes from searching the measured spectrum. The next column reports the result of local refinement. The combined ±22 Hz error counts overlapping windows once. The full-trace error also includes unrelated peaks.

@@ -15,6 +15,14 @@ mod simulation;
 pub use simulation::SimulationField;
 pub use work::{Sheet, Tab};
 
+/// Development packages carry the source revision from the packaging workflow.
+pub fn build_title() -> String {
+    match option_env!("RENMR_DEV_REVISION").and_then(|sha| sha.get(..12)) {
+        Some(revision) => format!("ReNMR Dev · {revision}"),
+        None => "ReNMR".into(),
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub const UI_FONT: iced::Font = iced::Font::with_name("Helvetica Neue");
 #[cfg(target_os = "windows")]

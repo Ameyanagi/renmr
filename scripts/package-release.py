@@ -1,6 +1,7 @@
 """Archive a prebuilt standalone ReNMR release with its target-specific notices."""
 import argparse
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -16,13 +17,23 @@ native = {
 }
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("platform", choices=[*native, "macos-arm64", "macos-x86_64", "web"])
-platform = parser.parse_args().platform
-with (root / "Cargo.toml").open("rb") as manifest:
-    version = tomllib.load(manifest)["workspace"]["package"]["version"]
-name = f"ReNMR-v{version}-{platform}"
+parser.add_argument("--dev", metavar="SHA", help="Package a development build from this full commit SHA")
+args = parser.parse_args()
+platform = args.platform
+if args.dev is not None:
+    if not re.fullmatch("[0-9a-f]{40}", args.dev):
+        parser.error("Expected a full 40-character lowercase commit SHA")
+    tag = f"dev-{args.dev[:12]}"
+else:
+    with (root / "Cargo.toml").open("rb") as manifest:
+        version = tomllib.load(manifest)["workspace"]["package"]["version"]
+    tag = f"v{version}"
+name = f"ReNMR-{tag}-{platform}"
 dist.mkdir(parents=True, exist_ok=True)
 with TemporaryDirectory(dir=dist) as temporary:
     files = {license: root / license for license in ("LICENSE-MIT", "LICENSE-APACHE")}
+    if args.dev:
+        files["ReNMR-DE.html"] = root / "docs/ReNMR-DE.html"
     if platform in native:
         binary, triple = native[platform]
         files[binary] = release / binary
@@ -45,6 +56,8 @@ with TemporaryDirectory(dir=dist) as temporary:
     output = dist / f"{name}.zip"
     staged = Path(temporary) / output.name
     with ZipFile(staged, "w", ZIP_DEFLATED, strict_timestamps=False) as archive:
+        if args.dev:
+            archive.writestr(f"{name}/COMMIT.txt", args.dev + "\n")
         for relative, path in files.items():
             archive.write(path, f"{name}/{relative}")
     staged.replace(output)

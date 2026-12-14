@@ -48,7 +48,7 @@ impl Workspace {
             let name = match self.tab {
                 Tab::Search => "Find structures",
                 Tab::Edit => "Change structure",
-                Tab::Help => "Keyboard shortcuts",
+                Tab::Help => "Help and shortcuts",
                 Tab::Review => "Fit review",
                 Tab::Mixture => "Mixture review",
                 Tab::Experiments => "Experiments",

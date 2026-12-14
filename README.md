@@ -6,6 +6,8 @@ ReNMR is a local NMR workspace for small-molecule solution experiments. The [Rus
 
 ## Try it
 
+**Development build** · Choose **ReNMR Dev** in [GitHub Releases](https://github.com/Ameyanagi/renmr/releases) for the latest published development snapshot. Open the [interactive fitting tutorial](https://ameyanagi.github.io/renmr/ReNMR-DE.html) or the bundled `ReNMR-DE.html`, download its five-spin practice spectrum, and try **Fit & assign** with `ClC(Br)CCCl`. Both the practice data and tutorial work offline.
+
 For a prebuilt application, see [downloads and verification](https://ameyanagi.github.io/renmr/releases.html). To build from source, use a current stable Rust toolchain. Run the following from the repository root.
 
 ```sh

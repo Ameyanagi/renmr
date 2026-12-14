@@ -28,7 +28,10 @@ def on_files(files, config):
     notes = sorted((ROOT / ".github/release-notes").glob("v*.md"),
                    key=lambda f: tuple(map(int, f.stem[1:].split("."))), reverse=True)
     releases = ["# Releases", "[Browse all downloads on GitHub](https://github.com/Ameyanagi/renmr/releases){ .md-button .md-button--primary }",
-                "Choose the prerelease that matches your operating system. Extract the ZIP before launching the application."]
+                "Choose the prerelease that matches your operating system. Extract the ZIP before launching the application.",
+                "## Development snapshots",
+                "Choose **ReNMR Dev** for automatic multiplet assignment and the [interactive fitting guide](ReNMR-DE.html). "
+                "See [development builds](install.md#development-builds) to identify the source revision and try the practice spectrum."]
     for note in notes:
         releases.append(re.sub(r"^#", "##", note.read_text(), flags=re.MULTILINE))
     releases += ["## Verify a download",

@@ -1019,7 +1019,12 @@ impl Workspace {
                 } else {
                     "Ctrl+"
                 };
-                body = body.push(sub("Hover over a row, atom or site label to preview a linked assignment. Click to keep the selection."))
+                body = body
+                    .push(sub(crate::build_title()))
+                    .push(tool(Icon::Upload, "Save fitting tutorial…", Msg::SaveTutorial, false))
+                    .push(sub("Open the saved HTML in a browser to replay a five-spin search or download the practice spectrum."))
+                    .push(hair())
+                    .push(sub("Hover over a row, atom or site label to preview a linked assignment. Click to keep the selection."))
                     .push(title("Spectrum"));
                 for (name, key) in [
                     ("Zoom into a region", "Z · drag"),

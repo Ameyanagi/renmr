@@ -48,7 +48,21 @@ uv run --no-project --python 3.12 --with pyyaml python -m unittest discover -s s
 scripts/build-docs.sh
 ```
 
-The Pages job builds documentation on pull requests and publishes from main. Nightly builds use the same test and packaging jobs as tagged releases and keep artifacts for seven days. They skip days without a recent commit. A manual **Release builds** run tests the full pipeline without publishing.
+The Pages job builds documentation on pull requests and publishes from main. Nightly builds use the same test and packaging jobs as tagged releases and keep artifacts for seven days. They skip days without a recent commit. A manual **Nightly builds** or **Release builds** run on a branch produces a verified development build without publishing a GitHub release.
+
+## Development builds
+
+Select a successful [Nightly builds](https://github.com/Ameyanagi/renmr/actions/workflows/nightly.yml) run on `main` and download **verified-release** for all five ZIPs and their SHA-256 manifest. Each development archive contains `COMMIT.txt` with the full Git revision and `ReNMR-DE.html` with the offline exercise. Extract a development application into its own folder.
+
+For a local macOS development build from a clean checkout on Apple silicon, use Python 3.11 or newer for packaging.
+
+```sh
+export RENMR_DEV_REVISION="$(git rev-parse HEAD)"
+scripts/package-macos.sh release
+uv run --no-project --python 3.12 python scripts/package-release.py macos-arm64 --dev "$RENMR_DEV_REVISION"
+```
+
+Use `macos-x86_64` on Intel. Unset `RENMR_DEV_REVISION` before building a versioned release.
 
 ## Preparing a prerelease
 
@@ -56,4 +70,4 @@ The Pages job builds documentation on pull requests and publishes from main. Nig
 2. Run **Release builds** manually for a rehearsal. Check each archive, both licenses, notices and SHA-256 manifest.
 3. For a reviewed version, push its matching `vX.Y.Z` tag. This triggers the full checks and packages. Only the tag job can create a GitHub Release. It uploads all five archives and the manifest to a draft before marking it as a public prerelease.
 
-See the [release workflow](.github/workflows/release.yml) for the platform matrix and [Pages configuration](mkdocs.yml) for the published guides.
+See the [shared build workflow](.github/workflows/nightly.yml) for the platform matrix, the [release workflow](.github/workflows/release.yml) for tag publication and the [Pages configuration](mkdocs.yml) for the published guides.

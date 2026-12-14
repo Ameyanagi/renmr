@@ -641,6 +641,7 @@ pub enum Msg {
     Cancel,
     Finished(u64, Result<Work>),
     Export(bool),
+    SaveTutorial,
     Saved(Result<String>),
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -2851,6 +2852,13 @@ impl Workspace {
                 if !pending.is_empty() {
                     return self.update(Msg::Picked(Ok(pending)));
                 }
+            }
+            Msg::SaveTutorial => {
+                let tutorial = include_bytes!("../../../docs/ReNMR-DE.html");
+                return Task::perform(
+                    platform::save("ReNMR-DE.html".into(), tutorial.to_vec()),
+                    Msg::Saved,
+                );
             }
             Msg::Export(report) => {
                 let d = &self.docs[self.active];
