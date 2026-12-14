@@ -1,6 +1,10 @@
-//! Exact isotropic Hamiltonian for magnetically equivalent groups of spin-½ nuclei.
+//! Isotropic Hamiltonian for magnetically equivalent groups of spin-½ nuclei.
+//! Exact unless an assignment explicitly enables local quantum clusters.
 //! Prepare the operators once. A fit changes their coefficients, never the basis.
 use super::{Line, Result, System};
+
+mod cluster;
+use cluster::Cluster;
 
 const MAX_STATES: usize = 4096;
 const MAX_BLOCK: usize = 128;
@@ -8,6 +12,7 @@ const MAX_BLOCK: usize = 128;
 pub(super) struct Hamiltonian {
     isolated: Vec<usize>,
     sectors: Vec<Sector>,
+    clusters: Vec<Cluster>,
 }
 
 struct Sector {
@@ -33,13 +38,20 @@ impl super::Fit {
     /// Use the fit's ppm grid and MHz. Summing over sites reproduces the
     /// fitted trace excluding external satellites. Mixed transitions can have
     /// negative contributions. Interpret degenerate transitions in aggregate.
+    /// Clustered fits use their original local quantum approximation.
     pub fn site_projection(&self, site: usize, ppm: &[f64], mhz: f64) -> Result<Vec<f64>> {
         super::validate(&self.system, mhz)?;
         if site >= self.system.spins.len() {
             return Err("Unknown spin site".into());
         }
         let grid = super::Grid::new(ppm, mhz)?;
-        let h = Hamiltonian::new(&self.system, true)?;
+        let h = if self.clustered {
+            // Partitioning uses the starting parameters, including pinned shifts.
+            let (start, _) = super::fit_start(&self.system, &self.initial, mhz)?;
+            Hamiltonian::for_assignment(&start, mhz)?
+        } else {
+            Hamiltonian::new(&self.system, true)?
+        };
         let sticks = h.collect_lines(&self.system, mhz, Some(site))?;
         let mut y = vec![0.; ppm.len()];
         grid.render(&sticks, self.system.linewidth_hz, &mut y);
@@ -52,6 +64,17 @@ impl super::Fit {
 
 impl Hamiltonian {
     pub fn new(system: &System, fitting: bool) -> Result<Self> {
+        Self::prepare(system, fitting, None)
+    }
+
+    /// Allow local quantum clusters for oversized components during assignment.
+    /// Keep the partition fixed during optimization, including when a J crosses
+    /// zero. The caller must include warning() in the reported result.
+    pub(super) fn for_assignment(system: &System, mhz: f64) -> Result<Self> {
+        Self::prepare(system, true, Some(mhz))
+    }
+
+    fn prepare(system: &System, fitting: bool, assignment_mhz: Option<f64>) -> Result<Self> {
         // Only disconnected components factor. A variable J may cross zero
         // during a fit and must connect the sites even if initialized at zero.
         let mut groups: Vec<_> = (0..system.spins.len()).map(|i| vec![i]).collect();
@@ -69,54 +92,30 @@ impl Hamiltonian {
             }
         }
         let mut isolated = vec![];
+        let mut clusters = vec![];
         let mut sectors = vec![];
         for sites in groups.iter().filter(|g| !g.is_empty()) {
             if sites.len() == 1 {
                 isolated.push(sites[0]);
                 continue;
             }
-            // For n equivalent nuclei, the I=n/2-k multiplet occurs
-            // C(n,k)-C(n,k-1) times. Both H and the detection operator
-            // preserve I. Diagonalize each distinct sector only once.
-            let mut states = 1;
-            let mut choices = vec![(Vec::new(), 2.)];
-            for &site in sites {
-                let n = system.spins[site].count;
-                states *= (0..=n / 2).map(|k| n - 2 * k + 1).sum::<usize>();
-                if states > MAX_STATES {
-                    return Err(format!(
-                        "Exact quantum simulation exceeds {MAX_STATES} total basis states across spin sectors in the coupled component containing site {}",
-                        sites[0] + 1
-                    ));
+            // Constructing a component can fail only at the two exact size
+            // limits. Never substitute a cluster for a failed diagonalization.
+            match component(system, sites) {
+                Ok(exact) => sectors.extend(exact),
+                Err(e) => {
+                    let Some(mhz) = assignment_mhz else {
+                        return Err(e);
+                    };
+                    clusters.extend(cluster::partition(system, sites, mhz)?);
                 }
-                let mut next = vec![];
-                let (mut previous, mut binomial) = (0., 1.);
-                for k in 0..=n / 2 {
-                    // Normalize by 2^(N-1) for unit integrated area per nucleus.
-                    let factor = (binomial - previous) / 2_f64.powi(n as i32);
-                    for (spins, weight) in &choices {
-                        let mut spins = spins.clone();
-                        spins.push(n - 2 * k);
-                        next.push((spins, weight * factor));
-                    }
-                    previous = binomial;
-                    binomial *= (n - k) as f64 / (k + 1) as f64;
-                }
-                choices = next;
-            }
-            let mut edges = vec![];
-            for (k, j) in system.couplings.iter().enumerate() {
-                let local = |site| sites.iter().position(|&s| s == site);
-                if let (Some(a), Some(b)) = (local(j.a), local(j.b)) {
-                    edges.push((a, b, system.spins.len() + k));
-                }
-            }
-            for (twice_i, weight) in choices {
-                let blocks = blocks(sites, &twice_i, &edges)?;
-                sectors.push(Sector { weight, blocks });
             }
         }
-        Ok(Self { isolated, sectors })
+        Ok(Self {
+            isolated,
+            sectors,
+            clusters,
+        })
     }
 
     pub fn lines(&self, system: &System, mhz: f64) -> Result<Vec<Line>> {
@@ -141,7 +140,7 @@ impl Hamiltonian {
                 intensity: s.count as f64,
             });
         }
-        let parameters: Vec<_> = system
+        let mut parameters: Vec<_> = system
             .spins
             .iter()
             .map(|s| s.ppm * mhz)
@@ -151,15 +150,77 @@ impl Hamiltonian {
             if selected.is_some_and(|i| !sector.blocks[0].raising.iter().any(|r| r.site == i)) {
                 continue;
             }
-            let mut lower = sector.blocks[0].diagonalize(&parameters)?;
-            for pair in sector.blocks.windows(2) {
-                let upper = pair[1].diagonalize(&parameters)?;
-                pair[0].transitions(&lower, &upper, sector.weight, mhz, selected, &mut lines);
-                lower = upper;
-            }
+            sector.lines(&parameters, mhz, 1., selected, &mut lines)?;
+        }
+        for cluster in &self.clusters {
+            cluster.lines(system, &mut parameters, mhz, selected, &mut lines)?;
         }
         Ok(lines)
     }
+}
+
+impl Sector {
+    fn lines(
+        &self,
+        parameters: &[f64],
+        mhz: f64,
+        weight: f64,
+        selected: Option<usize>,
+        lines: &mut Vec<Line>,
+    ) -> Result<()> {
+        let mut lower = self.blocks[0].diagonalize(parameters)?;
+        for pair in self.blocks.windows(2) {
+            let upper = pair[1].diagonalize(parameters)?;
+            pair[0].transitions(&lower, &upper, self.weight * weight, mhz, selected, lines);
+            lower = upper;
+        }
+        Ok(())
+    }
+}
+
+fn component(system: &System, sites: &[usize]) -> Result<Vec<Sector>> {
+    let mut sectors = vec![];
+    // For n equivalent nuclei, the I=n/2-k multiplet occurs
+    // C(n,k)-C(n,k-1) times. Both H and the detection operator
+    // preserve I. Diagonalize each distinct sector only once.
+    let mut states = 1;
+    let mut choices = vec![(Vec::new(), 2.)];
+    for &site in sites {
+        let n = system.spins[site].count;
+        states *= (0..=n / 2).map(|k| n - 2 * k + 1).sum::<usize>();
+        if states > MAX_STATES {
+            return Err(format!(
+                "Exact quantum simulation exceeds {MAX_STATES} total basis states across spin sectors in the coupled component containing site {}",
+                sites[0] + 1
+            ));
+        }
+        let mut next = vec![];
+        let (mut previous, mut binomial) = (0., 1.);
+        for k in 0..=n / 2 {
+            // Normalize by 2^(N-1) for unit integrated area per nucleus.
+            let factor = (binomial - previous) / 2_f64.powi(n as i32);
+            for (spins, weight) in &choices {
+                let mut spins = spins.clone();
+                spins.push(n - 2 * k);
+                next.push((spins, weight * factor));
+            }
+            previous = binomial;
+            binomial *= (n - k) as f64 / (k + 1) as f64;
+        }
+        choices = next;
+    }
+    let mut edges = vec![];
+    for (k, j) in system.couplings.iter().enumerate() {
+        let local = |site| sites.iter().position(|&s| s == site);
+        if let (Some(a), Some(b)) = (local(j.a), local(j.b)) {
+            edges.push((a, b, system.spins.len() + k));
+        }
+    }
+    for (twice_i, weight) in choices {
+        let blocks = blocks(sites, &twice_i, &edges)?;
+        sectors.push(Sector { weight, blocks });
+    }
+    Ok(sectors)
 }
 
 // In a mixed-radix product state, digit d_i = m_i + I_i ranges from

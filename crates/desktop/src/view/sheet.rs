@@ -245,6 +245,9 @@ impl Workspace {
                     Simulation if self.simulation.model.is_some() => {
                         "Pending model · last fit still shown".into()
                     }
+                    Simulation if fitted.is_some_and(|a| a.fit.clustered) => {
+                        "Cluster approximation · last fit".into()
+                    }
                     Simulation if fitted.is_some() => "Quantum fit · last result".into(),
                     Simulation if model.is_some() => "Quantum fit · starting estimates".into(),
                     Couplings => "Single site · visible range".into(),

@@ -987,6 +987,9 @@ fn text_report(
                 "Fit   Multistart whole-trace optimization with a shared Lorentzian linewidth.\n",
             );
         }
+        if fit.clustered {
+            out.push_str("Cluster approximation. Review J before use. The boundary pairs in the review notes refer to the numbered sites below.\n");
+        }
         writeln!(out, "Initial linewidth {:.4} Hz", a.initial.linewidth_hz).unwrap();
         out.push_str("Loss is dimensionless robust error relative to a blank model plus prior penalties. Lower values favor a fit on the same data.\n");
         writeln!(out,"Fit loss {:.5}   Full-trace residual {:.2}%   Linewidth {:.3} Hz   Scale {:.6e}   {} evaluations",
@@ -1043,7 +1046,11 @@ fn text_report(
                 out,
                 "{}\t{ids}\t{}\t{:.5}\t{:.5}\t{:.4}\t{:.5}\t{:.1}%\t{}\t{}",
                 if s.axes[0].nucleus == "1H" {
-                    format!("H on {}", site(i))
+                    if fit.clustered {
+                        format!("{} · H on {}", i + 1, site(i))
+                    } else {
+                        format!("H on {}", site(i))
+                    }
                 } else {
                     site(i)
                 },

@@ -680,7 +680,14 @@ pub fn assign_protons(
         .iter()
         .any(|a| crate::structure::is_metal(&a.element));
     if !eligible || !metal {
-        let mut fit = super::fit_with_cancel(&prediction.system, ppm, measured, mhz, &cancelled)?;
+        let mut fit = super::refine_assignment_with_cancel(
+            &prediction.system,
+            &prediction.system,
+            ppm,
+            measured,
+            mhz,
+            &cancelled,
+        )?;
         if !eligible
             || !complete
             || (!fit.poor_match
@@ -689,6 +696,7 @@ pub fn assign_protons(
         {
             if !eligible
                 && !metal
+                && !fit.clustered
                 && let Some(trial) =
                     methylene::try_split(&prediction, &mut fit, ppm, measured, mhz, &cancelled)?
             {

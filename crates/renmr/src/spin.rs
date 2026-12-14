@@ -118,6 +118,8 @@ pub struct Fit {
     pub initial: System,
     /// Final transitions from the actual fit engine, excluding external satellites.
     pub lines: Vec<Line>,
+    /// Some couplings use static neighbour projections in an oversized component.
+    pub clustered: bool,
     pub system: System,
     /// Combined spin-system trace and any external satellite contributions.
     pub simulated: Vec<f64>,
@@ -906,22 +908,38 @@ pub fn fit_from_with_cancel(
     )
 }
 
-enum FitModel<'a> {
-    Split([usize; 2]),
-    Exact,
-    Local(&'a [SatellitePair]),
-}
-
-fn fit_trace(
+/// Full-trace structure assignment and subsequent refits. Components above
+/// the exact basis cap are partitioned into quantum clusters. Inspect
+/// Fit::clustered and the pair-specific warnings before interpreting J values.
+/// Use fit_from_with_cancel to require exact diagonalization throughout.
+pub fn refine_assignment_with_cancel(
     system: &System,
     initial: &System,
     ppm: &[f64],
     measured: &[f64],
     mhz: f64,
-    mode: FitModel<'_>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Fit> {
-    let local = matches!(mode, FitModel::Local(_));
+    validate(system, mhz)?;
+    fit_trace(
+        system,
+        initial,
+        ppm,
+        measured,
+        mhz,
+        FitModel::Assignment,
+        cancelled,
+    )
+}
+
+enum FitModel<'a> {
+    Split([usize; 2]),
+    Exact,
+    Assignment,
+    Local(&'a [SatellitePair]),
+}
+
+fn fit_start(system: &System, initial: &System, mhz: f64) -> Result<(System, bool)> {
     if !system
         .spins
         .iter()
@@ -953,6 +971,20 @@ fn fit_trace(
     if edited {
         validate(&start, mhz)?;
     }
+    Ok((start, edited))
+}
+
+fn fit_trace(
+    system: &System,
+    initial: &System,
+    ppm: &[f64],
+    measured: &[f64],
+    mhz: f64,
+    mode: FitModel<'_>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Fit> {
+    let local = matches!(mode, FitModel::Local(_));
+    let (mut start, edited) = fit_start(system, initial, mhz)?;
     let grid = Grid::new(ppm, mhz)?;
     let full_max = measured.iter().copied().fold(0.0_f64, f64::max);
     if measured.len() != ppm.len()
@@ -1057,7 +1089,11 @@ fn fit_trace(
     let mut trace = Trace {
         prior: system,
         coordinates,
-        quantum: Hamiltonian::new(system, true)?,
+        quantum: if matches!(mode, FitModel::Assignment) {
+            Hamiltonian::for_assignment(&start, mhz)?
+        } else {
+            Hamiltonian::new(system, true)?
+        },
         mhz,
         grid,
         windows,
@@ -1139,7 +1175,9 @@ fn fit_trace(
             }
         }
     }
-    let mut warnings = vec![];
+    let approximation = trace.quantum.warning(&system, mhz);
+    let clustered = approximation.is_some();
+    let mut warnings: Vec<_> = approximation.into_iter().collect();
     if local {
         warnings.push(format!(
             "Local fit within ±{LOCAL_WINDOW_HZ} Hz of starting shifts. Signed J priors preserve the supplied signs."
@@ -1257,6 +1295,7 @@ fn fit_trace(
     Ok(Fit {
         initial: initial.clone(),
         lines,
+        clustered,
         local_review,
         methylene: None,
         methylene_alternative: None,

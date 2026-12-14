@@ -1,5 +1,5 @@
 //! Compare supplied structures without changing the spectrum's calibration.
-use super::{Fit, fit_with_cancel};
+use super::{Fit, refine_assignment_with_cancel};
 use crate::{Dataset, Result, case, structure};
 
 #[derive(Clone, Debug)]
@@ -62,7 +62,8 @@ pub fn compare_with_cancel(
             .and_then(|molecule| molecule.predict("1H"))
             .map_err(|e| format!("Candidate {}: {e}", index + 1))?;
         let check = case::check(text, &[data])?;
-        let fit = fit_with_cancel(
+        let fit = refine_assignment_with_cancel(
+            &prediction.system,
             &prediction.system,
             &ppm,
             &measured,
@@ -81,6 +82,9 @@ pub fn compare_with_cancel(
     candidates.sort_by(|a, b| a.fit.score.total_cmp(&b.fit.score));
     let leader = &candidates[0];
     let mut warnings = Vec::new();
+    if candidates.iter().any(|c| c.fit.clustered) {
+        warnings.push("At least one candidate required approximate coupling between clusters. Inspect the affected sites before comparing rankings.".into());
+    }
     if leader.poor_match {
         warnings.push(
             "Poor match for the leading structure. Consider candidates outside this list".into(),

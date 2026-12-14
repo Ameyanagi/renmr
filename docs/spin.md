@@ -14,7 +14,7 @@ The exchange of spin projections in the second term mixes states. Diagonalizing 
 
 The [fitter](../crates/renmr/src/spin.rs) uses first-order templates only to propose starts. The user start and all trial scores use the quantum solver. Multistart coordinate search minimizes robust whole-trace loss with penalties for deviations from the prior. Up to four damped Gauss–Newton updates jointly refine the best coordinate-search result and, independently, the supplied start. The joint step requires grid spacing no larger than the fitted linewidth. It supports up to 32 active coordinates when the fitting windows cover at most 16,384 samples in total and up to 12 coordinates for longer traces. Larger models with more than 12 active coordinates use up to three coordinate passes per step size. The deterministic objective does not give Bayesian probabilities or uncertainty intervals. Observed multiplet spacings are a separate descriptive readout.
 
-The limit per connected component is 128 states in any magnetization block and 4,096 total sector basis states. ReNMR rejects models exceeding those limits. Very weak transitions below the numerical intensity threshold are omitted. The renderer samples Lorentzians out to approximately 32 linewidths on either side. This is a numerical line-shape cutoff. It does not remove weak couplings from the Hamiltonian.
+Exact simulation and local refinement allow up to 128 states per magnetization block and 4,096 total sector basis states per connected component. They reject larger components. Whole-structure assignment can use the approximation below. Very weak transitions below the numerical intensity threshold are omitted. The renderer samples Lorentzians out to approximately 32 linewidths on either side. This is a numerical line-shape cutoff. It does not remove weak couplings from the Hamiltonian.
 
 Before fitting, **Signals** flags possible ¹³C satellites beside strong proton singlets and [resolved doublets, triplets and quartets](processing.md#inspect-a-possible-13c-satellite-of-a-proton-multiplet). Select either flagged group to inspect the spacing, visit its partner or return to the parent. The annotation preserves all measured lines and areas. Edit a pick to update the hints. Undo restores them.
 
@@ -29,6 +29,16 @@ Positive residual flags use the local height after subtracting modeled satellite
 Weak-coupling trials consider absent pairs and editable zeros. They require separate ±22 Hz windows, at least 40% supported intensity at each site and an initial relative residual of at least 2%. A proposed edge must reduce residual power in each window by more than 1%, lower the penalized score, and reduce the combined window residual by more than both 0.2 percentage points and 2% relative. Displayed signs follow the trial convention. Two signs can be indistinguishable. Check the result against a separate acquisition before interpreting a small change.
 
 For mixtures, see [reference fitting and blind tests](validation.md). Each component retains its own quantum line pattern and fitted linewidth.
+
+### Larger spin networks
+
+When a connected component exceeds an exact size limit, **Fit & assign**, whole-trace refinement and structure comparison use [small quantum clusters](../crates/renmr/src/spin/quantum/cluster.rs) for that component. Smaller disconnected components keep the full Hamiltonian. The fit summary, Simulation tab, review notes and report flag the approximation. Read the full-trace residual and inspect each site's overlay before interpreting the result. Independent confirmation of a reference integral is especially important here.
+
+The starting shifts, linewidth Γ and signed couplings define a fixed partition. Pairs with larger |J| / √(Δν² + Γ²) join first when the group still fits within five nuclei. Frequency differences and Γ are both in Hz. Inside each group the solver retains the full isotropic couplings. A spin outside the group shifts an inside site's frequency by J times its spin projection. For one external proton this means averaging the two spectra shifted by ±J/2. For several equivalent external protons the solver uses binomial weights. All edges to one external site use the same projection in a given calculation. The solver rejects groups needing more than 256 external configurations.
+
+The resulting fit includes splittings at both ends of each boundary. It omits state mixing and time evolution **across** that boundary. The report lists the affected pairs by site number and calls out fitted separations below 10|J|. This heuristic cannot bound the error. Treat affected J values and relative intensities as provisional, especially when strongly overlapping signals move together during optimization. Inspect site contributions at the original field. They sum to the fitted spectrum.
+
+For other treatments of large spin systems, see [Castillo et al. on fragmentation](https://doi.org/10.1016/j.jmr.2010.12.008) and [Kuprov on simulation methods](https://doi.org/10.1002/mrc.4660). The limits and partition rule above describe ReNMR.
 
 ## When the fitted peaks are too short
 

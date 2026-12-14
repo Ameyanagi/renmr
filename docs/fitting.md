@@ -239,4 +239,10 @@ Try `python3 scripts/sample-overlap.py overlap-example` with the drawing `Cc1ccc
 - **A proton pair needs separate environments.** Use **Edit model** to test a split only if chemically plausible. The a/b labels carry no stereochemical assignment.
 - **Several signals remain.** Try **Compare…** with alternative structures, or [fit a mixture](validation.md) if you have reference systems. Every candidate may be wrong.
 
+### When the drawing contains a large coupled network
+
+**Fit & assign** can now process a network too large for exact diagonalization using [local quantum clusters](spin.md#larger-spin-networks). Open **Review fit** to map the numbered boundary pairs back to the drawing. Check the residual and the highlighted strong-mixing risks before using a fitted J. Exact simulation still stops at its size limit.
+
+Run the [recorded-sample check](../crates/renmr/examples/natural_products.rs) with `cargo run --locked --release -p renmr --example natural_products -- --sites sites.tsv fixtures`. Only the raw ¹H data and the molecular connection table enter the fit. After every fit finishes, the scorer opens the deposited NMR-STAR assignments. It counts each uncontested carbon-bound proton shift (ambiguity code 1) once, requires support of at least 0.4 and a shift error up to 0.05 ppm on the same parent, and includes missing sites in the denominator. Multiple possibilities are reported separately. A low residual by itself cannot confirm atom identity. [L-menthone](https://doi.org/10.13018/BMSE000375) has no uncontested shifts under this rule. Use it to inspect line shapes and the cluster warning, and [jasmonic acid](https://doi.org/10.13018/BMSE000525) to check for misplaced assignments.
+
 See [spin equations and numerical limits](spin.md) for strong coupling, expected line shapes and fitting assumptions.

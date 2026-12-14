@@ -399,6 +399,9 @@ impl Document {
     pub(crate) fn coupling_caution(&self, index: usize) -> Option<&'static str> {
         use spin::{MethyleneReview::*, RelativeSigns};
         let a = self.analysis.as_ref()?;
+        if a.fit.clustered {
+            return Some("cluster approximation");
+        }
         let edge = &a.fit.system.couplings[index];
         let note = match a.fit.methylene {
             Some(Split {
@@ -532,6 +535,9 @@ impl Document {
     // Never infer a calibration from a partial fragment or pooled sites.
     pub(crate) fn suggested_count(&self) -> std::result::Result<usize, &'static str> {
         let a = self.analysis.as_ref().ok_or("Fit a structure first")?;
+        if a.fit.clustered {
+            return Err("Approximate fit · verify H counts independently");
+        }
         if self.area_calibrated() {
             return Err("H count already set");
         }
@@ -3300,7 +3306,7 @@ impl Workspace {
                         if !model.satellites.is_empty() {
                             return Err("External satellite pairs require Fit near starts.".into());
                         }
-                        spin::fit_from_with_cancel(
+                        spin::refine_assignment_with_cancel(
                             &fit_prior,
                             &initial,
                             &ppm,
@@ -3602,6 +3608,8 @@ impl Workspace {
                             "Poor spectral fit. Review unexplained signals."
                         } else if a.conflict() {
                             "Check structure. The independent shift and signal count screen found a conflict."
+                        } else if a.fit.clustered {
+                            "Approximate fit. Review the couplings between clusters."
                         } else {
                             "Fit complete. Review residual and assignments."
                         }

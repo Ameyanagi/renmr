@@ -668,6 +668,7 @@ pub fn check_after_fit(
     // A split must preserve the number of nuclei on every original parent.
     let sites = &fit.system.spins;
     if fit.poor_match
+        || fit.clustered
         || fit.local_review.is_some()
         || fit.relative_error > LINE_FRACTION
         || !fit.unexplained_ppm.is_empty()

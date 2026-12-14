@@ -328,6 +328,9 @@ impl Workspace {
                                         |e| format!("{:.1}%", 100. * e),
                                     ),
                                 ));
+                            if a.fit.clustered {
+                                items = items.push(sub("Cluster approximation · mixing between groups omitted. Review J before use.").color(WARN));
+                            }
                             if let Some(review) = a.fit.methylene {
                                 use renmr::spin::{MethyleneReview, RelativeSigns};
                                 let (note, color) = match review {
@@ -1455,6 +1458,19 @@ impl Workspace {
                             "Local fit · starts ±22 Hz",
                             format!("{:.2}%", error * 100.),
                         ));
+                    }
+                    if a.fit.clustered {
+                        let key = (0..a.prediction.atom_ids.len())
+                            .map(|i| {
+                                format!(
+                                    "{} = {}",
+                                    i + 1,
+                                    crate::simulation::site_label(self, &a.prediction, i)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        items = items.push(sub(format!("Cluster site numbers    {key}")));
                     }
                     for warning in &a.fit.warnings {
                         items = items.push(sub(warning).color(WARN))
