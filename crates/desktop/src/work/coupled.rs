@@ -28,6 +28,7 @@ impl Splitting {
     pub fn label(&self) -> &'static str {
         match self.fit.evidence {
             Evidence::Resolved => "Splitting resolved",
+            Evidence::Unresolved if self.fit.poor_window => "Poor window fit",
             Evidence::Unresolved => "Splitting uncertain",
             Evidence::NoSignal => "No supported signal",
         }
@@ -181,7 +182,9 @@ impl Splitting {
         )
         .unwrap();
         out.push_str("Structure and selected range supply the topology and center bounds. All |J| start at zero. Alternatives include no splitting.\n");
-        if fit.evidence != Evidence::NoSignal {
+        if fit.poor_window {
+            writeln!(out,"Window residual {:.3}% of detrended L2 norm. Center, width and coupling estimates withheld.",100.*fit.relative_error).unwrap();
+        } else if fit.evidence != Evidence::NoSignal {
             writeln!(
                 out,
                 "Center {:.6} ppm   FWHM {:.4} Hz   Window residual {:.3}% of detrended L2 norm",
@@ -200,6 +203,7 @@ impl Splitting {
             .unwrap();
             match self.groups.iter().position(|&g| g == i) {
                 None => out.push_str("excluded as decoupled\n"),
+                Some(_) if fit.poor_window => out.push_str("withheld for window mismatch\n"),
                 Some(j) => {
                     let hz = fit.passive[j].couplings[0].1.abs();
                     if hz == 0. || fit.evidence == Evidence::NoSignal {

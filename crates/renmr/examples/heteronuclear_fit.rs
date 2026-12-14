@@ -57,18 +57,25 @@ fn main() -> Result<(), Box<dyn Error>> {
         let start = Instant::now();
         let fit = heteronuclear::fit(&active, &groups, &ppm, &trace, axis.frequency_mhz, 500.)?;
         let j = fit.passive[0].couplings[0].1.abs();
-        println!(
-            "{isotope}  {:.6} MHz  {:?}  center {:.5} ppm  |J| {:.4} Hz  local SD {}  FWHM {:.3} Hz  relative error {:.4}  {} ms",
-            axis.frequency_mhz,
-            fit.evidence,
-            fit.system.spins[0].ppm,
-            j,
-            fit.passive_sd_hz[0][0]
-                .map_or_else(|| "unavailable".into(), |sd| format!("{sd:.4} Hz")),
-            fit.system.linewidth_hz,
-            fit.relative_error,
-            start.elapsed().as_millis()
-        );
+        if fit.poor_window || fit.evidence == heteronuclear::Evidence::NoSignal {
+            println!(
+                "{isotope}  {:.6} MHz  {:?}  parameters withheld  relative error {:.4}",
+                axis.frequency_mhz, fit.evidence, fit.relative_error
+            );
+        } else {
+            println!(
+                "{isotope}  {:.6} MHz  {:?}  center {:.5} ppm  |J| {:.4} Hz  local SD {}  FWHM {:.3} Hz  relative error {:.4}  {} ms",
+                axis.frequency_mhz,
+                fit.evidence,
+                fit.system.spins[0].ppm,
+                j,
+                fit.passive_sd_hz[0][0]
+                    .map_or_else(|| "unavailable".into(), |sd| format!("{sd:.4} Hz")),
+                fit.system.linewidth_hz,
+                fit.relative_error,
+                start.elapsed().as_millis()
+            );
+        }
         for warning in processed.warnings.iter().chain(&fit.warnings) {
             println!("  {warning}");
         }
