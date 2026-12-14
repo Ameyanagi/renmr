@@ -901,6 +901,8 @@ impl Workspace {
                     .style(flat(false)),
                 );
                 if self.acquisition {
+                    body=body.push(hint(detail("Input ID",d.input_id()[..16].to_owned()),
+                        "First 16 digits of the decoded input SHA-256. Export the study report for the full ID."));
                     for (label, value) in [
                         ("Vendor", s.vendor.clone()),
                         ("Experiment", s.experiment.clone()),

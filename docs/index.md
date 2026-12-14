@@ -42,4 +42,15 @@ The extra correlation is evidence worth investigating. The deposited drawing sho
 
 Use **Export** to save the study report or a CSV. Check the report for applied processing settings and unresolved evidence. The active session lives in memory. Export before closing or trying a different model.
 
+### Identify the input behind a report
+
+Under **Experiments → Acquisition**, the first 16 hexadecimal digits of **Input ID** identify the decoded spectrum or FID. Compare the complete SHA-256 in the study report when two acquisitions have the same display name. Reprocessing or changing the structure leaves that ID unchanged. Subtraction produces a new signal, with its own ID. The report identifies the current structure even before fitting. Development packages record the source commit when the build provides it.
+
+The input ID does not cover filenames, vendor file headers, individual processing steps or the structure. Retain the vendor data for reproduction. To recompute version 1, hash these bytes in order, with little-endian unsigned 64-bit counts and IEEE 754 binary64 values.
+
+1. ASCII `ReNMR input v1`, one zero byte, one byte for the processed flag, then the axis count.
+2. For each axis, direct first, append the UTF-8 nucleus byte count and bytes, point count, sweep width in Hz, frequency in MHz, center in ppm and delay in points. Append a mode byte (Direct 0, QF 1, States 2, States-TPPI 3, Echo-Antiecho 4, TPPI 5) and one conjugation flag byte. Flags use 0 or 1.
+3. Append each decoded complex sample as real then imaginary, direct axis fastest.
+
+
 The example recordings and structure come from [BMRB bmse000944](https://doi.org/10.13018/BMSE000944). See [licenses and attribution](licenses.md).
