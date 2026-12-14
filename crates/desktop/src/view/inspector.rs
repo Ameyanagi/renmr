@@ -195,6 +195,8 @@ impl Workspace {
                                                 a.local_title()
                                             } else if a.conflict() {
                                                 "Poor match"
+                                            } else if a.pooled_overlap() {
+                                                "Review CH₂ overlap"
                                             } else if a.unresolved_protons() {
                                                 "Check ¹H overlap"
                                             } else {
@@ -205,6 +207,7 @@ impl Workspace {
                                                 RED
                                             } else if a.local_error.is_some()
                                                 || a.unresolved_protons()
+                                                || a.pooled_overlap()
                                             {
                                                 WARN
                                             } else {
@@ -238,9 +241,10 @@ impl Workspace {
                             if let Some(review) = a.fit.methylene {
                                 use renmr::spin::{MethyleneReview, RelativeSigns};
                                 let (note, color) = match review {
-                                    MethyleneReview::Unresolved => {
-                                        ("CH₂ pooled · check residuals before using J", WARN)
-                                    }
+                                    MethyleneReview::Unresolved => (
+                                        "Pooled CH₂ · inspect overlapping lines before using J",
+                                        WARN,
+                                    ),
                                     MethyleneReview::Split {
                                         local_residual: true,
                                         ..
@@ -382,7 +386,28 @@ impl Workspace {
                                         .groups
                                         .iter()
                                         .filter(|m| d.area_reading(m, Some(g)).discrepancy);
-                                    let (label, color, target) = if !d.area_calibrated() {
+                                    let (label, color, target) = if let Some(first) = issues.next()
+                                    {
+                                        let count = 1 + issues.count();
+                                        let noun = if count == 1 {
+                                            "discrepancy"
+                                        } else {
+                                            "discrepancies"
+                                        };
+                                        let metric = if d.area_calibrated() {
+                                            "H-count"
+                                        } else {
+                                            "ratio"
+                                        };
+                                        (
+                                            format!(
+                                                "{count} {metric} {noun} · inspect {:.3} ppm ›",
+                                                first.ppm
+                                            ),
+                                            WARN,
+                                            first.ppm,
+                                        )
+                                    } else if !d.area_calibrated() {
                                         (
                                             format!(
                                                 "Set H count for {:.3} ppm in Signals ›",
@@ -390,21 +415,6 @@ impl Workspace {
                                             ),
                                             BLUE,
                                             g.ppm,
-                                        )
-                                    } else if let Some(first) = issues.next() {
-                                        let count = 1 + issues.count();
-                                        let noun = if count == 1 {
-                                            "discrepancy"
-                                        } else {
-                                            "discrepancies"
-                                        };
-                                        (
-                                            format!(
-                                                "{count} H-count {noun} · inspect {:.3} ppm ›",
-                                                first.ppm
-                                            ),
-                                            WARN,
-                                            first.ppm,
                                         )
                                     } else {
                                         (
@@ -807,6 +817,29 @@ impl Workspace {
                                     .push(sub("Extra lines in this range. Check for overlap."));
                             }
                         }
+                        if self.sheet == Sheet::Signals
+                            && let Some(g) = group
+                        {
+                            let r = d.area_reading(g, d.area_group());
+                            if let Some((observed, expected)) = r.value.zip(r.expected_ratio) {
+                                items = items.push(pair(
+                                    "Ratio · area / model",
+                                    format!(
+                                        "{} / {}",
+                                        crate::work::area_number(observed, 2),
+                                        crate::work::area_number(expected, 2)
+                                    ),
+                                ));
+                            }
+                            if r.combined {
+                                items = items.push(sub(
+                                    "Combined window · several sites contribute to this area.",
+                                ));
+                            }
+                            if r.discrepancy {
+                                items = items.push(sub("Over 15% from model. Check reference, overlap and relaxation.").color(WARN));
+                            }
+                        }
                         if matches!(self.sheet, Sheet::Signals | Sheet::Peaks)
                             && let Some(hint) = d.picks.satellite_hints.iter().find(|h| {
                                 [h.high, h.low, h.parent]
@@ -828,10 +861,29 @@ impl Workspace {
                                     ));
                                 }
                             }
-                            items = items.push(sub("Possible ¹³C satellite pair").color(WARN))
-                                .push(pair("Pair separation",format!("{:.2} Hz",hint.separation_hz)))
-                                .push(links)
-                                .push(sub("Similar shapes and spacing. Other singlets can mimic this pair. Both areas retained."));
+                            items = items
+                                .push(sub("Possible ¹³C satellite pair").color(WARN))
+                                .push(pair(
+                                    "Pair separation",
+                                    format!("{:.2} Hz", hint.separation_hz),
+                                ))
+                                .push(pair(
+                                    "Midpoint − parent",
+                                    format!("{:+.3} Hz", hint.midpoint_offset_hz),
+                                ));
+                            let parent = d.groups[hint.parent].area;
+                            if parent > 0. {
+                                items = items.push(pair(
+                                    "Window areas · high / low",
+                                    format!(
+                                        "{:.2}% / {:.2}%",
+                                        100. * d.groups[hint.high].area / parent,
+                                        100. * d.groups[hint.low].area / parent
+                                    ),
+                                ));
+                            }
+                            items = items.push(links)
+                                .push(sub("Percent of parent area. Nearby tails can inflate these windows. Other singlets can mimic a pair."));
                         }
                         if satellites.is_some() {
                             items = items.push(

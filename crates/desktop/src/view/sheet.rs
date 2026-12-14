@@ -671,12 +671,22 @@ impl Workspace {
                             let count = reading
                                 .model_h
                                 .map_or_else(|| "—".into(), |n| n.to_string());
-                            content = content.push(if reading.discrepancy {
-                                hint(num(format!("{count} *")).width(Fill).align_x(Right).color(WARN),
-                                    "Relative H differs from model H by over 15%. Check the reference, overlap or relaxation.")
+                            let count = if reading.combined {
+                                format!("{count} total")
                             } else {
-                                cell(count)
-                            });
+                                count
+                            };
+                            content = content.push(if reading.discrepancy {
+                            let tip = reading.expected_ratio.map_or_else(
+                                || "Relative H differs from model H by over 15%. Check the reference, overlap or relaxation.".into(),
+                                |ratio| format!("Model area ratio {ratio:.2}. Difference above 15%. Check the reference, overlap or relaxation.")
+                            );
+                            hint(num(format!("{count} *")).width(Fill).align_x(Right).color(WARN), tip)
+                        } else if reading.combined {
+                            hint(cell(count), "Combined window. Several fitted sites contribute to this area.")
+                        } else {
+                            cell(count)
+                        });
                         }
                         record(p, None, content, None);
                     }

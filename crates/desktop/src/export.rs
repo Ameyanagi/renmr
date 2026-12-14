@@ -746,45 +746,34 @@ fn text_report(
             let value = reading
                 .value
                 .map_or_else(|| "—".into(), |v| crate::work::area_number(v, 2));
-            let note = match reading.origin {
-                "Unexplained" if reading.discrepancy => {
-                    "Differs by >15% from model H · check normalization, overlap or relaxation"
-                }
-                "Unexplained" => "—",
-                origin => origin,
-            };
-            let note = if d.picks.below_cutoff(m.interval_ppm) {
-                let weak = "Below auto cutoff for height or prominence · noise and nearby tails can bias the area";
-                if note == "—" {
-                    weak.into()
-                } else {
-                    format!("{note} · {weak}")
-                }
+            let mut notes = Vec::new();
+            if reading.origin != "Unexplained" {
+                notes.push(reading.origin.to_owned());
+            } else if reading.discrepancy {
+                notes.push(match reading.expected_ratio {
+                Some(ratio) => format!("Area ratio differs by >15% from model ratio {ratio:.2} · check reference, overlap or relaxation"),
+                None => "Differs by >15% from model H · check normalization, overlap or relaxation".into()
+            });
+            }
+            if reading.combined {
+                notes.push("Combined window · model H sums several fitted sites".into());
+            }
+            if d.picks.below_cutoff(m.interval_ppm) {
+                notes.push("Below auto cutoff for height or prominence · noise and nearby tails can bias the area".into());
+            }
+            if let Some(h) = d.satellite_for(m.ppm) {
+                notes.push(format!(
+                "Possible ¹³C satellite of {:.5} ppm · pair separation {:.3} Hz · midpoint minus parent {:+.3} Hz",
+                d.groups[h.parent].ppm, h.separation_hz, h.midpoint_offset_hz
+            ));
+            }
+            if let Some(issue) = d.signal_issue(m) {
+                notes.push(format!("{issue} · check integral boundaries"));
+            }
+            let note = if notes.is_empty() {
+                "—".into()
             } else {
-                note.to_owned()
-            };
-            let note = if let Some(h) = d.satellite_for(m.ppm) {
-                let prefix = if note == "—" {
-                    String::new()
-                } else {
-                    format!("{note} · ")
-                };
-                format!(
-                    "{prefix}Possible ¹³C satellite of {:.5} ppm · pair separation {:.3} Hz · midpoint minus parent {:+.3} Hz",
-                    d.groups[h.parent].ppm, h.separation_hz, h.midpoint_offset_hz
-                )
-            } else {
-                note
-            };
-            let note = if let Some(issue) = d.signal_issue(m) {
-                let prefix = if note == "—" {
-                    String::new()
-                } else {
-                    format!("{note} · ")
-                };
-                format!("{prefix}{issue} · check integral boundaries")
-            } else {
-                note
+                notes.join(" · ")
             };
             let count = reading
                 .model_h
@@ -1190,6 +1179,21 @@ mod tests {
         let report = String::from_utf8(encode(d, true, &w.source, None).1).unwrap();
         let relative = quartet.area * d.area_units as f64 / d.area_group().unwrap().area;
         assert!(report.contains(&format!("{relative:.2}\t2\tDiffers by >15%")));
+        assert!(report.contains("Combined window · model H sums several fitted sites"));
+        let mut combined = quartet.clone();
+        d.area_units = 1;
+        d.area_basis = crate::work::AreaBasis::Ratio;
+        let reference = d.area_group().unwrap();
+        let expected = 2. / d.model_h(reference).unwrap() as f64;
+        combined.area = 1.19 * expected * reference.area;
+        let r = d.area_reading(&combined, Some(reference));
+        assert!(r.combined && r.discrepancy);
+        assert_eq!(r.expected_ratio, Some(expected));
+        assert!((r.value.unwrap() - 1.19 * expected).abs() < 1e-9);
+        assert!(!d.area_calibrated());
+        combined.area = 1.11 * expected * reference.area;
+        assert!(!d.area_reading(&combined, Some(reference)).discrepancy);
+        assert!(!d.area_reading(&combined, None).discrepancy);
         Arc::get_mut(d.analysis.as_mut().unwrap())
             .unwrap()
             .fit
