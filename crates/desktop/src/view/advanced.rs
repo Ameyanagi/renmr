@@ -637,6 +637,14 @@ impl Workspace {
                     } else {
                         let adjust = |i: usize, range: f64| {
                             let value = self.params[i].trim().parse::<f64>().unwrap_or(0.);
+                            // A wideband 19F correction can exceed a turn. Keep a
+                            // stable range when switching from Auto to manual.
+                            let range =
+                                if !o.auto_phase && i == 1 && d.applied_phase()[1].abs() > range {
+                                    range * (d.applied_phase()[1].abs() / range).ceil()
+                                } else {
+                                    range
+                                };
                             let slider = iced::widget::slider(
                                 -range..=range,
                                 value.clamp(-range, range),

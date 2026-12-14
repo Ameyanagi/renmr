@@ -131,6 +131,20 @@ When ordinary phase estimation cannot identify usable lines, ReNMR tries progres
 
 The illustrated PSS mixture from [Sherstiuk et al., CORA data1275](https://doi.org/10.34810/data1275) is a proton-coupled ³¹P experiment acquired with `zg30`. The estimated phase is −82.0° at both settings. Peak S/N rises from 6.4 to 15.3, but one of three major maxima moves outside the matching tolerance. More visible peaks do not guarantee more accurate positions.
 
+### Review separated fluorine multiplets
+
+On an unsigned raw ¹⁹F sweep, several crowded multiplets can point to a phase slope that an isolated line cannot determine. The second check compares each group's central area with its complex wings and looks for a common phase ramp. It runs only with 3–12 strong groups spanning 5–10% of the sweep and an existing automatic phase estimate. The maximum phase discrepancy must fall below 0.12 radians, and the revised negative excursion must be less than half its original size. The first-order estimate can exceed one turn over the entire sweep.
+
+[![Original constant phase on ¹⁹F of a PSS mixture. Some intense groups point down.](images/fluorine-before.png)](images/fluorine-before.png)
+
+[![The same FID phased from several multiplets. A notice asks for an independent polarity check.](images/fluorine-after.png)](images/fluorine-after.png)
+
+This ¹⁹F experiment from [Sherstiuk et al., CORA data1275](https://doi.org/10.34810/data1275) is `PSS_2DTE-c-C6F5-Pd`. Its negative excursion fell from 52.5% to 5.9% and its major peak matches increased from 6 to 25 of 27. For the free ligand, negative excursion fell from 45.0% to 0.37% while major matches fell from 4 to 3 of 8. Inspect the weak signals away from the strong groups. A smaller negative excursion alone cannot establish the correct phase.
+
+To test a manual variation, switch off **Automatic phase**. The fields now hold the applied angles. Shift-click near a trusted peak, drag vertically to rotate the phase and check the distant groups. Use **Auto** beside phase to revert the draft, or **Undo** after applying. Manual and mixed-sign data bypass this automatic revision.
+
+For a reproducible stress test, run `cargo run --release --locked -p renmr --example fluorine_phase -- 523641880 192`. It builds 19 families of synthetic time signals. Each trial reports the worst angular error across all injected transitions. Include missing estimates and unchanged trials when assessing overall coverage.
+
 ### Check against deposited spectra
 
 The [panel downloader](../scripts/fetch-multinuclear.py) fetches 52 CC0 Bruker acquisitions, including palladium complexes and free phosphines, from [CORA data1275](https://doi.org/10.34810/data1275), [CORA data1278](https://doi.org/10.34810/data1278), Chemotion and [GRO.data](https://doi.org/10.25625/AQY3SI). It records the source IDs and archive members under `target/multinuclear/index.tsv`. Use Python 3 and `bsdtar` with RAR5 support for the GRO.data pair. Run these commands from the repository root.

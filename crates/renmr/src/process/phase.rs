@@ -542,3 +542,119 @@ pub(super) fn broad_phase(
     }
     None
 }
+
+// A single fitted pole in a crowded multiplet can give a seriously
+// biased local angle. For wide 19F sweeps, compare well-separated
+// groups using the even and odd parts of each entire complex pattern.
+// Absorption contributes a central area. Its far dispersion wings
+// contribute an antisymmetric difference in quadrature.
+pub(super) fn cluster_phase(data: &[C], retained: f64, current: [f64; 2]) -> Option<[f64; 2]> {
+    let n = data.len();
+    let r = n / 800;
+    if r as f64 * retained < 12. {
+        return None;
+    }
+    let mut power: Vec<_> = data.iter().map(|z| z.norm_sqr()).collect();
+    let peak = power.iter().copied().fold(0., f64::max);
+    let floor = (*power.select_nth_unstable_by(n / 2, f64::total_cmp).1
+        / (2. * std::f64::consts::LN_2))
+        .sqrt();
+    let cutoff = (8. * floor).powi(2).max(0.15_f64.powi(2) * peak);
+    // Group significant samples across gaps up to 1/800 sweep.
+    // The same half-width defines the signal and flanking windows.
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for (i, z) in data.iter().enumerate() {
+        if z.norm_sqr() <= cutoff {
+            continue;
+        }
+        if let Some((_, last)) = groups.last_mut()
+            && i - *last <= r
+        {
+            *last = i;
+        } else {
+            groups.push((i, i));
+        }
+    }
+    if !(3..=12).contains(&groups.len()) {
+        return None;
+    }
+    let mut angles: Vec<(usize, f64)> = Vec::new();
+    for &(lo, hi) in &groups {
+        let mut w = 0.;
+        let mut sum = 0.;
+        for (i, z) in data[lo..=hi].iter().enumerate() {
+            if z.norm_sqr() > cutoff {
+                w += z.norm_sqr();
+                sum += z.norm_sqr() * (lo + i) as f64;
+            }
+        }
+        let i = (sum / w).round() as usize;
+        if i < 2 * r
+            || i + 2 * r >= n
+            || lo <= i - r
+            || hi >= i + r
+            || angles.last().is_some_and(|&(j, _)| i - j < 4 * r)
+        {
+            return None;
+        }
+        // Equal areas on both sides remove an affine background
+        // from the central integral. Require independent support
+        // from the antisymmetric wings over at least 12 raw bins.
+        let center = data[i - r..i + r].iter().sum::<C>();
+        let left = data[i - 2 * r..i - r].iter().sum::<C>();
+        let right = data[i + r..i + 2 * r].iter().sum::<C>();
+        let even = center - left - right;
+        let odd = (right - left) * C::i();
+        let scale = floor * (r as f64 / retained).sqrt();
+        if even.norm() < 10. * scale
+            || odd.norm() < 4. * scale
+            || wrap(even.arg() - odd.arg(), TAU).abs() > 0.30
+        {
+            return None;
+        }
+        angles.push((i, -(even / even.norm() + odd / odd.norm()).arg()));
+    }
+    // Allow up to five phase turns over a wide sweep. A narrow
+    // cluster cannot constrain a ramp, and above 10% the angle
+    // between endpoints can wrap by more than a half-turn.
+    let span = (angles.last()?.0 - angles[0].0) as f64 / n as f64;
+    if !(0.05..=0.10).contains(&span) {
+        return None;
+    }
+    let first = angles[0].1;
+    let (mut sx, mut sy, mut sxx, mut sxy) = (0., 0., 0., 0.);
+    for &(i, a) in &angles {
+        let x = i as f64 / n as f64 - 0.5;
+        let y = first + wrap(a - first, TAU);
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+    }
+    let k = angles.len() as f64;
+    let b = (k * sxy - sx * sy) / (k * sxx - sx * sx);
+    let a = wrap((sy - b * sx) / k, TAU);
+    if b.abs() > 5. * TAU || b.abs() * span > 2.65 {
+        return None;
+    }
+    let error = |[u, v]: [f64; 2]| {
+        angles
+            .iter()
+            .map(|&(i, t)| wrap(t - u - v * (i as f64 / n as f64 - 0.5), TAU).abs())
+            .fold(0., f64::max)
+    };
+    if error([a, b]) > 0.12 || error(current) < 0.70 {
+        return None;
+    }
+    // The primary phase must also have substantial negative signal,
+    // relieved by the proposed rotation on the same complex samples.
+    let negative = |[u, v]: [f64; 2]| {
+        data.iter()
+            .enumerate()
+            .filter(|(_, z)| z.norm_sqr() > cutoff)
+            .map(|(i, z)| -(z * C::from_polar(1., u + v * (i as f64 / n as f64 - 0.5))).re)
+            .fold(0., f64::max)
+    };
+    let old = negative(current);
+    (old > 0.2 * peak.sqrt() && negative([a, b]) < 0.5 * old).then_some([a, b])
+}
