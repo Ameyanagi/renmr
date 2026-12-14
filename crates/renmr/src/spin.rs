@@ -8,6 +8,7 @@ use std::ops::Range;
 mod detect;
 mod fragment;
 pub mod heteronuclear;
+mod placement;
 mod regions;
 mod splittings;
 pub use detect::{LocalReview, WeakTrial};
@@ -1122,6 +1123,14 @@ fn fit_trace(
             starts.push(trace.seed(reverse, 2. * system.linewidth_hz, &cancelled)?);
         }
     }
+    let volume_search = matches!(mode, FitModel::Assignment)
+        && !edited
+        && system.spins.len() >= 3
+        && !trace.peaks.is_empty();
+    if volume_search {
+        starts.push(trace.area_start(2.5, 1., &cancelled)?);
+        starts.push(trace.area_start(1., 0.85, &cancelled)?);
+    }
     let mut ranked = Vec::new();
     for (i, candidate) in starts.into_iter().enumerate() {
         let score = trace.evaluate(&candidate)?.0;
@@ -1129,7 +1138,11 @@ fn fit_trace(
     }
     ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.total_cmp(&b.1)));
     let mut finalists = Vec::new();
-    for (candidate, score, _) in ranked.into_iter().take(if edited { 3 } else { 2 }) {
+    for (candidate, score, _) in
+        ranked
+            .into_iter()
+            .take(if edited || volume_search { 3 } else { 2 })
+    {
         finalists.push(trace.refine(candidate, score, &cancelled)?);
     }
     let (best, score) = finalists
@@ -1146,7 +1159,15 @@ fn fit_trace(
         finalists.push((start, score));
     }
     finalists.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let (system, _) = finalists.pop().unwrap();
+    let (mut system, shared_score) = finalists.pop().unwrap();
+    if volume_search
+        && let Some((swapped, cost)) = trace.exchange(&system, shared_score, &cancelled)?
+    {
+        let (mut trial, _) = trace.refine(swapped, cost, &cancelled)?;
+        trace.polish(&mut trial, &cancelled)?;
+        finalists.push((system, shared_score));
+        system = trial;
+    }
     let (score, unit_scale) = trace.evaluate(&system)?;
     let scale = unit_scale * max;
     let mut simulated: Vec<_> = trace.model.iter().map(|&x| scale * x).collect();

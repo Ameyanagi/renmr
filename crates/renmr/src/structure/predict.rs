@@ -135,7 +135,7 @@ impl Molecule {
         }
         let mut couplings = vec![];
         if proton {
-            warnings.push("Approximate ¹H priors. Protons sharing a parent are pooled. Diastereotopic shifts and most long-range couplings are omitted.".into());
+            warnings.push("Empirical ¹H shifts start with one site per parent. The initial model omits most long-range couplings.".into());
             if exchange {
                 warnings.push("Exchangeable OH/NH/SH positions and integrals can vary. Their couplings are omitted.".into());
             }
@@ -209,8 +209,17 @@ impl Molecule {
 
     fn shifts(&self, i: usize, g: &Neighbors) -> ((f64, f64), (f64, f64)) {
         let atom = &self.atoms[i];
+        let attached = |i: usize, element: &str, order: u8| {
+            g[i].iter()
+                .any(|&(j, o)| self.atoms[j].element == element && o == order)
+        };
+        let carbonyl = |i: usize| self.atoms[i].element == "C" && attached(i, "O", 2);
         if atom.element != "C" {
             let h = match atom.element.as_str() {
+                // An absent acid proton should remain unsupported instead of
+                // moving to a crowded aliphatic band under the general OH prior.
+                "O" if g[i].iter().any(|&(j, _)| carbonyl(j)) => return ((11.5, 1.), (0., 0.)),
+                "O" if g[i].iter().any(|&(j, _)| self.atoms[j].aromatic) => 8.,
                 "O" => 4.,
                 "N" => 3.,
                 _ => 2.,
@@ -220,11 +229,6 @@ impl Molecule {
         if atom.aromatic {
             return self.aromatic_shifts(i, g);
         }
-        let attached = |i: usize, element: &str, order: u8| {
-            g[i].iter()
-                .any(|&(j, o)| self.atoms[j].element == element && o == order)
-        };
-        let carbonyl = |i: usize| attached(i, "O", 2);
         let heavy = g[i]
             .iter()
             .filter(|&&(j, _)| self.atoms[j].element != "H")
@@ -245,7 +249,7 @@ impl Molecule {
             (2.5, if attached(i, "N", 3) { 118. } else { 80. })
         } else if g[i].iter().any(|&(_, o)| o == 2) {
             (
-                if heavy == 1 { 5. } else { 5.8 },
+                if heavy == 1 { 5. } else { 5.5 },
                 if heavy == 1 { 115. } else { 135. },
             )
         } else if attached(i, "O", 1) {
@@ -292,6 +296,14 @@ impl Molecule {
             (2.6, 32.)
         } else {
             let acyl = g[i].iter().filter(|&&(j, _)| carbonyl(j)).count();
+            // Adjacent non-aromatic C=C bonds shift even saturated sites.
+            // See doi:10.3390/molecules22101663 for isolated and bis-allylic CH₂.
+            let alkenes = g[i]
+                .iter()
+                .filter(|&&(j, _)| {
+                    self.atoms[j].element == "C" && !self.atoms[j].aromatic && attached(j, "C", 2)
+                })
+                .count();
             if acyl >= 2 {
                 (3.4, 50.)
             } else if acyl == 1 {
@@ -301,6 +313,14 @@ impl Molecule {
                 )
             } else if g[i].iter().any(|&(j, _)| self.atoms[j].aromatic) {
                 if heavy == 1 { (2.35, 21.) } else { (2.7, 35.) }
+            } else if alkenes >= 2 {
+                (2.75, 26.)
+            } else if alkenes == 1 {
+                match heavy {
+                    1 => (1.7, 20.),
+                    2 => (2.05, 30.),
+                    _ => (2.2, 35.),
+                }
             } else if heavy == 1 {
                 let beta = g[i]
                     .iter()

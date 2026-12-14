@@ -43,6 +43,12 @@ The practice trace is a synthetic 500 MHz spectrum with noise and a strong unrel
 
 The usual whole-trace fit pools protons on each parent. For a single connected network of 2–5 carbon-bound CH and CH₂ protons, the automatic path keeps that simpler result when all sites are well supported (at least 70% support, no poor-match flag, at most 25% full residual). Otherwise it tests separate CH₂ sites. Larger networks and exchangeable groups use the whole-trace model. One additional whole-trace test covers a single coupled CH₃–CH–CH₂ chain with optional singlets.
 
+When the starting model has at least three sites and automatic placement is available, ReNMR also tries two [area-based starting arrangements](../crates/renmr/src/spin/placement.rs). Each proposed site accounts for part of the available area near measured peaks. This discourages stacking unrelated groups on one tall line. The guesses assume different amounts of broadening and usable signal. They compete with the usual starts under the same quantum fit objective. Your saved integrals, picked lines and reference count stay separate.
+
+One additional test exchanges the positions of two free sites with the same H count on systems with at most 16 sites and at least one coupling. Each shift must fall within the other site's allowed range. The connections and labels stay attached to their original atoms. The fitter refines the best improving exchange. These tests leave manually edited starts and fixed shifts alone.
+
+The empirical starts distinguish protons next to one or two nonaromatic double bonds. See the [discussion of allylic and bis-allylic shifts](https://doi.org/10.3390/molecules22101663) for the chemical motivation. Carboxylic OH starts at 11.5 ppm with a 1 ppm prior width to keep a missing acid proton from moving into the aliphatic signals. These settings are heuristics. Check the solvent, reference, exchange and overlap before interpreting a match.
+
 ### Inspect the two methylene protons in PGMEA
 
 1. Run `python3 scripts/sample-measurements.py target/practice` with NumPy installed. Open **PGMEA-overlap.dx**. Paste `CC(COC)OC(=O)C` in **Structure** and select **Fit & assign**. Leave all starts at their defaults.
