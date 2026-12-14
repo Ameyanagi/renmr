@@ -511,6 +511,9 @@ impl Workspace {
                                 .push(lens.map(move |_| Msg::Inspect(center)))
                                 .push(pair(unit, relative))
                                 .push(pair("Area · a.u. × ppm", format!("{area:.4e}")));
+                            if d.picks.below_cutoff([lo, hi]) {
+                                items = items.push(sub("Weak manual line inside. Check noise and baseline before trusting the area.").color(WARN));
+                            }
                             let mut inside =
                                 d.peaks.iter().copied().filter(|p| (lo..=hi).contains(p));
                             if let Some(p) = inside.next() {
@@ -562,6 +565,13 @@ impl Workspace {
                         }) * 6.)
                             .max(40.)
                             .max(18. * d.spectrum.axes[0].step_ppm() * freq);
+                        let span = if (line || d.picks.below_cutoff([p, p]))
+                            && group.is_none_or(|g| g.label == "s")
+                        {
+                            Lens::line_span_hz(&d.spectrum.axes[0], &d.peaks, p, span)
+                        } else {
+                            span
+                        };
                         let satellites = d
                             .analysis
                             .as_ref()
@@ -620,19 +630,8 @@ impl Workspace {
                             )
                             .push(
                                 row![
-                                    txt(
-                                        if line {
-                                            format!(
-                                                "{:.5}",
-                                                if p.abs() < 0.000005 { 0. } else { p }
-                                            )
-                                        } else {
-                                            shift(p)
-                                        },
-                                        22.,
-                                        INK
-                                    )
-                                    .font(MED),
+                                    txt(if line { d.line_shift(p) } else { shift(p) }, 22., INK)
+                                        .font(MED),
                                     sub("ppm"),
                                     gap(),
                                     txt(
@@ -659,14 +658,10 @@ impl Workspace {
                                 .align_y(Center),
                             )
                             .push(lens.map(move |_| Msg::Inspect(p)));
-                        if line
-                            && d.picks.manual(p)
-                            && d.picks
-                                .lines()
-                                .iter()
-                                .any(|l| l.ppm == p && l.height.abs() < d.picks.threshold)
+                        if line && d.picks.below_cutoff([p, p])
+                            || !line && group.is_some_and(|g| d.picks.below_cutoff(g.interval_ppm))
                         {
-                            items = items.push(sub("Below the automatic cutoff. Check the local noise and baseline.").color(WARN));
+                            items = items.push(sub("Below auto cutoff. Check noise and nearby tails before trusting this area.").color(WARN));
                         }
                         if line && let Some(g) = group {
                             items = items.push(pair(

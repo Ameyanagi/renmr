@@ -74,6 +74,28 @@ impl Picks {
     pub fn manual(&self, ppm: f64) -> bool {
         self.edits.values().flatten().any(|p| p.ppm == ppm)
     }
+    pub fn below_cutoff(&self, [lo, hi]: [f64; 2]) -> bool {
+        self.edits
+            .values()
+            .flatten()
+            .any(|p| (lo..=hi).contains(&p.ppm) && p.height.abs() < self.threshold)
+    }
+    pub fn missing_notice(&self) -> Option<String> {
+        let count = self.edits.values().filter(|p| p.is_none()).count();
+        if count == 0 {
+            return None;
+        }
+        let mut note = format!(
+            "{count} auto {} omitted",
+            if count == 1 { "line" } else { "lines" }
+        );
+        if let Some(first) = self.automatic.first()
+            && self.edits.get(&first.index).is_some_and(Option::is_none)
+        {
+            note.push_str(&format!(" · strongest at {:.3} ppm", first.ppm));
+        }
+        Some(note)
+    }
     pub fn lines(&self) -> Vec<Peak> {
         let mut lines: Vec<_> = self
             .automatic
@@ -88,6 +110,14 @@ impl Picks {
 }
 
 impl Document {
+    // Show one digit past the sample spacing for the interpolated apex.
+    // Keep the underlying floating-point coordinates for fits and exports.
+    pub(crate) fn line_shift(&self, ppm: f64) -> String {
+        let step = self.spectrum.axes[0].step_ppm();
+        let digits = (1. - step.log10().floor()).clamp(2., 5.) as usize;
+        let cutoff = 0.5 * 10_f64.powi(-(digits as i32));
+        format!("{:.digits$}", if ppm.abs() < cutoff { 0. } else { ppm })
+    }
     pub(super) fn regroup(&mut self) {
         let lines = self.picks.lines();
         self.peaks = lines.iter().map(|p| p.ppm).collect();
@@ -312,8 +342,8 @@ impl Workspace {
                 let mut message = if lines.len() == 1 {
                     let p = lines[0];
                     format!(
-                        "Picked {:.5} ppm{}",
-                        p.ppm,
+                        "Picked {} ppm{}",
+                        d.line_shift(p.ppm),
                         if p.height.abs() < picks.threshold {
                             " · below auto threshold, check noise"
                         } else {
@@ -325,7 +355,9 @@ impl Workspace {
                 };
                 if let Some(level) = cutoff {
                     message.push_str(&format!(
-                        " · threshold {:+.3}% of max",
+                        " · {:.3}–{:.3} ppm · threshold {:+.3}% of max",
+                        a.max(b),
+                        a.min(b),
                         level * picks.percent
                     ));
                 }
@@ -343,7 +375,7 @@ impl Workspace {
                 } else {
                     picks.edits.remove(&p.index);
                 }
-                format!("Removed {:.5} ppm · Undo restores it", ppm)
+                format!("Removed {} ppm · Undo restores it", d.line_shift(ppm))
             }
             Msg::AutoPeaks => {
                 if !picks.edited() {
@@ -635,6 +667,66 @@ mod tests {
     use crate::work::{Msg, Sheet, Workspace};
     use renmr::{Axis, C, Dataset};
     use std::f64::consts::{PI, TAU};
+
+    #[test]
+    fn trace_picks_and_incomplete_lists_survive_export_and_undo() {
+        let axis = Axis {
+            points: 8192,
+            nucleus: "1H".into(),
+            frequency_mhz: 500.,
+            width_hz: 2048.,
+            center_ppm: 4.,
+            ..Default::default()
+        };
+        let raw = Dataset {
+            data: (0..axis.points)
+                .map(|i| {
+                    let line = |x: f64| 1. / (1. + ((axis.ppm(i) - x) * 1000.).powi(2));
+                    C::from(line(4.) + 0.0006 * line(3.2) + 0.05 * line(5.))
+                })
+                .collect(),
+            processed: true,
+            axes: vec![axis],
+            ..Default::default()
+        };
+        let mut w = Workspace::default();
+        w.docs.push(
+            Document::new(
+                "Trace".into(),
+                Arc::new(raw),
+                process::Options {
+                    baseline: false,
+                    auto_phase: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        w.select(0);
+        let report =
+            |w: &Workspace| String::from_utf8(crate::export::workspace_report(w).1).unwrap();
+        assert_eq!(w.docs[0].peaks.len(), 2);
+        let _ = w.update(Msg::PeakPicking);
+        let _ = w.update(Msg::Plot(Action::Pick(3.205, 3.195, None)));
+        assert_eq!(w.docs[0].peaks.len(), 3);
+        let r = report(&w);
+        let row = r
+            .lines()
+            .find(|l| l.starts_with("3.200") && l.contains("\ts\t"))
+            .unwrap();
+        assert!(row.contains("Below auto cutoff"), "{row}");
+        assert!(!row.contains("\t0.00\t"));
+        let _ = w.update(Msg::ClearPeaks);
+        let _ = w.update(Msg::Plot(Action::Pick(5.1, 4.9, Some(0.02))));
+        assert!(w.status.contains("ppm"));
+        assert!(report(&w).contains("1 auto line omitted · strongest at 4.000 ppm"));
+        let _ = w.update(Msg::AutoPeaks);
+        assert!(!report(&w).contains("omitted"));
+        let _ = w.update(Msg::Restore);
+        let _ = w.update(Msg::Restore);
+        let _ = w.update(Msg::Restore);
+        assert_eq!(report(&w), r);
+    }
 
     #[test]
     fn inspect_and_keep_a_ripple_without_changing_the_underlying_data() {

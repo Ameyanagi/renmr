@@ -583,6 +583,11 @@ fn text_report(
                 .map_or_else(|| "—".into(), |val| format!("{val:.5}"));
             writeln!(out, "{}\t{a:.6}\t{b:.6}\t{v:.8e}\t{value}", i + 1).unwrap();
         }
+        for (i, &(hi, lo, _)) in d.regions.iter().enumerate() {
+            if d.picks.below_cutoff([lo, hi]) {
+                writeln!(out,"Region {} includes a line below the auto cutoff. Check baseline and neighboring tails.", i+1).unwrap();
+            }
+        }
     }
     if d.spectrum.axes.len() == 1 {
         writeln!(out,"\nPicked lines in ppm, descending shift\n{} automatic detections (limit 500), {} current peaks · minimum auto excursion {:.4e}\nShift (ppm)\tSample (a.u.)\tHeight (% of largest absolute sample)\tSource",d.picks.total,d.peaks.len(),d.picks.threshold).unwrap();
@@ -600,6 +605,9 @@ fn text_report(
                 }
             )
             .unwrap();
+        }
+        if let Some(note) = d.picks.missing_notice() {
+            writeln!(out, "{note}. Signal groups and areas may be incomplete.").unwrap();
         }
         if d.picks.edited() {
             out.push_str("Signals use edited picks. The spin fit and structure screen use the underlying spectrum independently.\n");
@@ -695,6 +703,16 @@ fn text_report(
                 }
                 "Unexplained" => "—",
                 origin => origin,
+            };
+            let note = if d.picks.below_cutoff(m.interval_ppm) {
+                let weak = "Below auto cutoff · noise and nearby tails can bias the area";
+                if note == "—" {
+                    weak.into()
+                } else {
+                    format!("{note} · {weak}")
+                }
+            } else {
+                note.to_owned()
             };
             let count = reading
                 .model_h

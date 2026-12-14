@@ -372,6 +372,7 @@ impl Document {
         }
         let g = self.area_group()?;
         if g.additional_lines > 0
+            || self.picks.below_cutoff(g.interval_ppm)
             || g.label == "m"
             || self.origin(g.ppm) != "Unexplained"
             || self.local_error(g.ppm)? > 0.15
@@ -442,7 +443,11 @@ impl Document {
         }
         self.groups
             .iter()
-            .filter(|g| g.area > 0. && self.origin(g.ppm) == "Unexplained")
+            .filter(|g| {
+                g.area > 0.
+                    && self.origin(g.ppm) == "Unexplained"
+                    && !self.picks.below_cutoff(g.interval_ppm)
+            })
             .max_by(|a, b| {
                 // Avoid normalizing a whole trace to a visible overlap. Keep
                 // a clean but tiny impurity from outranking a major signal.

@@ -14,7 +14,7 @@ fn cell<'a>(v: impl Into<String>) -> El<'a> {
 fn label<'a>(v: &str) -> El<'a> {
     txt(v, 13., INK).width(Fill).into()
 }
-fn mini(d: &Document, p: f64, residual: bool) -> El<'_> {
+fn mini(d: &Document, p: f64, sheet: Sheet) -> El<'_> {
     let lens: Element<'_, ()> = canvas(Lens {
         highlight: None,
         satellites: None,
@@ -29,6 +29,8 @@ fn mini(d: &Document, p: f64, residual: bool) -> El<'_> {
                 .filter(|&&other| other != p)
                 .map(|&other| (p - other).abs() * mhz)
                 .fold(36., f64::min)
+        } else if sheet == Sheet::Peaks || sheet == Sheet::Signals && d.picks.below_cutoff([p, p]) {
+            Lens::line_span_hz(&d.spectrum.axes[0], &d.peaks, p, 44.)
         } else {
             44.
         },
@@ -36,7 +38,7 @@ fn mini(d: &Document, p: f64, residual: bool) -> El<'_> {
         residual: d
             .analysis
             .as_ref()
-            .filter(|_| residual)
+            .filter(|_| sheet == Sheet::Residual)
             .map(|a| a.fit.residual.as_slice()),
         j: None,
         mini: true,
@@ -187,36 +189,44 @@ impl Workspace {
                 }));
             }
         } else if !self.sheet_hidden && w > if fitted.is_some() { 880. } else { 780. } {
-            tabs = tabs.push(sub(match self.sheet {
-                Signals if d.adjusted_signals => "Edited area bounds".into(),
-                Signals | Peaks => format!(
-                    "{} {} · {}",
-                    d.peaks.len(),
-                    if d.peaks.len() == 1 { "line" } else { "lines" },
-                    if d.picks.edited() {
-                        "edited"
-                    } else {
-                        "automatic"
+            if matches!(self.sheet, Peaks | Signals)
+                && let Some(note) = d.picks.missing_notice()
+            {
+                tabs = tabs.push(hint(sub(if w < 990. {note.split(" · ").next().unwrap().to_owned()} else {note.clone()}).color(WARN),format!("{note}. Signals and integrals may be incomplete. Reset to auto in Peaks to restore the original list.")));
+            } else {
+                tabs = tabs.push(sub(match self.sheet {
+                    Signals if d.adjusted_signals => "Edited area bounds".into(),
+                    Signals | Peaks => format!(
+                        "{} {} · {}",
+                        d.peaks.len(),
+                        if d.peaks.len() == 1 { "line" } else { "lines" },
+                        if d.picks.edited() {
+                            "edited"
+                        } else {
+                            "automatic"
+                        }
+                    ),
+                    Ripples => "Possible truncation · trace unchanged".into(),
+                    Assignments if fitted.is_some() => "Local residual · ±20 Hz".into(),
+                    Assignments => "Select a site to locate its prediction".into(),
+                    Residual => "Height relative to measured maximum".into(),
+                    Simulation if self.simulation.model.is_some() => {
+                        "Pending model · last fit still shown".into()
                     }
-                ),
-                Ripples => "Possible truncation · trace unchanged".into(),
-                Assignments if fitted.is_some() => "Local residual · ±20 Hz".into(),
-                Assignments => "Select a site to locate its prediction".into(),
-                Residual => "Height relative to measured maximum".into(),
-                Simulation if self.simulation.model.is_some() => {
-                    "Pending model · last fit still shown".into()
-                }
-                Simulation if fitted.is_some() => "Quantum fit · last result".into(),
-                Simulation if model.is_some() => "Quantum fit · starting estimates".into(),
-                Simulation => String::new(),
-                Integrals if d.regions.is_empty() => "Drag across a signal to measure it".into(),
-                Integrals if !d.custom_ranges && d.adjusted_signals => {
-                    "Edited · linked to Signals".into()
-                }
-                Integrals if !d.custom_ranges => "Linked to Signals".into(),
-                Integrals if d.groups.is_empty() => "Custom ranges".into(),
-                Integrals => "Custom · Signals unchanged".into(),
-            }));
+                    Simulation if fitted.is_some() => "Quantum fit · last result".into(),
+                    Simulation if model.is_some() => "Quantum fit · starting estimates".into(),
+                    Simulation => String::new(),
+                    Integrals if d.regions.is_empty() => {
+                        "Drag across a signal to measure it".into()
+                    }
+                    Integrals if !d.custom_ranges && d.adjusted_signals => {
+                        "Edited · linked to Signals".into()
+                    }
+                    Integrals if !d.custom_ranges => "Linked to Signals".into(),
+                    Integrals if d.groups.is_empty() => "Custom ranges".into(),
+                    Integrals => "Custom · Signals unchanged".into(),
+                }));
+            }
         }
         tabs = tabs.push(hint(
             tool(
@@ -614,12 +624,17 @@ impl Workspace {
                             "Unexplained" => inspector::pattern(&g.label),
                             s => s,
                         };
+                        let weak = d.picks.below_cutoff(g.interval_ppm);
                         let mut content = row![];
                         if waveform {
-                            content = content.push(mini(d, p, false));
+                            content = content.push(mini(d, p, self.sheet));
                         }
                         content = content
-                            .push(label(note))
+                            .push(if weak {
+                                hint(txt(format!("{note} · weak"),13.,WARN).width(Fill), "Below auto cutoff. The area may include noise, baseline drift or a neighboring line.")
+                            } else {
+                                label(note)
+                            })
                             .push(cell(shift(p)))
                             .push(cell(
                                 g.j_hz.map_or_else(|| "–".into(), |j| format!("{j:.2}")),
@@ -685,7 +700,7 @@ impl Workspace {
                             p,
                             None,
                             row![
-                                mini(d, p, false),
+                                mini(d, p, self.sheet),
                                 label(&note),
                                 cell(shift(p)),
                                 cell(format!("{:.1}", d.carbon_height(p)))
@@ -728,7 +743,7 @@ impl Workspace {
                             p,
                             None,
                             row![
-                                mini(d, p, true),
+                                mini(d, p, self.sheet),
                                 label(&if source != "Unexplained" {
                                     source.into()
                                 } else if let Some(id) = d.near_fit(p) {
@@ -779,7 +794,9 @@ impl Workspace {
                     let axis = &d.spectrum.axes[0];
                     for peak in d.picks.lines() {
                         let p = peak.ppm;
-                        let source = if d.picks.manual(p) {
+                        let source = if d.picks.below_cutoff([p, p]) {
+                            "Manual · weak"
+                        } else if d.picks.manual(p) {
                             "Manual"
                         } else {
                             match d.origin(p) {
@@ -791,9 +808,9 @@ impl Workspace {
                             p,
                             None,
                             row![
-                                mini(d, p, false),
+                                mini(d, p, self.sheet),
                                 label(source),
-                                cell(format!("{p:.5}")),
+                                cell(d.line_shift(p)),
                                 cell(format!("{:.2}", p * axis.frequency_mhz)),
                                 cell(format!(
                                     "{:.3}",
@@ -823,7 +840,7 @@ impl Workspace {
                             let spin = fitted.map(|f| &f.fit.system.spins[i]);
                             let p = spin.unwrap_or(s).ppm;
                             let mut content = row![
-                                mini(d, p, false),
+                                mini(d, p, self.sheet),
                                 label(&if proton {
                                     format!("H on {}", crate::simulation::site_label(self, a, i))
                                 } else {

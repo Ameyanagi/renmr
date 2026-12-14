@@ -25,6 +25,31 @@ pub struct Lens<'a> {
 }
 
 impl Lens<'_> {
+    // Each side reaches at most halfway to the next picked line, except
+    // when that would leave too few samples to inspect the local shape.
+    pub(crate) fn line_span_hz(axis: &renmr::Axis, peaks: &[f64], ppm: f64, usual: f64) -> f64 {
+        if axis.nucleus != "1H" {
+            return usual;
+        }
+        let nearest = peaks
+            .iter()
+            .filter(|&&p| p != ppm)
+            .map(|&p| (p - ppm).abs() * axis.frequency_mhz)
+            .fold(usual, f64::min);
+        nearest
+            .max(12. * axis.step_ppm() * axis.frequency_mhz)
+            .min(usual)
+    }
+
+    fn trace_scale(&self, height: f32, min: f64, max: f64) -> f64 {
+        if max <= min {
+            return 0.;
+        }
+        // Keep the stroke inside the highlight, with one scale for all layers.
+        let inset = if self.highlight.is_some() { 8. } else { 0. };
+        f64::from((height - inset).max(1.)) / (max - min)
+    }
+
     // Shift the window at a sweep boundary instead of padding it with zeros.
     fn window(&self) -> Option<(usize, usize)> {
         let [axis] = self.data.axes.as_slice() else {
@@ -194,11 +219,7 @@ impl canvas::Program<()> for Lens<'_> {
                 (lo.min(value), hi.max(value))
             });
         let height = (bounds.height - bottom - top).max(1.);
-        let scale = if max > min {
-            f64::from(height) / (max - min)
-        } else {
-            0.
-        };
+        let scale = self.trace_scale(height, min, max);
         let zero = top + height + (min * scale) as f32;
         let sample = |i, v: f64| Point::new(at(axis.ppm(i)), zero - (v * scale) as f32);
         let measured = |i: usize| sample(i, value(i));
@@ -256,6 +277,51 @@ impl canvas::Program<()> for Lens<'_> {
 mod tests {
     use super::*;
     use renmr::{Axis, C};
+
+    #[test]
+    fn highlighted_quartet_leaves_room_above_both_apices() {
+        let data = Dataset::default();
+        let lens = Lens {
+            data: &data,
+            center: 4.123,
+            highlight: Some([4.2008, 4.0453]),
+            simulation: None,
+            satellites: None,
+            span_hz: 72.15,
+            j: None,
+            mini: false,
+            residual: None,
+        };
+        let (min, max) = (-4e-7, 0.7525964);
+        let scale = lens.trace_scale(112., min, max);
+        let zero = 112. + min * scale;
+        for peak in [max, 0.7521] {
+            assert!((7.99..8.1).contains(&(zero - peak * scale)));
+        }
+        assert_eq!(lens.trace_scale(112., 0., 0.), 0.);
+    }
+
+    #[test]
+    fn weak_line_window_omits_the_stronger_neighbor_and_keeps_local_context() {
+        let axis = Axis {
+            points: 32001,
+            width_hz: 4000.125,
+            frequency_mhz: 500.,
+            center_ppm: 4.,
+            nucleus: "1H".into(),
+            ..Axis::default()
+        };
+        let peaks = [3.64591, 3.62268];
+        for usual in [40., 44.] {
+            let span = Lens::line_span_hz(&axis, &peaks, peaks[0], usual);
+            assert!((span - 11.615).abs() < 1e-8);
+            assert_eq!(
+                Lens::line_span_hz(&axis, &peaks[..1], peaks[0], usual),
+                usual
+            );
+        }
+        assert_eq!(Lens::line_span_hz(&axis, &[3., 3.0005], 3., 44.), 1.5);
+    }
 
     #[test]
     fn zoom_uses_hertz_and_preserves_span_at_the_sweep_edges() {

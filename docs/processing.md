@@ -33,6 +33,10 @@ Start with the complex acquisition whenever possible. ReNMR corrects supported d
 3. Select a row and press **Delete** or **Backspace** to remove that line. **Clear peaks** empties the list. **Reset to auto** replaces manual picks with the original automatic list. Use **Undo** to reverse an edit or reset. **Esc** returns to zoom.
 4. Check **Signals** again. A line position can differ from its multiplet center. Adding or removing a peak can change grouping and the integration reference. The spectrum, custom integrals and fitted spin model stay intact. The study report distinguishes manual and automatic picks.
 
+**Weak** means a manual line falls below the automatic cutoff. Compare it with local noise and the tails of nearby peaks. Its measured area can be biased even when the apex is clear. ReNMR keeps the value in the report with a caution and skips that group when choosing an automatic reference. Inspect the picked coordinates at the precision supported by the digital grid. Numeric exports retain interpolated positions for reproducibility.
+
+If you remove automatic lines, Peaks and Signals indicate how many listed detections were omitted. The notice identifies the strongest if it was removed. A threshold drag affects only the displayed ppm interval you dragged across. A partial pick list can still produce plausible ratios.
+
 To practice, run `python3 scripts/sample-measurements.py target/measurements` with NumPy installed. Open `dynamic-range.dx` and zoom near 3.646 ppm. Click the small apex and compare against `dynamic-blank.dx` with identical background. Both include the large 3.48137 ppm line and two satellites. The added line has 0.055% of the family's total area. Use the paired PGMEA examples to see how line broadening and overlap merge transitions. The CSV files provide synthetic truth for checking your results.
 
 ### Adjust integration ranges
