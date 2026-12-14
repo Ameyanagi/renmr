@@ -16,6 +16,14 @@ pub enum SimulationField {
     IsotopeShift(usize),
 }
 
+/// Keep a split pair together in every table without moving the spins.
+/// Couplings, locks, fit results and pending fields use the solver's indices.
+pub(crate) fn site_order(model: &Prediction) -> Vec<usize> {
+    let mut order: Vec<_> = (0..model.atom_ids.len()).collect();
+    order.sort_by_key(|&i| model.spin_for_atom(model.atom_ids[i][0]));
+    order
+}
+
 pub(crate) fn spin_suffix(model: &Prediction, i: usize) -> &'static str {
     let parent = model.atom_ids[i][0];
     if model.atom_ids[..i].iter().any(|ids| ids[0] == parent) {
@@ -607,6 +615,7 @@ mod tests {
         let prediction = &model.prediction;
         assert_eq!(site_label(&w, prediction, 2), "C3a");
         assert_eq!(site_label(&w, prediction, 4), "C3b");
+        assert_eq!(site_order(prediction), [0, 1, 2, 4, 3]);
         assert_eq!(prediction.atom_ids[2], vec![3]);
         assert_eq!(prediction.atom_ids[4], vec![3]);
         assert!(prediction.spin_for_atom(16).is_none());
@@ -647,6 +656,16 @@ mod tests {
             checks: Err(String::new()),
         }));
         let _ = w.update(Msg::ResetStart);
+        let fitted = &w.docs[0].analysis.as_ref().unwrap().fit.system.spins;
+        let [a, b, next] = [2, 4, 3].map(|i| fitted[i].ppm);
+        w.sheet = crate::Sheet::Assignments;
+        w.selected = Some(a);
+        let _ = w.update(Msg::Step(1));
+        assert_eq!(w.selected, Some(b));
+        let _ = w.update(Msg::Step(1));
+        assert_eq!(w.selected, Some(next));
+        let _ = w.update(Msg::Step(-1));
+        assert_eq!(w.selected, Some(b));
         let _ = w.update(Msg::Pin(4));
         let _ = w.update(Msg::Restore);
         let previous = w.docs[0].analysis.as_deref().unwrap();

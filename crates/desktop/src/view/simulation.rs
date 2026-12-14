@@ -170,7 +170,8 @@ impl Workspace {
             let mut split = column![].spacing(4).padding([7, 16]);
             let mut partners = column![].spacing(4).padding([7, 16]);
             let mut available = false;
-            for (i, spin) in system.spins.iter().enumerate() {
+            for i in crate::simulation::site_order(model) {
+                let spin = &system.spins[i];
                 if crate::simulation::spin_suffix(model, i) == "a" {
                     split=split.push(hint(ghost(format!("Merge {} a/b",self.site_name(model.atom_ids[i][0])),Msg::JoinSite(i)), "Average both shifts and keep the couplings from a. Couplings specific to b will be removed."));
                     available = true;
@@ -275,9 +276,7 @@ impl Workspace {
             .into();
         }
         let mut shifts = column![].spacing(5).padding([7, 16]);
-        let mut order: Vec<_> = (0..system.spins.len()).collect();
-        order.sort_by_key(|&i| model.spin_for_atom(model.atom_ids[i][0]));
-        for i in order {
+        for i in crate::simulation::site_order(model) {
             let spin = &system.spins[i];
             let mut line = row![
                 button(txt(site(i), 13., BLUE).font(MED))

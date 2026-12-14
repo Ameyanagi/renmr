@@ -58,6 +58,12 @@ cargo run --locked --release -p renmr --example ab_check
 
 The input comes from analytic transition frequencies and intensities in Becker, *High Resolution NMR*, chapter 6, table 6.1. For positive J and D = √(Δν² + J²), offsets from the midpoint are ±(D − J)/2 and ±(D + J)/2. Relative intensities are 1 + J/D and 1 − J/D, respectively. The check fits separate 200, 400 and 800 MHz traces and prints the fitted parameters and relative residual for each. The separate offline workflow report plots them when built with the review captures. The example does not run the forward solver to synthesize the reference data.
 
+## Read overlapping assignments
+
+Choose a row in **Assignments**. A pair such as C3a and C3b stays together as you step through the table with the arrow keys. The two shifts on the structure follow a/b order, even if the b shift is higher. The letters identify model sites and do not establish stereochemistry.
+
+When fitted proton patterns crowd together, each row and the detail view include the neighboring trace. A thin blue guide marks the selected center. Follow the leader from a displaced label to its actual ppm, then zoom for individual lines. Question marks and muted assignment labels identify a fit with conflicting evidence. Consult the residual and the full table when the drawing or overview has too little room.
+
 ## Where the model can be wrong
 
 The structure predictor groups protons sharing a parent atom. Diastereotopic protons may need separate sites and a geminal J. In the library, supply a separate Spin for each inequivalent site, including distinct coupling partners, via spin::System. In **Simulation → Edit model**, split a pooled pair into a and b. Each inherits the parent’s couplings. The new geminal interaction starts at −12 Hz with a 4 Hz prior width and shifts start 0.02 ppm on either side of the pooled center. Added interactions start at 2 Hz with a 4 Hz prior width. These are editable heuristics. No stereospecific proton identity is inferred. Merging averages the shifts and keeps the a site’s couplings. Review the result before fitting. A change in full-trace residual compares fits to the same recorded data. It is not a penalized test for selecting the best structure. Prediction omits many long-range and exchangeable-proton interactions. Carbon predictions assume proton decoupling. This is a 1D spin-½ model with a shared Lorentzian width. It does not fit 2D pulse sequences, exchange kinetics, quadrupolar nuclei or relaxation dynamics.

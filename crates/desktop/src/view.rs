@@ -599,7 +599,12 @@ impl Workspace {
                             .enumerate()
                             .filter(|(i, _)| a.fit.support[*i] >= 0.4)
                             .map(|(i, x)| {
-                                (x.ppm, crate::simulation::site_label(self, &a.prediction, i))
+                                let mut label =
+                                    crate::simulation::site_label(self, &a.prediction, i);
+                                if a.conflict() {
+                                    label.push('?');
+                                }
+                                (x.ppm, label)
                             })
                     })
                     .collect(),

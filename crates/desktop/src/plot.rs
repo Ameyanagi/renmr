@@ -1181,6 +1181,44 @@ fn label_center(px: f32, half: f32, width: f32, anchors: &[f32]) -> f32 {
     (px + if left < right { offset } else { -offset }).clamp(half, (width - half).max(half))
 }
 
+// Keep a short cluster of fitted labels in spectral order. Subtracting
+// the required pitch turns the spacing constraint into simple ordering.
+// Pool adjacent violations to minimize squared horizontal displacement.
+// For dense envelopes bound leader length and let the second row take over.
+fn spread_labels(anchors: &[f32], pitch: f32, width: f32) -> Vec<f32> {
+    let mut order: Vec<_> = (0..anchors.len()).collect();
+    order.sort_by(|&i, &j| anchors[i].total_cmp(&anchors[j]));
+    let mut blocks: Vec<(f32, usize)> = Vec::new();
+    for (position, &i) in order.iter().enumerate() {
+        let mut x = anchors[i] - position as f32 * pitch;
+        let mut count = 1;
+        while let Some(&(prev, n)) = blocks.last() {
+            if prev <= x {
+                break;
+            }
+            blocks.pop();
+            x += (prev - x) * n as f32 / (count + n) as f32;
+            count += n;
+        }
+        blocks.push((x, count));
+    }
+    let mut result = anchors.to_vec();
+    let mut start = 0;
+    for (x, count) in blocks {
+        let first = (x + start as f32 * pitch)
+            .min(width - (count as f32 - 0.5) * pitch)
+            .max(0.5 * pitch);
+        for (k, &i) in order[start..start + count].iter().enumerate() {
+            let target = first + k as f32 * pitch;
+            if (target - anchors[i]).abs() <= 1.6 * pitch {
+                result[i] = target;
+            }
+        }
+        start += count;
+    }
+    result
+}
+
 fn label_row(
     mut rect: Rectangle,
     occupied: &mut Vec<Rectangle>,
@@ -1382,15 +1420,16 @@ impl<'a> Plot<'a> {
             }
         }
         let mut integral_labels = vec![];
-        let anchors: Vec<_> = regions.iter().map(|r| r.1).collect();
         regions.sort_by_key(|r| !r.0);
-        for (_, px, area_value) in regions {
+        let anchors: Vec<_> = regions.iter().map(|r| r.1).collect();
+        let centers = spread_labels(&anchors, 37., frame.width());
+        for ((_, px, area_value), center) in regions.into_iter().zip(centers) {
             let value = self.integral_scale.map_or_else(
                 || "—".into(),
                 |scale| crate::work::area_number(area_value * scale, 2),
             );
             let half = 2. + 3.7 * value.chars().count() as f32;
-            let cx = label_center(px, half, frame.width(), &anchors);
+            let cx = center.clamp(half, (frame.width() - half).max(half));
             let Some(rect) = label_row(
                 Rectangle::new(Point::new(cx - half, end + 12.), Size::new(half * 2., 16.)),
                 &mut integral_labels,
@@ -1586,7 +1625,7 @@ impl<'a> Plot<'a> {
         let mut anchors: Vec<f32> = Vec::new();
         peaks.retain(|&(rank, _, _, px, _)| {
             let separation = match rank.2 {
-                2 => 1.,
+                2 => 0.,
                 1 => 4.,
                 _ => 8.,
             };
@@ -1596,10 +1635,12 @@ impl<'a> Plot<'a> {
             anchors.push(px);
             true
         });
+        let assigned = peaks.iter().take_while(|p| p.4.is_some()).count();
+        let positions = spread_labels(&anchors[..assigned], 46., frame.width());
         let mut labels = Vec::new();
-        for (_, intensity, ppm, px, site) in peaks {
+        for (k, (_, intensity, ppm, px, site)) in peaks.into_iter().enumerate() {
             let (tag, color) = if let Some(site) = site.as_deref() {
-                (site, BLUE)
+                (site, if site.ends_with('?') { MUTED } else { BLUE })
             } else if carbon_solvent.is_some_and(|center| (ppm - center).abs() < 0.02) {
                 ("CDCl₃?", MUTED)
             } else {
@@ -1612,7 +1653,10 @@ impl<'a> Plot<'a> {
             let ppm = if ppm.abs() < 0.0005 { 0. } else { ppm };
             let value = format!("{ppm:.3}");
             let half = 2. + 3.7 * value.len().max(tag.chars().count()) as f32;
-            let cx = label_center(px, half, frame.width(), &anchors);
+            let cx = positions.get(k).map_or_else(
+                || label_center(px, half, frame.width(), &anchors),
+                |c| c.clamp(half, (frame.width() - half).max(half)),
+            );
             // Clear the complete trace under the text, including neighboring
             // lines clipped by high gain, and reserve both rows as one unit.
             let mut peak_top = value_y(intensity);
@@ -1838,6 +1882,22 @@ mod tests {
         assert_eq!(snap(&spectrum, 0.01), 503);
         spectrum.data[503].re = 0.4;
         assert_eq!(snap(&spectrum, 0.04), 503);
+    }
+
+    #[test]
+    fn spread_preserves_stable_site_ids_and_exposes_coincident_centers() {
+        let positions = spread_labels(&[401., 402., 395., 830.], 46., 980.);
+        assert!(positions[2] + 45.9 <= positions[0]);
+        assert!(positions[0] + 45.9 <= positions[1]);
+        assert_eq!(positions[3], 830.);
+        assert_eq!(spread_labels(&[6., 6., 6.], 46., 980.)[..2], [23., 69.]);
+        for (px, cx) in [6., 7., 8., 9., 10., 11.].into_iter().zip(spread_labels(
+            &[6., 7., 8., 9., 10., 11.],
+            46.,
+            980.,
+        )) {
+            assert!((px - cx).abs() <= 1.6 * 46.);
+        }
     }
 
     #[test]

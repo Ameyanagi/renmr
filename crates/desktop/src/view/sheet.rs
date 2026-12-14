@@ -15,13 +15,20 @@ fn label<'a>(v: &str) -> El<'a> {
     txt(v, 13., INK).width(Fill).into()
 }
 fn mini(d: &Document, p: f64, sheet: Sheet) -> El<'_> {
+    let window = if sheet == Sheet::Assignments {
+        d.fitted_window(p, 44.)
+    } else {
+        None
+    };
     let lens: Element<'_, ()> = canvas(Lens {
         endpoint_line: None,
-        highlight: None,
+        highlight: window.map(|_| [p, p]),
         satellites: None,
         data: &d.spectrum,
-        center: p,
-        span_hz: if d.origin(p) == "Possible CDCl₃" {
+        center: window.map_or(p, |(center, _)| center),
+        span_hz: if let Some((_, span)) = window {
+            span
+        } else if d.origin(p) == "Possible CDCl₃" {
             120.
         } else if d.spectrum.axes[0].nucleus == "13C" {
             let mhz = d.spectrum.axes[0].frequency_mhz;
@@ -839,7 +846,8 @@ impl Workspace {
                         head.extend(["Fit (ppm)", "Local residual"])
                     }
                     if let Some(a) = model {
-                        for (i, s) in a.system.spins.iter().enumerate() {
+                        for i in crate::simulation::site_order(a) {
+                            let s = &a.system.spins[i];
                             let id = a.atom_ids[i][0];
                             let spin = fitted.map(|f| &f.fit.system.spins[i]);
                             let p = spin.unwrap_or(s).ppm;

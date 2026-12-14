@@ -20,8 +20,8 @@ pub enum Action {
 pub struct Drawing<'a> {
     pub molecule: &'a Molecule,
     pub selected: Option<u64>,
-    /// Prediction parent ID, site name and fitted chemical shift in ppm.
-    pub labels: Vec<(u64, String, Option<f64>)>,
+    /// Prediction parent ID, site name and one or both fitted shifts in ppm.
+    pub labels: Vec<(u64, String, Option<String>)>,
 }
 
 // Selection and hover change frequently. Only recompute the chemical label
@@ -36,7 +36,7 @@ pub struct State {
 struct Layout {
     revision: String,
     size: Size,
-    labels: Vec<(u64, String, Option<f64>)>,
+    labels: Vec<(u64, String, Option<String>)>,
     sites: Vec<Site>,
 }
 
@@ -251,7 +251,7 @@ impl Drawing<'_> {
         let margin_y = if self.labels.is_empty() {
             19.
         } else {
-            42_f32.min(size.height * 0.25)
+            47_f32.min(size.height * 0.29)
         };
         let nominal = if count > 0 { length / count as f32 } else { 1. };
         let scale = ((size.width - 2. * margin_x).max(1.) / extent.x)
@@ -301,7 +301,7 @@ impl Drawing<'_> {
             let n = site.neighbors;
             let x = if n.x > 0. { -1. } else { 1. };
             let y = if n.y > 0. { -1. } else { 1. };
-            let shift = ppm.map(|value| format!("δ {value:.3}"));
+            let shift = ppm;
             // Try the free side of the vertex first. Keep labels legible by
             // dropping the second line before omitting a crowded label.
             let chars = name.chars().count();
@@ -314,7 +314,7 @@ impl Drawing<'_> {
             } else {
                 name.clone()
             };
-            for value in [&shift, &None] {
+            for value in [shift, &None] {
                 let width = (short.chars().count() as f32 * 8.)
                     .max(value.as_ref().map_or(0., |s| s.chars().count() as f32 * 7.))
                     + 6.;
@@ -331,6 +331,14 @@ impl Drawing<'_> {
                     (-x * 0.6, y),
                     (x * 0.6, -y),
                     (-x * 0.6, -y),
+                    (x, y),
+                    (-x, y),
+                    (x, -y),
+                    (-x, -y),
+                    (x * 0.75, y * 1.28),
+                    (-x * 0.75, y * 1.28),
+                    (x * 0.75, -y * 1.28),
+                    (-x * 0.75, -y * 1.28),
                 ]
                 .into_iter()
                 .map(|(dx, dy)| {
@@ -361,7 +369,7 @@ impl Drawing<'_> {
                 if let Some(bounds) = placement {
                     sites[i].label = Some(Label {
                         name: short,
-                        fitted: ppm.is_some(),
+                        fitted: ppm.is_some() && !name.ends_with('?'),
                         shift: value.clone(),
                         bounds,
                     });
@@ -530,6 +538,24 @@ impl canvas::Program<Action> for Drawing<'_> {
                 let sign = if r.center_y() < p.y { -1. } else { 1. };
                 let title = r.center()
                     - Vector::new(0., if label.shift.is_some() { sign * 7. } else { 0. });
+                let to = title - p;
+                let distance = to.x.hypot(to.y);
+                if site.carbon && distance > 22. {
+                    let edge = Point::new(
+                        p.x.clamp(r.x + 3., r.x + r.width - 3.),
+                        p.y.clamp(r.y + 3., r.y + r.height - 3.),
+                    );
+                    let v = edge - p;
+                    let len = v.x.hypot(v.y);
+                    if len > 13. {
+                        frame.stroke(
+                            &Path::line(p + v * (8. / len), edge - v * (3. / len)),
+                            Stroke::default()
+                                .with_width(0.9)
+                                .with_color(color.scale_alpha(0.55)),
+                        );
+                    }
+                }
                 frame.fill_text(text(label.name.clone(), title, 12., color, strong));
                 if let Some(value) = &label.shift {
                     frame.fill_text(text(
@@ -647,7 +673,7 @@ mod tests {
             .unwrap()
             .atom_ids
             .into_iter()
-            .map(|ids| (ids[0], format!("C{}", ids[0]), Some(3.457)))
+            .map(|ids| (ids[0], format!("C{}", ids[0]), Some("δ 3.457".to_owned())))
             .collect();
         let drawing = Drawing {
             molecule: &molecule,
@@ -715,7 +741,13 @@ mod tests {
         let mut labels: Vec<_> = molecule
             .atoms
             .iter()
-            .map(|a| (a.id, format!("{}{}", a.element, a.id), Some(113.75)))
+            .map(|a| {
+                (
+                    a.id,
+                    format!("{}{}", a.element, a.id),
+                    Some("δ 113.750".to_owned()),
+                )
+            })
             .collect();
         labels[0].1 = format!("C{}", u64::MAX);
         let drawing = Drawing {

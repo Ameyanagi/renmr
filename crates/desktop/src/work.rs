@@ -573,6 +573,25 @@ impl Document {
         let i = self.spin_at(p)?;
         Some(self.analysis.as_ref()?.prediction.atom_ids[i][0])
     }
+    /// Frame overlapping fitted proton patterns together, so a strong neighbor
+    /// cannot appear as a clipped flank in the selected site's preview.
+    pub(crate) fn fitted_window(&self, p: f64, span_hz: f64) -> Option<(f64, f64)> {
+        let axis = &self.spectrum.axes[0];
+        let a = self.analysis.as_ref()?;
+        if axis.nucleus != "1H" {
+            return None;
+        }
+        let mut bounds = [p, p];
+        for (spin, &support) in a.fit.system.spins.iter().zip(&a.fit.support) {
+            if support >= 0.4 && (spin.ppm - p).abs() * axis.frequency_mhz <= span_hz {
+                bounds[0] = bounds[0].min(spin.ppm);
+                bounds[1] = bounds[1].max(spin.ppm);
+            }
+        }
+        let [lo, hi] = bounds;
+        (lo < hi).then_some(((hi + lo) / 2., span_hz + (hi - lo) * axis.frequency_mhz))
+    }
+
     pub fn spin_at(&self, p: f64) -> Option<usize> {
         let a = self.analysis.as_ref()?;
         let mhz = self.spectrum.axes[0].frequency_mhz;
@@ -1575,7 +1594,12 @@ impl Workspace {
                             || Some(p) == d.carbon_solvent()
                     })
                     .position(|&p| Some(p) == self.selected),
-                Sheet::Assignments => self.selected.and_then(|p| d.spin_at(p)),
+                Sheet::Assignments => self.selected.and_then(|p| {
+                    let site = d.spin_at(p)?;
+                    crate::simulation::site_order(&d.analysis.as_ref()?.prediction)
+                        .iter()
+                        .position(|&i| i == site)
+                }),
                 Sheet::Ripples => d
                     .picks
                     .ripples
@@ -1874,7 +1898,11 @@ impl Workspace {
                     Sheet::Assignments => d
                         .analysis
                         .iter()
-                        .flat_map(|a| a.fit.system.spins.iter().map(|s| s.ppm))
+                        .flat_map(|a| {
+                            crate::simulation::site_order(&a.prediction)
+                                .into_iter()
+                                .map(|i| a.fit.system.spins[i].ppm)
+                        })
                         .collect(),
                     Sheet::Ripples => d
                         .picks

@@ -86,7 +86,9 @@ impl Workspace {
                                     (
                                         ids[0],
                                         self.site_name(ids[0]),
-                                        d.analysis.as_ref().map(|a| a.fit.system.spins[i].ppm),
+                                        d.analysis
+                                            .as_ref()
+                                            .map(|a| format!("δ {:.3}", a.fit.system.spins[i].ppm)),
                                     )
                                 })
                                 .collect()
@@ -98,21 +100,19 @@ impl Workspace {
                             if !seen.insert(*id) {
                                 return false;
                             }
-                            if a.prediction
+                            let mut sites = a
+                                .prediction
                                 .atom_ids
                                 .iter()
-                                .filter(|ids| ids[0] == *id)
-                                .count()
-                                > 1
-                            {
-                                *shift = None;
+                                .enumerate()
+                                .filter(|(_, ids)| ids[0] == *id)
+                                .map(|(i, _)| a.fit.system.spins[i].ppm);
+                            if let (Some(first), Some(second)) = (sites.next(), sites.next()) {
                                 name.push_str(" a/b");
-                                if let Some(i) = self.focus().and_then(|p| d.spin_at(p))
-                                    && a.prediction.atom_ids[i][0] == *id
-                                {
-                                    *name = crate::simulation::site_label(self, &a.prediction, i);
-                                    *shift = Some(a.fit.system.spins[i].ppm);
-                                }
+                                *shift = Some(format!("{first:.3}/{second:.3}"));
+                            }
+                            if a.conflict() {
+                                name.push('?');
                             }
                             true
                         });
@@ -125,7 +125,7 @@ impl Workspace {
                                     labels.iter_mut().find(|(site, _, _)| *site == id)
                             {
                                 via_hsqc = true;
-                                *shift = Some(ppm);
+                                *shift = Some(format!("δ {ppm:.3}"));
                                 name.push('?');
                             }
                         }
@@ -598,6 +598,12 @@ impl Workspace {
                         } else {
                             span
                         };
+                        let window = if !line && fitted_site.is_some() {
+                            d.fitted_window(p, span)
+                        } else {
+                            None
+                        };
+                        let (center, span) = window.unwrap_or((p, span));
                         let satellites = d
                             .analysis
                             .as_ref()
@@ -618,9 +624,13 @@ impl Workspace {
                                 .as_ref()
                                 .filter(|_| !self.hide_simulation)
                                 .map(|a| a.fit.simulated.as_slice()),
-                            center: if line { group.map_or(p, |g| g.ppm) } else { p },
+                            center: if line {
+                                group.map_or(p, |g| g.ppm)
+                            } else {
+                                center
+                            },
                             endpoint_line: None,
-                            highlight: line.then_some([p, p]),
+                            highlight: (line || window.is_some()).then_some([p, p]),
                             span_hz: if line {
                                 span.max(group.map_or(0., |g| (g.ppm - p).abs() * freq * 2.5))
                             } else {

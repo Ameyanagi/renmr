@@ -136,6 +136,18 @@ impl canvas::Program<()> for Lens<'_> {
             );
         };
         let mut top = if self.mini { 2. } else { 8. };
+        if self.mini
+            && let Some([ppm, _]) = self.highlight
+        {
+            line(
+                &mut frame,
+                at(ppm),
+                top,
+                at(ppm),
+                bounds.height - bottom,
+                BLUE.scale_alpha(0.6),
+            );
+        }
         if !self.mini {
             frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::WHITE);
             if let Some([high, low]) = self.highlight {
