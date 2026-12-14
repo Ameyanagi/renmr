@@ -816,6 +816,19 @@ fn text_report(
     if !groups.is_empty() {
         if !d.picks.satellite_hints.is_empty() {
             out.push_str("\nPossible satellite pairs are profile matches only. Other signals can mimic them. Tails and unpicked outer lines can bias the areas. Areas unchanged.\n");
+            for h in &d.picks.satellite_hints {
+                let (areas, warning) = d.satellite_windows(h);
+                write!(
+                    out,
+                    "Flank windows for {:.5} ppm · high / low {areas} of parent.",
+                    d.groups[h.parent].ppm
+                )
+                .unwrap();
+                if let Some(warning) = warning {
+                    write!(out, " {warning}").unwrap();
+                }
+                out.push('\n');
+            }
         }
         out.push_str("\nObserved multiplets, first-order estimates\nModel H sums fitted site counts within each integration window, including split pairs. A dash means no reliable comparison.\n");
         writeln!(

@@ -249,7 +249,10 @@ impl AreaBasis {
 /// Keep sub-percent impurities distinct from a measured zero in compact tables.
 pub(crate) fn area_number(value: f64, places: usize) -> String {
     if value != 0. && value.abs() < 0.01 {
-        format!("{value:.1e}")
+        format!("{value:.2e}")
+    } else if value != 0. && value.abs() < 0.1 {
+        // A 1.25% flank would otherwise read as 0.01 in the same panel.
+        format!("{value:.4}")
     } else {
         format!("{value:.places$}")
     }
