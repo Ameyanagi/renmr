@@ -122,6 +122,14 @@ Under **Signals**, set the target icon on an isolated signal and choose its prot
 
 If one chemical shift is reliable, lock it under **Assignments** after the first fit. Change one parameter or assumption at a time under **Simulation**, then choose **Fit spectrum**. The last fitted trace remains visible while edits are pending. **Restore previous fit** recovers the preceding result when offered. Export each trial separately to keep a record.
 
+### When two CH signals share a region
+
+The independent ¹H screen looks for an observed group for each expected site. A weak outer line can disappear from a 4% peak list after a small phase change. A broad multiplet then counts as a single group even when two neighboring CH sites could contribute.
+
+**Check ¹H overlap** means one such site lacks an independent group. To suggest overlap the screen needs two resolved lines above the cutoff on each side of its 18 Hz counting boundary, compatible shift ranges for both neighboring CH sites, and an isolated methyl singlet consistent with a 2:3 area ratio. The missing prediction stays in the evidence and score. The line-shape fit and any disagreement with other experiments still apply. Inspect the residual, vary the integration limits, and check COSY or HSQC. Relaxation, impurities and an incorrect reference can distort this ratio.
+
+Try `python3 scripts/sample-overlap.py overlap-example` with the drawing `Cc1ccc(Cl)c(Cl)c1Cl`. These artificial spectra test signal counting. They do not predict this compound’s chemical shifts or couplings. Open `two-protons.dx` and use **Fit & assign → Review fit**. Repeat with `one-proton.dx`, which has half the envelope area. The first should request an overlap check and the second should retain a conflict.
+
 ## When the model looks wrong
 
 - **Most peaks miss by a similar amount.** Check [referencing](references.md) before editing individual shifts.

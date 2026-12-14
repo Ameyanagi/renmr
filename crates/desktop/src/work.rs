@@ -205,6 +205,15 @@ impl Analysis {
         })
     }
 
+    pub fn unresolved_protons(&self) -> bool {
+        self.checks.as_ref().is_ok_and(|candidate| {
+            candidate
+                .evidence
+                .iter()
+                .any(|e| e.experiment == case::Experiment::Proton && !e.missing.is_empty())
+        })
+    }
+
     pub fn conflict(&self) -> bool {
         self.fit.poor_match || self.checks.as_ref().is_ok_and(|c| c.poor_match)
     }

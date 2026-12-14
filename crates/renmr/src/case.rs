@@ -50,11 +50,16 @@ pub struct Evidence {
 
 struct Observations {
     edited_carbon: bool,
+    // Indices of a broad envelope and isolated singlet with areas near 2:3.
+    overlap_pairs: Vec<(usize, usize)>,
     kind: Experiment,
     peaks: Vec<[f64; 2]>,
     line_weights: Vec<f64>,
     warnings: Vec<String>,
 }
+
+const LINE_FRACTION: f64 = 0.04;
+const PROTON_WINDOW_HZ: f64 = 18.;
 
 fn observe(s: &Dataset) -> Result<Observations> {
     if !s.processed {
@@ -95,6 +100,7 @@ fn observe(s: &Dataset) -> Result<Observations> {
     let mut warnings = vec![];
     let mut peaks = vec![];
     let mut line_weights = vec![];
+    let mut overlap_pairs = vec![];
     let edited_carbon = kind == Carbon && (process::phase_sensitive(s) || name.contains("dept"));
     if s.axes.len() == 1 {
         if edited_carbon {
@@ -103,9 +109,9 @@ fn observe(s: &Dataset) -> Result<Observations> {
             );
         }
         let mut lines = if process::phase_sensitive(s) {
-            process::signed_peaks(s, 0.04)
+            process::signed_peaks(s, LINE_FRACTION)
         } else {
-            process::peaks(s, 0.04)
+            process::peaks(s, LINE_FRACTION)
         };
         // A reference applied by processing is not evidence for a structure.
         // Keep possible solvent coincidences, which can hide analyte lines.
@@ -119,15 +125,42 @@ fn observe(s: &Dataset) -> Result<Observations> {
         // A resolved triplet or quartet can be wider than the grouping
         // window. Count it once in the independent signal-count check.
         // The fitter still uses every measured point, including minor peaks.
+        let mut envelopes = vec![];
         if kind == Proton {
+            let picks = process::peaks(s, 0.02);
             for group in crate::spin::multiplets(s) {
+                // A complex envelope can extend beyond one count window
+                // even when its outer lines are below the screen cutoff.
+                // Their positions bound the envelope but never score a hit.
+                if group.label == "m" && !process::phase_sensitive(s) {
+                    let [lo, hi] = group.interval_ppm;
+                    let upper = picks
+                        .iter()
+                        .filter(|p| (lo..=hi).contains(&p.ppm))
+                        .map(|p| p.ppm)
+                        .fold(lo, f64::max);
+                    let mut sides = [0, 0];
+                    for p in lines.iter().filter(|p| (lo..=hi).contains(&p.ppm)) {
+                        sides[usize::from(
+                            (upper - p.ppm) * s.axes[0].frequency_mhz > PROTON_WINDOW_HZ,
+                        )] += 1;
+                    }
+                    if sides.iter().all(|&n| n >= 2) {
+                        envelopes.push(group);
+                    }
+                    continue;
+                }
+                if group.label == "s" {
+                    envelopes.push(group);
+                    continue;
+                }
                 let intervals = match group.label.as_str() {
                     "t" => 2.,
                     "q" => 3.,
                     _ => continue,
                 };
                 if let Some(j) = group.j_hz
-                    && intervals * j > 18.
+                    && intervals * j > PROTON_WINDOW_HZ
                 {
                     let half_span =
                         0.5 * intervals * j / s.axes[0].frequency_mhz + s.axes[0].step_ppm();
@@ -141,7 +174,7 @@ fn observe(s: &Dataset) -> Result<Observations> {
         }
         lines.sort_by(|a, b| a.ppm.total_cmp(&b.ppm));
         let width = if kind == Proton {
-            18. / s.axes[0].frequency_mhz
+            PROTON_WINDOW_HZ / s.axes[0].frequency_mhz
         } else {
             0.18
         };
@@ -156,6 +189,34 @@ fn observe(s: &Dataset) -> Result<Observations> {
             if mass > 0. {
                 peaks.push([weighted / mass, 0.]);
                 line_weights.push(mass);
+            }
+        }
+        let mut singlets = vec![];
+        let mut broad = vec![];
+        for g in envelopes {
+            let [lo, hi] = g.interval_ppm;
+            let mut inside = peaks
+                .iter()
+                .enumerate()
+                .filter(|(_, [x, _])| (lo..=hi).contains(x));
+            if let Some((i, _)) = inside.next()
+                && inside.next().is_none()
+                && g.area > 0.
+            {
+                if g.label == "s" {
+                    singlets.push((i, g.area));
+                } else {
+                    broad.push((i, g.area));
+                }
+            }
+        }
+        // Each area must give the same nearest integer proton count when
+        // the other serves as reference. No weak line becomes a new site.
+        for (i, pair) in broad {
+            for &(j, me) in &singlets {
+                if (3. * pair / me).round() == 2. && (2. * me / pair).round() == 3. {
+                    overlap_pairs.push((i, j));
+                }
             }
         }
     } else {
@@ -216,6 +277,7 @@ fn observe(s: &Dataset) -> Result<Observations> {
     }
     Ok(Observations {
         edited_carbon,
+        overlap_pairs,
         kind,
         peaks,
         line_weights,
@@ -226,6 +288,7 @@ fn observe(s: &Dataset) -> Result<Observations> {
 #[derive(Clone, Copy)]
 struct Site {
     index: usize,
+    count: usize,
     ppm: f64,
     sigma: f64,
 }
@@ -244,6 +307,7 @@ fn evaluate(text: &str, spectra: &[Observations]) -> Result<Candidate> {
             .zip(pred.atom_ids)
             .map(|(s, ids)| Site {
                 index: m.atoms.iter().position(|a| a.id == ids[0]).unwrap(),
+                count: s.count,
                 ppm: s.ppm,
                 sigma: s.sigma_ppm.max(if nucleus == "1H" { 0.15 } else { 2. }),
             })
@@ -274,6 +338,7 @@ fn evaluate(text: &str, spectra: &[Observations]) -> Result<Candidate> {
     let mut poor_match = false;
     let dummy = Site {
         index: 0,
+        count: 0,
         ppm: 0.,
         sigma: 1.,
     };
@@ -329,19 +394,19 @@ fn evaluate(text: &str, spectra: &[Observations]) -> Result<Candidate> {
             }
         }
         edges.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
-        let mut seen = vec![false; spectrum.peaks.len()];
+        let mut seen = vec![None; spectrum.peaks.len()];
         let mut used = vec![false; expected.len()];
         let mut support = 0.;
         for (d, i, j) in edges {
-            if !seen[i] && !used[j] {
-                seen[i] = true;
+            if seen[i].is_none() && !used[j] {
+                seen[i] = Some(expected[j][0]);
                 used[j] = true;
                 support += (-0.5 * d).exp();
             }
         }
         let one_d = matches!(kind, Proton | Carbon);
         let required = (one_d && !spectrum.edited_carbon) || kind == Hsqc;
-        let matched = seen.iter().filter(|&&v| v).count();
+        let matched = seen.iter().flatten().count();
         let score = if required {
             2. * support / (seen.len() + used.len()) as f64
         } else {
@@ -352,8 +417,40 @@ fn evaluate(text: &str, spectra: &[Observations]) -> Result<Candidate> {
         // indicate overlap, splitting, or a second component in the sample.
         if one_d && !spectrum.edited_carbon {
             if let Some(([site, _], _)) = expected.iter().zip(&used).find(|(_, ok)| !**ok) {
-                poor_match = true;
-                warnings.push(format!("Poor match to {kind:?} signal count. No independent peak for the prediction at {:.3} ppm. Check for overlap",site.ppm));
+                // Keep the missing prediction in the evidence and the score.
+                // A single unresolved CH–CH pair may instead merit review if
+                // an isolated methyl singlet independently supports 2H area.
+                let unique_carbon = |s: &Site| {
+                    m.atoms[s.index].element == "C"
+                        && h.iter().filter(|p| (p.ppm - s.ppm).abs() < 0.005).count() == 1
+                };
+                let overlap = kind == Proton
+                    && matched + 1 == expected.len()
+                    && site.count == 1
+                    && unique_carbon(site)
+                    && !spectrum.peaks.iter().zip(&seen).any(|([x, _], ok)| {
+                        ok.is_none() && h.iter().any(|a| (x - a.ppm).abs() <= a.sigma)
+                    })
+                    && spectrum.overlap_pairs.iter().any(|&(i, j)| {
+                        let (Some(other), Some(methyl)) = (seen[i], seen[j]) else {
+                            return false;
+                        };
+                        let x = spectrum.peaks[i][0];
+                        other.count == 1
+                            && unique_carbon(&other)
+                            && methyl.count == 3
+                            && unique_carbon(&methyl)
+                            && neighbors[site.index].contains(&other.index)
+                            && (x - site.ppm).abs() <= site.sigma
+                            && (x - other.ppm).abs() <= other.sigma
+                            && (spectrum.peaks[j][0] - methyl.ppm).abs() <= methyl.sigma
+                    });
+                if overlap {
+                    warnings.push(format!("Possible ¹H overlap near the {:.3} ppm prediction. A broad envelope integrates to about 2H relative to a methyl singlet. Verify by correlation.",site.ppm));
+                } else {
+                    poor_match = true;
+                    warnings.push(format!("Poor match to {kind:?} signal count. No independent peak for the prediction at {:.3} ppm. Check for overlap",site.ppm));
+                }
             } else {
                 // For ¹H, an extra weak group may belong to a minor component.
                 // Summed line heights approximate relative strength for similar
@@ -363,7 +460,7 @@ fn evaluate(text: &str, spectra: &[Observations]) -> Result<Candidate> {
                         .line_weights
                         .iter()
                         .zip(&seen)
-                        .filter_map(|(&weight, &matched)| matched.then_some(weight))
+                        .filter_map(|(&weight, &matched)| matched.map(|_| weight))
                         .reduce(f64::min)
                         .unwrap_or(0.)
                 } else {
@@ -372,7 +469,7 @@ fn evaluate(text: &str, spectra: &[Observations]) -> Result<Candidate> {
                 for (([x, _], &matched), &weight) in
                     spectrum.peaks.iter().zip(&seen).zip(&spectrum.line_weights)
                 {
-                    if !matched
+                    if matched.is_none()
                         && expected
                             .iter()
                             .any(|[site, _]| (x - site.ppm).abs() <= site.sigma)
@@ -393,7 +490,7 @@ fn evaluate(text: &str, spectra: &[Observations]) -> Result<Candidate> {
             .peaks
             .iter()
             .zip(seen)
-            .filter_map(|(&[x, y], ok)| (!ok).then_some((x, (!one_d).then_some(y))))
+            .filter_map(|(&[x, y], ok)| ok.is_none().then_some((x, (!one_d).then_some(y))))
             .collect();
         let missing = expected
             .iter()

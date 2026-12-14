@@ -194,14 +194,18 @@ impl Workspace {
                                                 a.local_title()
                                             } else if a.conflict() {
                                                 "Poor match"
+                                            } else if a.unresolved_protons() {
+                                                "Check ¹H overlap"
                                             } else {
                                                 "Provisional fit"
                                             },
                                             14.,
-                                            if a.local_error.is_some() {
-                                                WARN
-                                            } else if a.conflict() {
+                                            if a.conflict() {
                                                 RED
+                                            } else if a.local_error.is_some()
+                                                || a.unresolved_protons()
+                                            {
+                                                WARN
                                             } else {
                                                 INK
                                             }
@@ -849,7 +853,7 @@ impl Workspace {
             }
             Tab::Review => {
                 if let Some(a) = &d.analysis {
-                    items=items.push(title(if a.local_error.is_some(){a.local_title()}else if a.conflict(){"Poor match"}else{"Provisional assignments"}))
+                    items=items.push(title(if a.local_error.is_some(){a.local_title()}else if a.conflict(){"Poor match"}else if a.unresolved_protons(){"Check ¹H overlap"}else{"Provisional assignments"}))
                        .push(sub("Lower residual means closer agreement. No universal threshold establishes a structure."))
                        .push(sub("Local residual compares residual and measured L2 norms within ±20 Hz. Overlap, phase and line shape can all increase it. The fit does not establish identity."))
                        .push(pair("Residual · full trace",format!("{:.1}%",a.fit.relative_error*100.)))
