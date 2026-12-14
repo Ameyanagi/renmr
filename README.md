@@ -49,7 +49,7 @@ Use **Simulation → Fit mixture…** to fit multiple quantum reference profiles
 
 | Family | Time domain | Frequency domain and limits |
 | --- | --- | --- |
-| Bruker | 1D `fid`, 2D `ser`, `acqus` and `acqu2s`. Supports QF, TPPI, States, States-TPPI and echo/antiecho | Real `1r` and tiled `2rr` with processing parameters. Uses GRPDLY and selected legacy DSPFVS 10 and 13 delays |
+| Bruker | 1D `fid`, 2D `ser`, `acqus` and `acqu2s`. Supports QF, TPPI, States, States-TPPI and echo/antiecho | Real `1r` and tiled `2rr` with processing parameters. Uses explicit GRPDLY or documented [DSPFVS/DECIM pairs](https://nietlispach.bioc.cam.ac.uk/sites/default/files/cambridge_cs_embo2019.pdf#page=22) for firmware 10–13 and 20 |
 | Varian / Agilent VNMR | `fid` with `procpar`, big-endian int16, int32 and float32, selected 1D and 2D phase cycles | No processed VNMR, arbitrary arrays or block-specific correction. Verify the carrier against the acquisition |
 | JEOL Delta | JDF 1.x complex 1D, tiled 2D QF and recognized `hsqc_dec_en.jxp` echo/antiecho | Filter delay is estimated from complete stage metadata for untrimmed direct FIDs. Unsupported quadrature and listed axes are rejected. No processed JDF |
 | Magritek Spinsolve | 1D `data.1d` or `fid.1d` with `acqu.par` | Prospa 1D spectra and vendor semicolon CSV. Synthetic tests |

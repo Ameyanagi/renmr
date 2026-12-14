@@ -9,6 +9,11 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
 fn all_bundled_acquisitions_and_reference_open() {
     // Local recordings under fixtures/private are separate, opt-in tests.
     let input: Vec<_> = [
+        "bmse000375",
+        "bmse000503",
+        "bmse000525",
+        "bmse000597",
+        "bmse000778",
         "bmse000944",
         "jeol",
         "subtraction",
@@ -18,7 +23,7 @@ fn all_bundled_acquisitions_and_reference_open() {
     .into_iter()
     .flat_map(|dir| open_all(&Path::new(ROOT).join(dir)).unwrap())
     .collect();
-    assert_eq!(input.len(), 12);
+    assert_eq!(input.len(), 19);
     for (path, data) in input {
         let d = data.unwrap_or_else(|err| panic!("{path}: {err}"));
         let s = process::process(&d, &Default::default()).unwrap();
@@ -31,6 +36,22 @@ fn all_bundled_acquisitions_and_reference_open() {
         }
     }
 }
+
+#[test]
+fn natural_product_acquisitions_use_the_recorded_filter_version() {
+    for (entry, delay) in [
+        ("bmse000375", 3368. / 48.),
+        ("bmse000503", 4616. / 64.),
+        ("bmse000525", 3368. / 48.),
+        ("bmse000597", 3368. / 48.),
+    ] {
+        let raw = open(&Path::new(ROOT).join(entry).join("nmr/set01/1H")).unwrap();
+        assert_eq!(raw.axes[0].delay, delay, "{entry}");
+        assert_eq!(raw.axes[0].points, 16384);
+        assert!(raw.warnings.is_empty());
+    }
+}
+
 #[test]
 fn raw_and_processed_file_selection_are_independent() {
     let p = Path::new(ROOT).join("bmse000944/nmr/set01/1H");

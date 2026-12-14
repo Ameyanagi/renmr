@@ -219,8 +219,20 @@ pub fn read(files: &[(&str, &[u8])]) -> Result<Dataset> {
         } else {
             cols.next_multiple_of(1024 / size)
         };
-        if (rows - 1) * stride + cols > words || words > rows * stride {
+        if (rows - 1) * stride + cols > words {
             return Err("Bruker data length disagrees with acquisition parameters".into());
+        }
+        if words > rows * stride {
+            // Some ser files reserve more indirect increments than were acquired.
+            // Only the all-zero, complete records after TD can be ignored.
+            let suffix = &raw[rows * stride * size..];
+            if !is2 || !words.is_multiple_of(stride) || suffix.iter().any(|&v| v != 0) {
+                return Err("Bruker data length disagrees with acquisition parameters".into());
+            }
+            out.warnings.push(format!(
+                "Used {rows} acquired rows. Ignored {} zero-filled records after acqu2s TD.",
+                words / stride - rows
+            ));
         }
         x.points /= 2;
         x.delay = par.num::<f64>("GRPDLY").unwrap_or(-1.);
@@ -229,24 +241,39 @@ pub fn read(files: &[(&str, &[u8])]) -> Result<Dataset> {
             let decim = par.num::<u32>("DECIM").unwrap_or(0);
             let dsp = par.num::<u32>("DSPFVS").unwrap_or(0);
             let d = decim as f64;
-            // Legacy DRX group delays in complex samples. The two DSPFVS
-            // 10 filter families differ in the final stage of decimation.
+            // Legacy delays in complex samples. Cambridge CS, Appendix A,
+            // gives the filter length in units of 1 / (2 * DECIM).
+            // https://nietlispach.bioc.cam.ac.uk/sites/default/files/cambridge_cs_embo2019.pdf#page=22
+            let known_decimation = decim.is_power_of_two()
+                || (decim.is_multiple_of(3) && (decim / 3).is_power_of_two());
             if par.num::<i32>("DIGMOD").unwrap_or(1) == 0 {
                 x.delay = 0.;
-            } else if dsp == 13 && (2..=64).contains(&decim) {
+            } else if dsp == 20 && decim == 2080 {
+                x.delay = 282814. / (2. * d);
+            } else if dsp == 13 && (2..=96).contains(&decim) && known_decimation {
                 x.delay = 3. - 0.5 / d;
-            } else if dsp == 10
-                && (2..=2048).contains(&decim)
-                && (decim.is_power_of_two()
-                    || (decim.is_multiple_of(3) && (decim / 3).is_power_of_two()))
-            {
-                x.delay = match decim {
-                    2 => 44.75,
-                    3 => 33.5,
-                    _ if decim.is_power_of_two() => 70.5 - 15.5 / d,
-                    _ => 61. + 2. / 3. - 15.5 / d,
+            } else if (10..=12).contains(&dsp) && (2..=2048).contains(&decim) && known_decimation {
+                x.delay = match (dsp, decim) {
+                    (10, 2) => 44.75,
+                    (10, 3) => 33.5,
+                    (10, _) if decim.is_power_of_two() => 70.5 - 15.5 / d,
+                    (10, _) => 61. + 2. / 3. - 15.5 / d,
+                    // Firmware 11 and 12 differ only at 16, 32 and 64.
+                    (11, 16 | 32 | 64) => 73.25 - 16. / d,
+                    (12, 16 | 32 | 64) => 72.625 - 16. / d,
+                    (_, 2) => 46.,
+                    (_, 3) => 36.5,
+                    (_, 4) => 48.,
+                    (_, 6) => 301. / 6.,
+                    (_, 8) => 53.25,
+                    (_, 12) => 69.5,
+                    (_, 24) => 1684. / 24.,
+                    (_, 48) => 70.5,
+                    (_, 96) => 6784. / 96.,
+                    _ if decim.is_power_of_two() => 72. + 64. / d,
+                    _ => 72. - 128. / d,
                 };
-            } else if par.num::<i32>("DIGMOD").unwrap_or(1) != 0 && decim != 1 {
+            } else if decim != 1 {
                 out.warnings.push(
                     "Digital filter delay unavailable. Verify phase before interpreting.".into(),
                 );
@@ -264,4 +291,61 @@ pub fn read(files: &[(&str, &[u8])]) -> Result<Dataset> {
     }
     out.axes.insert(0, x);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preallocated_ser_accepts_only_whole_zero_rows_beyond_acqu2s_td() {
+        let acqus = b"##$BYTORDA= 0\n##$TD= 256\n##$BF1= 500\n##$O1= 2350\n##$NUC1= <1H>\n##$SW_h= 7000\n##$GRPDLY= 0";
+        let acqu2s =
+            b"##$TD= 3\n##$BF1= 125\n##$O1= 10000\n##$NUC1= <13C>\n##$SW_h= 22000\n##$FnMODE= 1";
+        let load = |ser: &[u8]| read(&[("acqus", acqus), ("acqu2s", acqu2s), ("ser", ser)]);
+        let mut ser = vec![0; 4 * 1024];
+        ser[2 * 1024] = 71;
+        let data = load(&ser).unwrap();
+        assert_eq!(data.axes[1].points, 3);
+        assert_eq!(data.data.len(), 3 * 128);
+        assert_eq!(data.data[2 * 128].re, 71.);
+        assert!(data.warnings[0].contains("zero"));
+        assert!(load(&ser[..3 * 1024]).unwrap().warnings.is_empty());
+        assert!(load(&ser[..3 * 1024 + 4]).is_err());
+        assert!(read(&[("acqus", acqus), ("fid", &ser[..2048])]).is_err());
+        ser[4 * 1024 - 1] = 1;
+        assert!(load(&ser).is_err());
+    }
+
+    #[test]
+    fn legacy_filter_delays_depend_on_firmware_and_decimation() {
+        let load = |dsp, decim, extra| {
+            let acqus = format!(
+                "##$BYTORDA= 1\n##$TD= 256\n##$BF1= 500\n##$O1= 2350\n##$NUC1= <1H>\n\
+                 ##$SW_h= 7000\n##$DECIM= {decim}\n##$DSPFVS= {dsp}\n{extra}"
+            );
+            read(&[("acqus", acqus.as_bytes()), ("fid", &[0; 1024])]).unwrap()
+        };
+        for (dsp, decim, delay) in [
+            (11, 16, 72.25),
+            (12, 16, 71.625),
+            (12, 24, 70.16666666666667),
+            (11, 32, 72.75),
+            (12, 32, 72.125),
+            (12, 192, 71.33333333333333),
+            (11, 512, 72.125),
+            (13, 96, 575. / 192.),
+            (20, 2080, 282814. / 4160.),
+        ] {
+            let data = load(dsp, decim, "");
+            assert_eq!(data.axes[0].delay, delay, "DSPFVS={dsp} DECIM={decim}");
+            assert!(data.warnings.is_empty());
+        }
+        assert_eq!(load(12, 24, "##$GRPDLY= 67.5").axes[0].delay, 67.5);
+        assert_eq!(load(12, 24, "##$GRPDLY= 0").axes[0].delay, 0.);
+        assert_eq!(load(12, 24, "##$DIGMOD= 0").axes[0].delay, 0.);
+        assert!(!load(12, 25, "").warnings.is_empty());
+        assert!(!load(13, 25, "").warnings.is_empty());
+        assert!(!load(20, 24, "").warnings.is_empty());
+    }
 }
