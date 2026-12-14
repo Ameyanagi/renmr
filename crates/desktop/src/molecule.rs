@@ -8,6 +8,8 @@ use std::cell::{Ref, RefCell};
 
 use crate::{NUM_FONT, UI_FONT, depiction::MAX_BOND};
 
+const ACTIVE_BG: Color = color!(0xdbe8ff);
+const ACTIVE: Color = color!(0x143b96);
 const ACCENT: Color = color!(0x245eea);
 const PREDICTED: Color = color!(0x66758b);
 
@@ -55,6 +57,29 @@ struct Label {
     fitted: bool,
     shift: Option<String>,
     bounds: Rectangle,
+}
+
+impl Site {
+    fn leader(&self, r: Rectangle) -> Option<(Point, Point)> {
+        if !self.carbon {
+            return None;
+        }
+        let p = self.point;
+        let mut to = r.center() - p;
+        if r.height > 18. {
+            to.y = to.y.abs() - 7.;
+        }
+        if to.x.hypot(to.y) <= 22. {
+            return None;
+        }
+        let edge = Point::new(
+            p.x.clamp(r.x + 3., r.x + r.width - 3.),
+            p.y.clamp(r.y + 3., r.y + r.height - 3.),
+        );
+        let v = edge - p;
+        let len = v.x.hypot(v.y);
+        (len > 13.).then(|| (p + v * (8. / len), edge - v * (3. / len)))
+    }
 }
 
 // After testing the horizontal and vertical axes, a rectangle and a line
@@ -341,6 +366,24 @@ impl Drawing<'_> {
                     (-x * 0.75, -y * 1.28),
                 ]
                 .into_iter()
+                // A second row or column needs a leader. Only implicit
+                // carbon vertices can anchor one.
+                .chain(
+                    [
+                        (0., -1.5),
+                        (0., 1.5),
+                        (0., -2.),
+                        (0., 2.),
+                        (0., -2.5),
+                        (0., 2.5),
+                        (1.5, 1.),
+                        (1.5, -1.),
+                        (-1.5, 1.),
+                        (-1.5, -1.),
+                    ]
+                    .into_iter()
+                    .filter(|_| site.carbon && value.is_some()),
+                )
                 .map(|(dx, dy)| {
                     let left =
                         symbol.center_x() + dx * (3. + (symbol.width + width) / 2.) - width / 2.;
@@ -353,19 +396,7 @@ impl Drawing<'_> {
                         height,
                     }
                 })
-                .find(|&r| {
-                    !sites.iter().any(|s| {
-                        s.parent.is_none()
-                            && (r.intersects(&s.symbol)
-                                || s.label.as_ref().is_some_and(|l| r.intersects(&l.bounds)))
-                    }) && !m.bonds.iter().any(|b| {
-                        let (a, z) = (&sites[b.a], &sites[b.b]);
-                        let clearance = if b.order > 1 { 2. + bond_spacing } else { 2. };
-                        a.parent.is_none()
-                            && z.parent.is_none()
-                            && crosses(r.expand(clearance), a.point, z.point)
-                    })
-                });
+                .find(|&r| self.clear(&sites, r, Some(i), bond_spacing));
                 if let Some(bounds) = placement {
                     sites[i].label = Some(Label {
                         name: short,
@@ -397,6 +428,110 @@ impl Drawing<'_> {
             }
         }
         sites
+    }
+
+    // A distant annotation needs a clear route back to the atom. Reserve its
+    // leader as well as its text so a later annotation cannot obscure either.
+    fn clear(
+        &self,
+        sites: &[Site],
+        r: Rectangle,
+        anchor: Option<usize>,
+        bond_spacing: f32,
+    ) -> bool {
+        let leader = anchor.and_then(|i| sites[i].leader(r));
+        let route = leader.map(|(p, q)| {
+            Rectangle::new(p, Size::ZERO)
+                .union(&Rectangle::new(q, Size::ZERO))
+                .expand(1.)
+        });
+        for (j, s) in sites.iter().enumerate().filter(|(_, s)| s.parent.is_none()) {
+            if r.intersects(&s.symbol)
+                || (Some(j) != anchor && leader.is_some_and(|(a, b)| crosses(s.symbol, a, b)))
+            {
+                return false;
+            }
+            if let Some(label) = &s.label
+                && (r.intersects(&label.bounds)
+                    || leader.is_some_and(|(a, b)| crosses(label.bounds, a, b))
+                    || s.leader(label.bounds).is_some_and(|(a, b)| {
+                        crosses(r, a, b) || route.is_some_and(|l| crosses(l, a, b))
+                    }))
+            {
+                return false;
+            }
+        }
+        !self.molecule.bonds.iter().any(|b| {
+            let (a, z) = (&sites[b.a], &sites[b.b]);
+            let clearance = if b.order > 1 { 2. + bond_spacing } else { 2. };
+            a.parent.is_none()
+                && z.parent.is_none()
+                && (crosses(r.expand(clearance), a.point, z.point)
+                    || route.is_some_and(|l| {
+                        let shared = anchor == Some(b.a) || anchor == Some(b.b);
+                        let l = if shared { l } else { l.expand(clearance - 1.) };
+                        crosses(l, a.point, z.point)
+                    }))
+        })
+    }
+
+    // Focus follows hover. Never reflow the skeleton or its hit targets under
+    // the pointer. Show a missing value as a separate, noninteractive readout.
+    fn note(
+        &self,
+        size: Size,
+        sites: &[Site],
+        selected: Option<usize>,
+    ) -> Option<(String, Rectangle, bool)> {
+        let visible = sites
+            .iter()
+            .filter_map(|s| s.label.as_ref()?.shift.as_ref())
+            .count();
+        let hidden = self
+            .labels
+            .iter()
+            .filter(|l| l.2.is_some())
+            .count()
+            .saturating_sub(visible);
+        if hidden == 0 {
+            return None;
+        }
+        let focus = selected.and_then(|i| {
+            if sites[i].label.as_ref().is_some_and(|l| l.shift.is_some()) {
+                return None;
+            }
+            let (_, name, shift) = self
+                .labels
+                .iter()
+                .find(|l| l.0 == self.molecule.atoms[i].id)?;
+            Some(format!("{name} {}", shift.as_ref()?))
+        });
+        let active = focus.is_some();
+        let text = focus.unwrap_or_else(|| format!("{hidden} hidden"));
+        let width = 7. * text.chars().count() as f32 + 6.;
+        let height = 18.;
+        let canvas = Rectangle::with_size(size).shrink(2.);
+        for y in [canvas.y, canvas.y + canvas.height - height] {
+            for x in [canvas.x, canvas.x + canvas.width - width] {
+                let r = Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                };
+                if r.is_within(&canvas)
+                    && self.clear(
+                        sites,
+                        r,
+                        None,
+                        MAX_BOND * reshiki_model::style::DEFAULT.bond_spacing_ratio,
+                    )
+                {
+                    return Some((text, r, active));
+                }
+            }
+        }
+        None
     }
 
     fn hit(&self, state: &State, bounds: Rectangle, cursor: mouse::Cursor) -> Option<u64> {
@@ -515,11 +650,7 @@ impl canvas::Program<Action> for Drawing<'_> {
             let p = site.point;
             let active = selected == Some(i);
             let hot = Some(atom.id) == state.hover;
-            let tint = if active {
-                color!(0xe4edff)
-            } else {
-                color!(0xeff5ff)
-            };
+            let tint = if active { ACTIVE_BG } else { color!(0xeff5ff) };
             if let Some(label) = &site.label {
                 let r = label.bounds;
                 if active || hot {
@@ -528,7 +659,9 @@ impl canvas::Program<Action> for Drawing<'_> {
                         tint,
                     );
                 }
-                let color = if active || hot || label.fitted {
+                let color = if active {
+                    ACTIVE
+                } else if hot || label.fitted {
                     ACCENT
                 } else {
                     PREDICTED
@@ -538,23 +671,13 @@ impl canvas::Program<Action> for Drawing<'_> {
                 let sign = if r.center_y() < p.y { -1. } else { 1. };
                 let title = r.center()
                     - Vector::new(0., if label.shift.is_some() { sign * 7. } else { 0. });
-                let to = title - p;
-                let distance = to.x.hypot(to.y);
-                if site.carbon && distance > 22. {
-                    let edge = Point::new(
-                        p.x.clamp(r.x + 3., r.x + r.width - 3.),
-                        p.y.clamp(r.y + 3., r.y + r.height - 3.),
+                if let Some((a, b)) = site.leader(r) {
+                    frame.stroke(
+                        &Path::line(a, b),
+                        Stroke::default()
+                            .with_width(0.9)
+                            .with_color(color.scale_alpha(0.55)),
                     );
-                    let v = edge - p;
-                    let len = v.x.hypot(v.y);
-                    if len > 13. {
-                        frame.stroke(
-                            &Path::line(p + v * (8. / len), edge - v * (3. / len)),
-                            Stroke::default()
-                                .with_width(0.9)
-                                .with_color(color.scale_alpha(0.55)),
-                        );
-                    }
                 }
                 frame.fill_text(text(label.name.clone(), title, 12., color, strong));
                 if let Some(value) = &label.shift {
@@ -578,9 +701,28 @@ impl canvas::Program<Action> for Drawing<'_> {
                     &halo,
                     Stroke::default()
                         .with_width(if active { 1.4 } else { 1. })
-                        .with_color(ACCENT.scale_alpha(if active { 1. } else { 0.65 })),
+                        .with_color(if active {
+                            ACTIVE
+                        } else {
+                            ACCENT.scale_alpha(0.65)
+                        }),
                 );
             }
+        }
+        if let Some((content, r, active)) = self.note(bounds.size(), &sites, selected) {
+            if active {
+                frame.fill(
+                    &Path::rounded_rectangle(r.position(), r.size(), 5.into()),
+                    ACTIVE_BG,
+                );
+            }
+            frame.fill_text(text(
+                content,
+                r.center(),
+                11.5,
+                if active { ACTIVE } else { PREDICTED },
+                NUM_FONT,
+            ));
         }
         layers.push(frame.into_geometry());
         layers
@@ -771,5 +913,110 @@ mod tests {
                 )));
             }
         }
+    }
+
+    #[test]
+    fn crowded_backbone_keeps_five_shifts_clear_and_clickable() {
+        let mut m = renmr::structure::parse("COCC(C)OC(C)=O").unwrap();
+        prepare(&mut m);
+        let mut labels: Vec<_> = [
+            (1, "3.555"),
+            (3, "3.552"),
+            (4, "4.946"),
+            (5, "1.263"),
+            (8, "2.057"),
+        ]
+        .into_iter()
+        .map(|(id, ppm)| (id, format!("C{id}"), Some(format!("δ {ppm}"))))
+        .collect();
+        labels.push((7, "C7".into(), None));
+        let drawing = Drawing {
+            molecule: &m,
+            selected: Some(5),
+            labels,
+        };
+        for size in [Size::new(310.4, 164.), Size::new(315., 180.)] {
+            let bounds = Rectangle::with_size(size);
+            let state = State::default();
+            let sites = drawing.sites(size);
+            for (id, _, shift) in &drawing.labels {
+                let i = m.atoms.iter().position(|a| a.id == *id).unwrap();
+                let label = sites[i].label.as_ref().unwrap();
+                assert_eq!(&label.shift, shift);
+                let r = label.bounds;
+                assert!(r.is_within(&bounds));
+                assert_eq!(
+                    drawing.hit(&state, bounds, mouse::Cursor::Available(r.center())),
+                    Some(*id)
+                );
+                for (j, other) in sites.iter().enumerate() {
+                    assert!(!r.intersects(&other.symbol));
+                    if i != j {
+                        assert!(
+                            other
+                                .label
+                                .as_ref()
+                                .is_none_or(|l| !r.intersects(&l.bounds))
+                        );
+                        if let Some((a, b)) = sites[i].leader(r) {
+                            assert!(!crosses(other.symbol, a, b));
+                            assert!(
+                                other
+                                    .label
+                                    .as_ref()
+                                    .is_none_or(|l| !crosses(l.bounds, a, b))
+                            );
+                        }
+                    }
+                }
+                assert!(
+                    m.bonds
+                        .iter()
+                        .all(|b| !crosses(r, sites[b.a].point, sites[b.b].point))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_shift_can_be_read_on_focus_without_moving_atoms() {
+        let mut m = renmr::structure::parse("CC(COC)OC(=O)C").unwrap();
+        prepare(&mut m);
+        let mut drawing = Drawing {
+            molecule: &m,
+            selected: None,
+            labels: vec![
+                (1, "C1".into(), Some("δ 1.225".into())),
+                (2, "C2".into(), Some("δ 5.039".into())),
+                (3, "C3 a/b".into(), Some("3.457/3.514".into())),
+                (5, "C5".into(), Some("δ 3.460".into())),
+                (9, "C9".into(), Some("δ 2.032".into())),
+                (7, "C7".into(), None),
+            ],
+        };
+        let size = Size::new(310.4, 164.);
+        let sites = drawing.sites(size);
+        assert!(drawing.note(size, &sites, None).is_none());
+        assert_eq!(
+            sites[2].label.as_ref().unwrap().shift.as_deref(),
+            Some("3.457/3.514")
+        );
+        let size = Size::new(250., 128.);
+        let sites = drawing.sites(size);
+        assert_eq!(drawing.note(size, &sites, None).unwrap().0, "1 hidden");
+        drawing.selected = Some(3);
+        let focused = drawing.sites(size);
+        assert!(sites.iter().zip(&focused).all(|(a, b)| a.point == b.point));
+        let (text, r, active) = drawing.note(size, &focused, Some(2)).unwrap();
+        assert!(active);
+        assert_eq!(text, "C3 a/b 3.457/3.514");
+        assert!(r.is_within(&Rectangle::with_size(size)));
+        assert!(sites.iter().all(|s| !r.intersects(&s.symbol)
+            && s.label.as_ref().is_none_or(|l| !r.intersects(&l.bounds))));
+        assert!(
+            m.bonds
+                .iter()
+                .all(|b| !crosses(r, sites[b.a].point, sites[b.b].point))
+        );
     }
 }
