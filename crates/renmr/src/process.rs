@@ -305,12 +305,22 @@ fn correct_1d(
         } else {
             let (p0, p1) = if automatic && options.auto_phase {
                 let signed = options.mixed_sign.unwrap_or_else(|| phase_sensitive(out));
-                if let Some([p0, p1]) = phase::estimate(
-                    phase_source.unwrap_or(&out.data),
-                    signed,
-                    retained_fraction,
-                    &mut out.warnings,
-                )? {
+                let source = phase_source.unwrap_or(&out.data);
+                let previous = out.warnings.len();
+                if let Some(mut phase) =
+                    phase::estimate(source, signed, retained_fraction, &mut out.warnings)?
+                {
+                    if !signed
+                        && out.axes[0].nucleus == "19F"
+                        && let Some(fraction) = retained_fraction
+                        && let Some(revised) = phase::cluster_phase(source, fraction, phase)
+                    {
+                        phase = revised;
+                        // Replace the superseded estimate's phase warning only.
+                        out.warnings.truncate(previous);
+                        out.warnings.push("Automatic phase revised using separated ¹⁹F multiplets. Check polarity across the sweep, especially outside the strong signals.".into());
+                    }
+                    let [p0, p1] = phase;
                     estimated = Some([p0.to_degrees(), p1.to_degrees()]);
                     if signed {
                         out.warnings.push("Automatic phase retains mixed signs. Verify the absolute polarity against a known line.".into());
