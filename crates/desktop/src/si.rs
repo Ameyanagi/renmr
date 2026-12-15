@@ -187,7 +187,7 @@ fn nucleus_order(nuc: &str) -> u8 {
 }
 
 /// True when `ppm` matches a residual solvent signal or TMS reference for `d`.
-fn is_solvent_or_tms(d: &Document, ppm: f64) -> bool {
+pub(crate) fn is_solvent_or_tms(d: &Document, ppm: f64) -> bool {
     if d.origin(ppm) != "Unexplained" {
         return true;
     }

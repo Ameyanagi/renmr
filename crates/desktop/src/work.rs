@@ -2061,6 +2061,8 @@ pub enum Msg {
     Cancel,
     Finished(u64, Result<Work>),
     Export(bool),
+    ExportJcamp,
+    ExportNmredata,
     SaveStudy,
     SaveTutorial,
     Saved(Result<String>),
@@ -6296,6 +6298,23 @@ impl Workspace {
                 };
                 return Task::perform(platform::save(name, bytes), Msg::Saved);
             }
+            Msg::ExportJcamp => {
+                let Some(d) = self.docs.get(self.active) else {
+                    return Task::none();
+                };
+                match super::export::jcamp(d) {
+                    Ok((name, bytes)) => {
+                        return Task::perform(platform::save(name, bytes), Msg::Saved);
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            Msg::ExportNmredata => match super::export::nmredata(self) {
+                Ok((name, bytes)) => {
+                    return Task::perform(platform::save(name, bytes), Msg::Saved);
+                }
+                Err(e) => self.status = e,
+            },
             Msg::Saved(Ok(name)) => self.status = format!("Saved {name}"),
             Msg::Picked(Err(e)) | Msg::Pasted(Err(e)) | Msg::Saved(Err(e)) => self.status = e,
             Msg::SiStyle(style) => {

@@ -1095,7 +1095,7 @@ impl Workspace {
                 ],
             ),
             Menu::Export => (
-                (size.width - 270.).max(0.),
+                (size.width - 290.).max(0.),
                 column![
                     tool(Icon::Upload, "Spectrum CSV…", Msg::Export(false), false).width(Fill),
                     tool(Icon::Upload, "Analysis report…", Msg::Export(true), false).width(Fill),
@@ -1107,13 +1107,31 @@ impl Workspace {
                         Msg::Tab(Tab::Figure),
                         false,
                     )
+                    .width(Fill),
+                    tool(
+                        Icon::Upload,
+                        "Spectrum JCAMP-DX (.jdx)…",
+                        Msg::ExportJcamp,
+                        false,
+                    )
+                    .width(Fill),
+                    tool(
+                        Icon::Upload,
+                        "NMReDATA (.nmredata.sdf)…",
+                        Msg::ExportNmredata,
+                        false,
+                    )
                     .width(Fill)
                 ],
             ),
         };
         let popup = container(options.spacing(2))
             .padding(6)
-            .width(223)
+            .width(if self.menu == Some(Menu::Export) {
+                244
+            } else {
+                223
+            })
             .style(|_| {
                 container::Style::default()
                     .background(WHITE)

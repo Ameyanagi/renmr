@@ -114,6 +114,644 @@ pub fn mixture_csv(d: &Document, m: &renmr::spin::MixtureFit) -> (String, Vec<u8
     (filename(d, "mixture.csv"), csv(d, Some(m)).into_bytes())
 }
 
+/// Export a processed 1D spectrum in IUPAC JCAMP-DX 5.00 format (`.jdx`).
+pub fn jcamp(d: &Document) -> renmr::Result<(String, Vec<u8>)> {
+    let text = renmr::jcamp::write(&d.spectrum, &d.name)?;
+    Ok((filename(d, "spectrum.jdx"), text.into_bytes()))
+}
+
+fn infer_2d_cor_type(d: &Document) -> String {
+    let exp = d.spectrum.experiment.to_ascii_lowercase();
+    let name = d.name.to_ascii_lowercase();
+    let text = format!("{exp} {name}");
+    if text.contains("hsqc-tocsy") || text.contains("hsqctocsy") || text.contains("hsqc_tocsy") {
+        "HSQC-TOCSY".into()
+    } else if text.contains("hsqc") {
+        "HSQC".into()
+    } else if text.contains("hmbc") {
+        "HMBC".into()
+    } else if text.contains("hmqc") {
+        "HMQC".into()
+    } else if text.contains("tocsy") {
+        "TOCSY".into()
+    } else if text.contains("cosy") {
+        "COSY".into()
+    } else if text.contains("noesy") {
+        "NOESY".into()
+    } else if text.contains("roesy") {
+        "ROESY".into()
+    } else {
+        "2D".into()
+    }
+}
+
+/// Export the active study (loaded structure + linked 1D/2D spectra, assignments,
+/// ¹³C multiplicities, and verified couplings) as an NMReDATA v2.0 `.nmredata.sdf` record.
+pub fn nmredata(w: &Workspace) -> renmr::Result<(String, Vec<u8>)> {
+    use renmr::nmredata::{
+        Nmredata1d, Nmredata2d, NmredataAssignment, NmredataAtomRef, NmredataCoupling,
+        NmredataDocument, NmredataPeak2d, NmredataSignal1d,
+    };
+    use std::collections::{BTreeMap, HashSet};
+
+    let Some(active) = w.docs.get(w.active) else {
+        return Err("No active experiment to export.".into());
+    };
+    let Some(mol) = w.molecule.as_ref() else {
+        return Err(
+            "Load or paste a molecular structure before exporting NMReDATA (.nmredata.sdf).".into(),
+        );
+    };
+
+    let mut id_to_idx: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut id_to_elem: BTreeMap<u64, &str> = BTreeMap::new();
+    for (i, atom) in mol.atoms.iter().enumerate() {
+        id_to_idx.insert(atom.id, i + 1);
+        id_to_elem.insert(atom.id, atom.element.as_str());
+    }
+    // Map each heavy atom (1-based MOL index) to any explicitly drawn bonded H atoms (1-based).
+    let mut explicit_h_for_heavy: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for bond in &mol.bonds {
+        let ea = mol.atoms[bond.a].element.as_str();
+        let eb = mol.atoms[bond.b].element.as_str();
+        if ea == "H" && eb != "H" {
+            explicit_h_for_heavy
+                .entry(bond.b + 1)
+                .or_default()
+                .push(bond.a + 1);
+        } else if eb == "H" && ea != "H" {
+            explicit_h_for_heavy
+                .entry(bond.a + 1)
+                .or_default()
+                .push(bond.b + 1);
+        }
+    }
+    for hs in explicit_h_for_heavy.values_mut() {
+        hs.sort_unstable();
+        hs.dedup();
+    }
+
+    let mut included: Vec<(usize, &Document)> = w
+        .docs
+        .iter()
+        .enumerate()
+        .filter(|(i, d)| *i == w.active || w.is_linked(d))
+        .collect();
+    let has_broadband_13c = included.iter().any(|(_, d)| {
+        d.spectrum.axes.len() == 1
+            && d.spectrum.axes[0]
+                .nucleus
+                .trim_start_matches('^')
+                .eq_ignore_ascii_case("13C")
+            && d.effective_edit_kind().is_none()
+    });
+    if has_broadband_13c {
+        included.retain(|(i, d)| {
+            *i == w.active || d.spectrum.axes.len() != 1 || d.effective_edit_kind().is_none()
+        });
+    }
+    included.sort_by_key(|(_, d)| {
+        let dim = d.spectrum.axes.len();
+        let nuc_rank = match d.spectrum.axes[0].nucleus.as_str() {
+            "1H" => 0_u8,
+            "13C" => 1,
+            "31P" => 2,
+            "19F" => 3,
+            "15N" => 4,
+            _ => 5,
+        };
+        (dim, nuc_rank)
+    });
+
+    let solvent = Some(active.spectrum.solvent.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            included
+                .iter()
+                .map(|(_, d)| d.spectrum.solvent.trim())
+                .find(|s| !s.is_empty())
+        })
+        .map(str::to_owned);
+
+    let mut used_labels: HashSet<String> = HashSet::new();
+    fn alloc_label(used: &mut HashSet<String>, base: String) -> String {
+        if used.insert(base.clone()) {
+            return base;
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{base}_{n}");
+            if used.insert(cand.clone()) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+    // Reuse labels across linked spectra by `(nucleus_tag, canonical_atom_refs, optional_diastereo_tag)`.
+    let mut label_by_key: BTreeMap<(String, String), String> = BTreeMap::new();
+    // Track per-nucleus declared labels `(nucleus, ppm) -> label` for 2D axis label lookup.
+    let mut labels_by_nucleus: BTreeMap<String, Vec<(f64, String, Vec<u64>)>> = BTreeMap::new();
+    // Track multiple implicit-H labels sharing one heavy atom (for Interchangeable= / Level 1).
+    let mut implicit_h_labels_by_heavy: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+
+    let mut assignments: Vec<NmredataAssignment> = Vec::new();
+    let mut spectra_1d: Vec<Nmredata1d> = Vec::new();
+    let mut spectra_2d: Vec<Nmredata2d> = Vec::new();
+    let mut couplings: Vec<NmredataCoupling> = Vec::new();
+    let mut comments: Vec<String> = vec![format!(
+        "Exported by ReNMR {} (Input ID: {})",
+        env!("CARGO_PKG_VERSION"),
+        active.input_id()
+    )];
+    let mut noted_uncalibrated = false;
+    let mut noted_model_calibrated = false;
+    let mut noted_provisional_fit = false;
+    let mut excluded_signals = 0usize;
+    let mut skipped_2d_sidelobes = 0usize;
+
+    let proton_refs_for = |atom_id: u64,
+                           diastereo: Option<&str>|
+     -> Option<(Vec<NmredataAtomRef>, String, Option<usize>)> {
+        let &mol_idx = id_to_idx.get(&atom_id)?;
+        if id_to_elem.get(&atom_id) == Some(&"H") {
+            return Some((
+                vec![NmredataAtomRef::AtomIndex(mol_idx)],
+                format!("H{mol_idx}"),
+                None,
+            ));
+        }
+        if let Some(hs) = explicit_h_for_heavy.get(&mol_idx)
+            && !hs.is_empty()
+        {
+            if let Some(ab) = diastereo
+                && hs.len() == 2
+            {
+                let chosen = if ab == "b" { hs[1] } else { hs[0] };
+                return Some((
+                    vec![NmredataAtomRef::AtomIndex(chosen)],
+                    format!("H{chosen}"),
+                    None,
+                ));
+            }
+            let refs = hs.iter().map(|&h| NmredataAtomRef::AtomIndex(h)).collect();
+            let base = if hs.len() == 1 {
+                format!("H{}", hs[0])
+            } else {
+                format!("H{mol_idx}")
+            };
+            return Some((refs, base, None));
+        }
+        let suffix = diastereo.unwrap_or("");
+        Some((
+            vec![NmredataAtomRef::AttachedH(mol_idx)],
+            format!("H{mol_idx}{suffix}"),
+            Some(mol_idx),
+        ))
+    };
+
+    for &(doc_idx, d) in &included {
+        if d.spectrum.axes.len() == 1 {
+            let axis = &d.spectrum.axes[0];
+            let nuc = axis.nucleus.as_str();
+            if nuc == "1H" {
+                let calibrated = d.area_calibrated();
+                let reference = d.area_group();
+                if !calibrated && !noted_uncalibrated {
+                    comments.push(
+                        "1H signal integrals were not calibrated to a known H count; N= and E= omitted."
+                            .into(),
+                    );
+                    noted_uncalibrated = true;
+                } else if matches!(d.area_basis, crate::work::AreaBasis::Model(_))
+                    && !noted_model_calibrated
+                {
+                    comments.push(
+                        "1H N=/E= counts are calibrated from a provisional spin fit; verify independently."
+                            .into(),
+                    );
+                    noted_model_calibrated = true;
+                }
+                let mut manual_h_atoms: HashSet<u64> = HashSet::new();
+                for ma in &d.manual_assignments {
+                    if ma.indirect_ppm.is_none() {
+                        manual_h_atoms.insert(ma.atom_id);
+                    }
+                }
+                let mut site_labels: BTreeMap<usize, String> = BTreeMap::new();
+                let mut signals = Vec::new();
+                for g in &d.groups {
+                    let manual_ids = d.manual_assignments_at(g.ppm, None);
+                    // Manual assignments always win over solvent/TMS exclusion heuristics (I6).
+                    if manual_ids.is_empty()
+                        && (d.signal_tag(g.ppm).is_some() || crate::si::is_solvent_or_tms(d, g.ppm))
+                    {
+                        excluded_signals += 1;
+                        continue;
+                    }
+                    let ov = d.multiplet_override(g.ppm);
+                    let missing = d.picks.omission(g.interval_ppm);
+                    let (code, j_hz) = if let Some(o) = ov {
+                        let c = o.label.clone().unwrap_or_else(|| {
+                            if missing.is_some() {
+                                "m".to_owned()
+                            } else {
+                                g.label.clone()
+                            }
+                        });
+                        (c, d.display_j_values(g))
+                    } else if missing.is_some() {
+                        ("m".to_owned(), Vec::new())
+                    } else {
+                        (g.label.clone(), g.j_hz.into_iter().collect())
+                    };
+                    let reading = d.area_reading(g, reference);
+                    let (count_n, integral_e) = if calibrated {
+                        match reading.value.filter(|&v| v >= 0.5) {
+                            Some(v) => (Some(v.round() as usize), Some(v)),
+                            None => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    let span = g.interval_ppm[1] - g.interval_ppm[0];
+                    let range = if code == "m" && j_hz.is_empty() && span > 0.04 {
+                        let inside: Vec<f64> = d
+                            .peaks
+                            .iter()
+                            .copied()
+                            .filter(|p| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(p))
+                            .collect();
+                        match (
+                            inside.iter().min_by(|a, b| a.total_cmp(b)),
+                            inside.iter().max_by(|a, b| a.total_cmp(b)),
+                        ) {
+                            (Some(&lo), Some(&hi)) if hi - lo >= 0.02 => Some([hi, lo]),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                    // Resolve assignment labels: manual first (separate entry per overlapped atom),
+                    // then isolated supported provisional fit (all pooled parent atoms).
+                    let mut sig_labels: Vec<String> = Vec::new();
+                    let mut sig_note: Option<String> = None;
+                    if !manual_ids.is_empty() {
+                        for atom_id in manual_ids {
+                            let ab = d.manual_diastereotopic_label(atom_id, g.ppm, Some(mol));
+                            if let Some((refs, base, implicit_heavy)) = proton_refs_for(atom_id, ab)
+                            {
+                                let key =
+                                    ("1H".to_owned(), format!("{refs:?}:{}", ab.unwrap_or("")));
+                                let lbl = if let Some(existing) = label_by_key.get(&key) {
+                                    existing.clone()
+                                } else {
+                                    let fresh = alloc_label(&mut used_labels, base);
+                                    label_by_key.insert(key, fresh.clone());
+                                    if let Some(heavy) = implicit_heavy {
+                                        implicit_h_labels_by_heavy
+                                            .entry(heavy)
+                                            .or_default()
+                                            .push(fresh.clone());
+                                    }
+                                    assignments.push(NmredataAssignment {
+                                        label: fresh.clone(),
+                                        shift_ppm: g.ppm,
+                                        atoms: refs,
+                                        note: None,
+                                    });
+                                    labels_by_nucleus.entry("1H".into()).or_default().push((
+                                        g.ppm,
+                                        fresh.clone(),
+                                        vec![atom_id],
+                                    ));
+                                    fresh
+                                };
+                                if !sig_labels.contains(&lbl) {
+                                    sig_labels.push(lbl);
+                                }
+                            }
+                        }
+                    } else if let Some(a) = &d.analysis
+                        && !a.conflict()
+                    {
+                        let sites: Vec<usize> = a
+                            .fit
+                            .system
+                            .spins
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, s)| {
+                                a.fit.support[*i] >= 0.4
+                                    && (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&s.ppm)
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        if sites.len() == 1 {
+                            let s_idx = sites[0];
+                            let ids = &a.prediction.atom_ids[s_idx];
+                            if ids.iter().all(|id| !manual_h_atoms.contains(id)) {
+                                // Export ALL parent atoms for pooled sites (e.g. tBu, Cp*, Me; I1).
+                                let mut all_refs = Vec::new();
+                                let mut first_heavy_idx: Option<usize> = None;
+                                let mut single_implicit_heavy: Option<usize> = None;
+                                for &parent_id in ids {
+                                    if let Some((refs, _, imp_heavy)) =
+                                        proton_refs_for(parent_id, None)
+                                    {
+                                        if first_heavy_idx.is_none() {
+                                            first_heavy_idx = id_to_idx.get(&parent_id).copied();
+                                        }
+                                        if ids.len() == 1 {
+                                            single_implicit_heavy = imp_heavy;
+                                        }
+                                        for r in refs {
+                                            if !all_refs.contains(&r) {
+                                                all_refs.push(r);
+                                            }
+                                        }
+                                    }
+                                }
+                                if !all_refs.is_empty()
+                                    && let Some(first_idx) = first_heavy_idx
+                                {
+                                    let is_split_pair = a
+                                        .prediction
+                                        .atom_ids
+                                        .iter()
+                                        .enumerate()
+                                        .any(|(j, other)| j != s_idx && other == ids);
+                                    let key = (
+                                        "1H".to_owned(),
+                                        if is_split_pair {
+                                            format!("{all_refs:?}:fit_site_{s_idx}")
+                                        } else {
+                                            format!("{all_refs:?}:")
+                                        },
+                                    );
+                                    let lbl = if let Some(existing) = label_by_key.get(&key) {
+                                        existing.clone()
+                                    } else {
+                                        let fresh =
+                                            alloc_label(&mut used_labels, format!("H{first_idx}"));
+                                        label_by_key.insert(key, fresh.clone());
+                                        if let Some(heavy) = single_implicit_heavy {
+                                            implicit_h_labels_by_heavy
+                                                .entry(heavy)
+                                                .or_default()
+                                                .push(fresh.clone());
+                                        }
+                                        assignments.push(NmredataAssignment {
+                                            label: fresh.clone(),
+                                            shift_ppm: g.ppm,
+                                            atoms: all_refs,
+                                            note: Some("provisional spin fit".into()),
+                                        });
+                                        labels_by_nucleus.entry("1H".into()).or_default().push((
+                                            g.ppm,
+                                            fresh.clone(),
+                                            ids.clone(),
+                                        ));
+                                        fresh
+                                    };
+                                    site_labels.insert(s_idx, lbl.clone());
+                                    sig_labels.push(lbl);
+                                    sig_note = Some("provisional spin fit".into());
+                                    noted_provisional_fit = true;
+                                }
+                            }
+                        }
+                    }
+
+                    signals.push(NmredataSignal1d {
+                        ppm: g.ppm,
+                        range,
+                        multiplicity: Some(code),
+                        j_hz,
+                        count_n,
+                        integral_e,
+                        carbon_type: None,
+                        labels: sig_labels,
+                        note: sig_note,
+                    });
+                }
+
+                if let Some(a) = &d.analysis
+                    && !a.conflict()
+                {
+                    for (k, c) in a.fit.system.couplings.iter().enumerate() {
+                        if d.coupling_caution(k).is_none()
+                            && let (Some(la), Some(lb)) =
+                                (site_labels.get(&c.a), site_labels.get(&c.b))
+                        {
+                            couplings.push(NmredataCoupling {
+                                label_a: la.clone(),
+                                label_b: lb.clone(),
+                                j_hz: c.hz.abs(),
+                                note: Some("provisional spin fit, |J| magnitude".into()),
+                            });
+                        }
+                    }
+                }
+
+                spectra_1d.push(Nmredata1d {
+                    nucleus: nuc.to_owned(),
+                    larmor_mhz: axis.frequency_mhz,
+                    pulse_program: (!d.spectrum.experiment.is_empty())
+                        .then(|| d.spectrum.experiment.clone()),
+                    sequence: None,
+                    signals,
+                });
+            } else {
+                // 13C and other heteronuclei
+                let is_13c = nuc.trim_start_matches('^').eq_ignore_ascii_case("13C");
+                let edit_sources = if is_13c {
+                    w.carbon_edit_sources(doc_idx)
+                } else {
+                    Vec::new()
+                };
+                if is_13c && !edit_sources.is_empty() {
+                    for (_, warn) in Workspace::carbon_polarity_warnings_from_sources(&edit_sources)
+                    {
+                        comments.push(warn);
+                    }
+                }
+                let mut signals = Vec::new();
+                for &p in &d.peaks {
+                    let manual_ids = d.manual_assignments_at(p, None);
+                    if manual_ids.is_empty()
+                        && (d.signal_tag(p).is_some()
+                            || crate::si::is_solvent_or_tms(d, p)
+                            || d.weak_flank_parent(p).is_some())
+                    {
+                        excluded_signals += 1;
+                        continue;
+                    }
+                    let carbon_type = if is_13c {
+                        w.carbon_typing_from_sources(doc_idx, p, &edit_sources)
+                            .map(|t| t.kind)
+                            .filter(|k| k.is_unambiguous())
+                    } else {
+                        None
+                    };
+                    let mut sig_labels = Vec::new();
+                    for atom_id in manual_ids {
+                        if let Some(&mol_idx) = id_to_idx.get(&atom_id) {
+                            let elem = id_to_elem.get(&atom_id).copied().unwrap_or("X");
+                            let refs = vec![NmredataAtomRef::AtomIndex(mol_idx)];
+                            let key = (nuc.to_owned(), format!("{refs:?}"));
+                            let lbl = if let Some(existing) = label_by_key.get(&key) {
+                                existing.clone()
+                            } else {
+                                let fresh =
+                                    alloc_label(&mut used_labels, format!("{elem}{mol_idx}"));
+                                label_by_key.insert(key, fresh.clone());
+                                assignments.push(NmredataAssignment {
+                                    label: fresh.clone(),
+                                    shift_ppm: p,
+                                    atoms: refs,
+                                    note: None,
+                                });
+                                labels_by_nucleus.entry(nuc.to_owned()).or_default().push((
+                                    p,
+                                    fresh.clone(),
+                                    vec![atom_id],
+                                ));
+                                fresh
+                            };
+                            if !sig_labels.contains(&lbl) {
+                                sig_labels.push(lbl);
+                            }
+                        }
+                    }
+                    signals.push(NmredataSignal1d {
+                        ppm: p,
+                        range: None,
+                        multiplicity: None,
+                        j_hz: Vec::new(),
+                        count_n: None,
+                        integral_e: None,
+                        carbon_type,
+                        labels: sig_labels,
+                        note: None,
+                    });
+                }
+                signals.sort_by(|a, b| b.ppm.total_cmp(&a.ppm));
+                spectra_1d.push(Nmredata1d {
+                    nucleus: nuc.to_owned(),
+                    larmor_mhz: axis.frequency_mhz,
+                    pulse_program: (!d.spectrum.experiment.is_empty())
+                        .then(|| d.spectrum.experiment.clone()),
+                    sequence: d.effective_edit_kind().map(|k| k.label().to_owned()),
+                    signals,
+                });
+            }
+        } else if d.spectrum.axes.len() == 2 {
+            let split = d.secondary_start.min(d.cross.len());
+            let primary = &d.cross[..split];
+            let max_abs = primary
+                .iter()
+                .map(|p| p.height.abs())
+                .fold(0.0_f64, f64::max);
+            let f2_nuc = d.spectrum.axes[0].nucleus.as_str();
+            let f1_nuc = d.spectrum.axes[1].nucleus.as_str();
+            let f2_tol = if f2_nuc == "1H" { 0.025 } else { 0.35 };
+            let f1_tol = if f1_nuc == "1H" { 0.025 } else { 0.55 };
+            let mut peaks = Vec::new();
+            for c in primary {
+                if d.stronger_neighbor(c.x_ppm, c.y_ppm).is_some() {
+                    skipped_2d_sidelobes += 1;
+                    continue;
+                }
+                let note = cross_note(d, c.x_ppm, c.y_ppm);
+                if note == "Possible CHCl₃" || note == "Possible TMS" {
+                    continue;
+                }
+                let manual_ids = d.manual_assignments_at(c.x_ppm, Some(c.y_ppm));
+                let lookup_axis_label = |nuc: &str, ppm: f64, tol: f64| -> Option<String> {
+                    let entries = labels_by_nucleus.get(nuc)?;
+                    // Prefer a label whose atom matches the 2D peak's manual assignment if present.
+                    if !manual_ids.is_empty()
+                        && let Some((_, lbl, _)) = entries
+                            .iter()
+                            .filter(|(lp, _, ids)| {
+                                (lp - ppm).abs() <= tol
+                                    && ids.iter().any(|id| manual_ids.contains(id))
+                            })
+                            .min_by(|a, b| (a.0 - ppm).abs().total_cmp(&(b.0 - ppm).abs()))
+                    {
+                        return Some(lbl.clone());
+                    }
+                    // Otherwise match unique declared label within tolerance.
+                    let mut near = entries.iter().filter(|(lp, _, _)| (lp - ppm).abs() <= tol);
+                    let first = near.next()?;
+                    if near.next().is_none() {
+                        Some(first.1.clone())
+                    } else {
+                        None
+                    }
+                };
+                let f1_label = lookup_axis_label(f1_nuc, c.y_ppm, f1_tol);
+                let f2_label = lookup_axis_label(f2_nuc, c.x_ppm, f2_tol);
+                peaks.push(NmredataPeak2d {
+                    f1_ppm: c.y_ppm,
+                    f2_ppm: c.x_ppm,
+                    f1_label,
+                    f2_label,
+                    rel_intensity: (max_abs > 0.0).then_some(100.0 * c.height / max_abs),
+                    note: None,
+                });
+            }
+            spectra_2d.push(Nmredata2d {
+                cor_type: infer_2d_cor_type(d),
+                f2_nucleus: f2_nuc.to_owned(),
+                f1_nucleus: f1_nuc.to_owned(),
+                larmor_mhz: d.spectrum.axes[0].frequency_mhz,
+                peaks,
+            });
+        }
+    }
+
+    let interchangeable: Vec<Vec<String>> = implicit_h_labels_by_heavy
+        .into_values()
+        .filter(|grp| grp.len() >= 2)
+        .collect();
+
+    if excluded_signals > 0 {
+        comments.push(format!(
+            "{excluded_signals} tagged/solvent/TMS signal(s) excluded from peak lists."
+        ));
+    }
+    if skipped_2d_sidelobes > 0 {
+        comments.push(format!(
+            "{skipped_2d_sidelobes} suspected 2D sidelobe pick(s) omitted."
+        ));
+    }
+    if noted_provisional_fit {
+        comments.push(
+            "Provisional fitted 1H assignments included where no manual assignment was pinned; verify independently."
+                .into(),
+        );
+    }
+
+    let doc = NmredataDocument {
+        title: active.name.clone(),
+        id: format!("ReNMR-{}", &active.input_id()[..16]),
+        solvent,
+        molecule: mol,
+        assignments,
+        interchangeable,
+        spectra_1d,
+        spectra_2d,
+        couplings,
+        comments,
+    };
+    let sdf = renmr::nmredata::write_sdf(&doc)?;
+    let base = filename(active, "study");
+    let stem = base.strip_suffix("-study").unwrap_or(&base);
+    Ok((format!("{stem}.nmredata.sdf"), sdf.into_bytes()))
+}
+
 fn csv(d: &Document, mixture: Option<&renmr::spin::MixtureFit>) -> String {
     let s = &d.spectrum;
     let x = &s.axes[0];
@@ -2026,5 +2664,66 @@ mod tests {
             bytes,
             b"indirect_ppm/direct_ppm,2,1,0\n12,0,1,2\n10,3,4,5\n"
         );
+    }
+
+    #[test]
+    fn jcamp_and_nmredata_export_from_demo_workspace() {
+        let mut w = Workspace::default();
+        let _ = w.update(crate::work::Msg::Demo);
+
+        // 1. 1D 1H JCAMP-DX export round-trips cleanly back through renmr::jcamp::read
+        let (jdx_name, jdx_bytes) = jcamp(&w.docs[0]).expect("export 1H JCAMP-DX");
+        assert!(jdx_name.ends_with(".jdx"), "name: {jdx_name}");
+        let jdx_text = String::from_utf8(jdx_bytes).unwrap();
+        let reloaded = renmr::jcamp::read(&jdx_text).expect("reload exported JCAMP-DX");
+        assert!(reloaded.processed);
+        assert_eq!(reloaded.axes[0].nucleus, "1H");
+        assert_eq!(reloaded.axes[0].points, w.docs[0].spectrum.axes[0].points);
+        assert!((reloaded.axes[0].center_ppm - w.docs[0].spectrum.axes[0].center_ppm).abs() < 1e-5);
+
+        // 2. 2D HSQC rejects JCAMP-DX export cleanly
+        assert!(jcamp(&w.docs[2]).is_err());
+
+        // 3. No assignments yet -> clean error required by NMReDATA v2.0 (B5)
+        assert!(nmredata(&w).is_err());
+
+        // 4. Pin manual 1H and 13C assignments and export NMReDATA v2.0 .nmredata.sdf
+        let h_ppm = w.docs[0].groups[0].ppm;
+        let c_atom = w.molecule.as_ref().unwrap().atoms[0].id;
+        w.docs[0]
+            .manual_assignments
+            .push(crate::work::ManualAssignment {
+                ppm: h_ppm,
+                indirect_ppm: None,
+                atom_id: c_atom,
+            });
+        let c_ppm = w.docs[1].peaks[0];
+        w.docs[1]
+            .manual_assignments
+            .push(crate::work::ManualAssignment {
+                ppm: c_ppm,
+                indirect_ppm: None,
+                atom_id: c_atom,
+            });
+
+        let (sdf_name, sdf_bytes) = nmredata(&w).expect("export NMReDATA SDF");
+        assert!(sdf_name.ends_with(".nmredata.sdf"), "name: {sdf_name}");
+        let sdf = String::from_utf8(sdf_bytes).unwrap();
+        assert!(sdf.contains("V2000"));
+        assert!(sdf.contains(">  <NMREDATA_VERSION>\n2.0\\"));
+        assert!(sdf.contains(">  <NMREDATA_LEVEL>\n0\\"));
+        assert!(sdf.contains(">  <NMREDATA_ID>\nTitle="));
+        assert!(sdf.contains("DB_ID=ReNMR-"));
+        assert!(sdf.contains(">  <NMREDATA_SOLVENT>\nCDCl3\\"));
+        assert!(sdf.contains(">  <NMREDATA_ASSIGNMENT>"));
+        assert!(sdf.contains(">  <NMREDATA_1D_1H>"));
+        assert!(sdf.contains(">  <NMREDATA_1D_13C>"));
+        assert!(sdf.contains(">  <NMREDATA_2D_13C_1J_1H>\nCorType=HSQC\\"));
+        assert!(sdf.contains("Spectrum_Location=none\\"));
+        assert!(sdf.trim_end().ends_with("$$$$"));
+
+        // 5. Missing structure gives a clean error
+        w.molecule = None;
+        assert!(nmredata(&w).is_err());
     }
 }
