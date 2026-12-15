@@ -384,6 +384,226 @@ impl Molecule {
             atom.xy = xy;
         }
     }
+
+    /// Total number of ¹H/H atoms attached to `atom_id` (implicit + explicit bonded H).
+    pub fn total_hydrogens(&self, atom_id: u64) -> usize {
+        let Some(idx) = self.atoms.iter().position(|a| a.id == atom_id) else {
+            return 0;
+        };
+        let explicit = self
+            .bonds
+            .iter()
+            .filter(|b| {
+                (b.a == idx && self.atoms[b.b].element == "H" && self.atoms[b.b].isotope <= 1)
+                    || (b.b == idx
+                        && self.atoms[b.a].element == "H"
+                        && self.atoms[b.a].isotope <= 1)
+            })
+            .count();
+        self.atoms[idx].hydrogens + explicit
+    }
+
+    /// True if `atom_id` is a methylene (`CH₂`) carbon capable of carrying
+    /// two diastereotopic ¹H shifts (`a/b`).
+    pub fn is_ch2(&self, atom_id: u64) -> bool {
+        self.atoms
+            .iter()
+            .find(|a| a.id == atom_id)
+            .is_some_and(|a| a.element == "C" && self.total_hydrogens(atom_id) == 2)
+    }
+
+    /// For an explicit terminal ¹H attached to a C/N/O/S atom (such as a
+    /// stereochemical C–H or explicit OH/NH), return the parent heavy atom's ID
+    /// so manual assignments align with `Prediction::atom_ids`. Bridging or
+    /// terminal metal hydrides and heavy atoms return their own ID.
+    pub fn canonical_assignment_atom(&self, atom_id: u64) -> Option<u64> {
+        let idx = self.atoms.iter().position(|a| a.id == atom_id)?;
+        let atom = &self.atoms[idx];
+        if atom.element == "H" && atom.isotope <= 1 {
+            let neighbors: Vec<usize> = self
+                .bonds
+                .iter()
+                .filter_map(|b| {
+                    if b.a == idx {
+                        Some(b.b)
+                    } else if b.b == idx {
+                        Some(b.a)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if neighbors.len() == 1
+                && matches!(
+                    self.atoms[neighbors[0]].element.as_str(),
+                    "C" | "N" | "O" | "S"
+                )
+            {
+                return Some(self.atoms[neighbors[0]].id);
+            }
+        }
+        Some(atom.id)
+    }
+
+    /// Constitutionally symmetry-equivalent partner atom IDs for `atom_id`
+    /// within the same connected component, computed via 1-WL color refinement
+    /// over Kekulé- and haptic-normalized bonds. Excludes `atom_id` itself and
+    /// terminal explicit ¹H atoms.
+    pub fn symmetric_partners(&self, atom_id: u64) -> Vec<u64> {
+        use std::collections::BTreeMap;
+        let n = self.atoms.len();
+        let Some(target) = self.atoms.iter().position(|a| a.id == atom_id) else {
+            return Vec::new();
+        };
+        let mut degree = vec![0usize; n];
+        for b in &self.bonds {
+            degree[b.a] += 1;
+            degree[b.b] += 1;
+        }
+        let is_terminal_h = |i: usize| {
+            let a = &self.atoms[i];
+            a.element == "H" && a.isotope <= 1 && a.charge == 0 && degree[i] == 1
+        };
+        if is_terminal_h(target) {
+            return Vec::new();
+        }
+        let mut haptic_member = vec![false; n];
+        for att in &self.attachments {
+            for &m in &att.members {
+                if m < n {
+                    haptic_member[m] = true;
+                }
+            }
+        }
+        let same_attachment = |a: usize, b: usize| {
+            self.attachments
+                .iter()
+                .any(|att| att.members.contains(&a) && att.members.contains(&b))
+        };
+        let mut adj: Vec<Vec<(usize, u8)>> = vec![Vec::new(); n];
+        for b in &self.bonds {
+            if is_terminal_h(b.a) || is_terminal_h(b.b) {
+                continue;
+            }
+            let order = if same_attachment(b.a, b.b)
+                || (self.atoms[b.a].aromatic
+                    && self.atoms[b.b].aromatic
+                    && matches!(b.order, 1 | 2 | 4))
+            {
+                4
+            } else {
+                b.order
+            };
+            adj[b.a].push((b.b, order));
+            adj[b.b].push((b.a, order));
+        }
+        // Include haptic attachment membership as synthetic neighbor edges
+        // linking each member to the attachment endpoint (if any) and peer count.
+        let mut att_links: Vec<Vec<(Option<usize>, usize)>> = vec![Vec::new(); n];
+        for att in &self.attachments {
+            let count = att.members.len();
+            for &m in &att.members {
+                att_links[m].push((att.endpoint, count));
+            }
+            if let Some(ep) = att.endpoint {
+                for &m in &att.members {
+                    att_links[ep].push((Some(m), count));
+                }
+            }
+        }
+        // Restrict partners to the same connected component (including haptic links)
+        // so disconnected fragments like co-drawn cyclohexane and cyclopentane never merge.
+        let mut in_component = vec![false; n];
+        let mut stack = vec![target];
+        in_component[target] = true;
+        while let Some(u) = stack.pop() {
+            for &(v, _) in &adj[u] {
+                if !in_component[v] {
+                    in_component[v] = true;
+                    stack.push(v);
+                }
+            }
+            for att in &self.attachments {
+                let connected = att.endpoint == Some(u) || att.members.contains(&u);
+                if connected {
+                    if let Some(ep) = att.endpoint
+                        && !in_component[ep]
+                    {
+                        in_component[ep] = true;
+                        stack.push(ep);
+                    }
+                    for &m in &att.members {
+                        if !in_component[m] {
+                            in_component[m] = true;
+                            stack.push(m);
+                        }
+                    }
+                }
+            }
+        }
+        let mut initial_map: BTreeMap<(&str, i8, u32, bool, usize), usize> = BTreeMap::new();
+        let mut colors = vec![0usize; n];
+        for (i, a) in self.atoms.iter().enumerate() {
+            if is_terminal_h(i) || !in_component[i] {
+                continue;
+            }
+            // Multi-center haptic rings (e.g. Cp/Cp*) carry localized Kekule charges
+            // on one ring carbon; ignore formal charge and aromaticity on members.
+            let (charge, aromatic) = if haptic_member[i] {
+                (0, true)
+            } else {
+                (a.charge, a.aromatic)
+            };
+            let key = (
+                a.element.as_str(),
+                charge,
+                a.isotope,
+                aromatic,
+                self.total_hydrogens(a.id),
+            );
+            let next_id = initial_map.len() + 1;
+            colors[i] = *initial_map.entry(key).or_insert(next_id);
+        }
+        type Signature = (usize, Vec<(u8, usize)>, Vec<(usize, usize)>);
+        let mut prev_classes = 0usize;
+        for _ in 0..n {
+            let mut sig_map: BTreeMap<Signature, usize> = BTreeMap::new();
+            let mut next_colors = vec![0usize; n];
+            for i in 0..n {
+                if is_terminal_h(i) || !in_component[i] {
+                    continue;
+                }
+                let mut nbrs: Vec<(u8, usize)> =
+                    adj[i].iter().map(|&(j, o)| (o, colors[j])).collect();
+                nbrs.sort_unstable();
+                let mut haptics: Vec<(usize, usize)> = att_links[i]
+                    .iter()
+                    .map(|&(ep, cnt)| (ep.map_or(0, |e| colors[e]), cnt))
+                    .collect();
+                haptics.sort_unstable();
+                let next_id = sig_map.len() + 1;
+                next_colors[i] = *sig_map.entry((colors[i], nbrs, haptics)).or_insert(next_id);
+            }
+            let classes = sig_map.len();
+            colors = next_colors;
+            if classes == prev_classes {
+                break;
+            }
+            prev_classes = classes;
+        }
+        let target_color = colors[target];
+        let mut partners: Vec<u64> = self
+            .atoms
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| {
+                i != target && in_component[i] && !is_terminal_h(i) && colors[i] == target_color
+            })
+            .map(|(_, a)| a.id)
+            .collect();
+        partners.sort_unstable();
+        partners
+    }
 }
 
 fn alternating_cycle(graph: &Neighbors, i: usize, path: &mut Vec<usize>, order: u8) -> bool {

@@ -460,7 +460,11 @@ impl Workspace {
                 }
                 let (x, y) = (c.x_ppm, c.y_ppm);
                 let active = self.selected == Some(x) && self.indirect_selected == Some(y);
-                let note = if let Some((parent, _)) = d.stronger_neighbor(x, y) {
+                let manual_text = d.format_manual_atoms(x, Some(y), self.molecule.as_ref());
+                let is_manual = manual_text.is_some();
+                let note = if let Some(m) = manual_text {
+                    format!("{m} · manual")
+                } else if let Some((parent, _)) = d.stronger_neighbor(x, y) {
                     if (parent.x_ppm - x).abs() <= d.spectrum.axes[0].step_ppm() {
                         "F1 sidelobe?".into()
                     } else {
@@ -494,7 +498,12 @@ impl Workspace {
                 } else {
                     "Cross-peak".to_owned()
                 };
-                let mut content = row![label(&note), cell(shift(x)), cell(shift(y))].spacing(14);
+                let obs_cell: El<'_> = if is_manual {
+                    txt(note, 13., TEAL).font(MED).width(Fill).into()
+                } else {
+                    label(&note)
+                };
+                let mut content = row![obs_cell, cell(shift(x)), cell(shift(y))].spacing(14);
                 if signed {
                     let (low, high) = plot::extrema(&d.spectrum, x, y);
                     let opposite = if c.height < 0. { high } else { low };
@@ -696,6 +705,7 @@ impl Workspace {
                         let ov = d.multiplet_override(p);
                         let code = d.display_multiplet_code(g);
                         let user_tag = d.signal_tag(p);
+                        let manual_text = d.format_manual_atoms(p, None, self.molecule.as_ref());
                         let satellite;
                         let edited_label;
                         let note = if let Some(tag) = user_tag {
@@ -724,6 +734,11 @@ impl Workspace {
                                 hint(
                                     txt(tag.label(), 13., WARN).width(Fill),
                                     "Tagged non-analyte signal · excluded from automatic H-count reference.",
+                                )
+                            } else if let Some(m) = manual_text {
+                                hint(
+                                    txt(format!("{m} · {note}"), 13., TEAL).font(MED).width(Fill),
+                                    format!("User-assigned to {m}"),
                                 )
                             } else if let Some(missing) = missing {
                                 let text = if ov.is_some() {
@@ -783,8 +798,12 @@ impl Workspace {
 
                     let solvent = d.carbon_solvent();
                     for &p in &d.peaks {
+                        let manual_text = d.format_manual_atoms(p, None, self.molecule.as_ref());
+                        let is_manual = manual_text.is_some();
                         let note = if let Some(tag) = d.signal_tag(p) {
                             tag.label().to_string()
+                        } else if let Some(m) = manual_text {
+                            format!("{m} · manual")
                         } else if d.weak_flank_parent(p).is_some() {
                             "Weak flank pair".into()
                         } else if d.origin(p) == "Possible CDCl₃" {
@@ -817,12 +836,17 @@ impl Workspace {
                         } else {
                             "Unassigned".to_string()
                         };
+                        let obs: El<'_> = if is_manual {
+                            txt(note, 13., TEAL).font(MED).width(Fill).into()
+                        } else {
+                            label(&note)
+                        };
                         record(
                             p,
                             None,
                             row![
                                 mini(d, p, self.sheet),
-                                label(&note),
+                                obs,
                                 cell(shift(p)),
                                 cell(format!("{:.1}", d.carbon_height(p)))
                             ],

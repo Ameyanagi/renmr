@@ -12,6 +12,11 @@ const ACTIVE_BG: Color = color!(0xdbe8ff);
 const ACTIVE: Color = color!(0x143b96);
 const ACCENT: Color = color!(0x245eea);
 const PREDICTED: Color = color!(0x66758b);
+pub const MANUAL: Color = color!(0x007c69);
+const MANUAL_ACTIVE: Color = color!(0x005749);
+const MANUAL_BG: Color = color!(0xd6f3ec);
+pub const DIASTEREO: Color = color!(0x7c3aed);
+const SYM_RING: Color = color!(0x0284c7);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -27,6 +32,14 @@ pub struct Drawing<'a> {
     pub focus: Option<u64>,
     /// Prediction parent ID, site name and one or both fitted shifts in ppm.
     pub labels: Vec<(u64, String, Option<String>)>,
+    /// Atom IDs carrying user-pinned manual assignments (rendered in teal).
+    pub manual: Vec<u64>,
+    /// Methylene (CH₂) atom IDs carrying a diastereotopic `a/b` shift pair (purple halo).
+    pub diastereotopic: Vec<u64>,
+    /// Constitutionally symmetry-equivalent partner atom IDs for the focused atom.
+    pub symmetric: Vec<u64>,
+    /// True while click-to-assign mode is active.
+    pub assign_mode: bool,
 }
 
 // Selection and hover change frequently. Only recompute the chemical label
@@ -494,10 +507,19 @@ impl Drawing<'_> {
                         v.extend(att.members.iter().map(|&i| m.atoms[i].id));
                         v
                     });
-                let representative = members
+                // Search self.labels in order so predicted/fitted/manual sites
+                // (e.g. pooled Cp* methyls) win over unlabelled ring carbons
+                // appended for small molecules (<= 24 atoms).
+                let representative = self
+                    .labels
                     .iter()
-                    .copied()
-                    .find(|id| self.labels.iter().any(|l| l.0 == *id))
+                    .find_map(|(id, _, _)| members.contains(id).then_some(*id))
+                    .or_else(|| {
+                        members
+                            .iter()
+                            .copied()
+                            .find(|&id| m.total_hydrogens(id) > 0)
+                    })
                     .or_else(|| {
                         members
                             .iter()
@@ -855,6 +877,8 @@ impl canvas::Program<Action> for Drawing<'_> {
     ) -> mouse::Interaction {
         if self.hit(state, bounds, cursor).is_some() {
             mouse::Interaction::Pointer
+        } else if self.assign_mode {
+            mouse::Interaction::Crosshair
         } else {
             mouse::Interaction::default()
         }
@@ -882,6 +906,15 @@ impl canvas::Program<Action> for Drawing<'_> {
             self.focus.is_some(),
         );
         let mut frame = Frame::new(renderer, bounds.size());
+        if self.assign_mode {
+            let inset = Rectangle::with_size(bounds.size()).shrink(1.);
+            frame.stroke(
+                &Path::rounded_rectangle(inset.position(), inset.size(), 6.into()),
+                Stroke::default()
+                    .with_width(1.5)
+                    .with_color(MANUAL.scale_alpha(0.55)),
+            );
+        }
         let selected = m
             .atoms
             .iter()
@@ -909,16 +942,31 @@ impl canvas::Program<Action> for Drawing<'_> {
             let p = site.point;
             let active = selected == Some(i);
             let hot = Some(atom.id) == state.hover;
-            let tint = if active { ACTIVE_BG } else { color!(0xeff5ff) };
+            let is_manual = self.manual.contains(&atom.id);
+            let is_diastereo = self.diastereotopic.contains(&atom.id);
+            let is_sym = !active && self.symmetric.contains(&atom.id);
+            let tint = if is_manual {
+                if active { MANUAL_BG } else { color!(0xe6f7f3) }
+            } else if active {
+                ACTIVE_BG
+            } else {
+                color!(0xeff5ff)
+            };
             if let Some(label) = &site.label {
                 let r = label.bounds;
-                if active || hot {
+                if active || hot || is_manual {
                     frame.fill(
                         &Path::rounded_rectangle(r.position(), r.size(), 5.into()),
-                        tint,
+                        if active || hot {
+                            tint
+                        } else {
+                            MANUAL_BG.scale_alpha(0.55)
+                        },
                     );
                 }
-                let color = if active {
+                let color = if is_manual {
+                    if active { MANUAL_ACTIVE } else { MANUAL }
+                } else if active {
                     ACTIVE
                 } else if hot || label.fitted {
                     ACCENT
@@ -949,61 +997,148 @@ impl canvas::Program<Action> for Drawing<'_> {
                     ));
                 }
             }
-            if active || hot {
+            if is_diastereo && !active && !hot {
+                let halo = if site.carbon {
+                    Path::circle(p, 8.5)
+                } else {
+                    Path::rounded_rectangle(site.symbol.position(), site.symbol.size(), 6.into())
+                };
+                frame.fill(&halo, DIASTEREO.scale_alpha(0.11));
+                frame.stroke(
+                    &halo,
+                    Stroke::default()
+                        .with_width(1.3)
+                        .with_color(DIASTEREO.scale_alpha(0.85)),
+                );
+            } else if is_sym && !hot {
                 let halo = if site.carbon {
                     Path::circle(p, 8.)
                 } else {
                     Path::rounded_rectangle(site.symbol.position(), site.symbol.size(), 6.into())
                 };
-                frame.fill(&halo, ACCENT.scale_alpha(if active { 0.15 } else { 0.08 }));
+                frame.fill(&halo, SYM_RING.scale_alpha(0.10));
                 frame.stroke(
                     &halo,
                     Stroke::default()
-                        .with_width(if active { 1.4 } else { 1. })
-                        .with_color(if active {
+                        .with_width(1.1)
+                        .with_color(SYM_RING.scale_alpha(0.65)),
+                );
+            } else if is_manual && !active && !hot {
+                let halo = if site.carbon {
+                    Path::circle(p, 6.5)
+                } else {
+                    Path::rounded_rectangle(site.symbol.position(), site.symbol.size(), 6.into())
+                };
+                frame.fill(&halo, MANUAL.scale_alpha(0.10));
+                frame.stroke(
+                    &halo,
+                    Stroke::default()
+                        .with_width(1.1)
+                        .with_color(MANUAL.scale_alpha(0.65)),
+                );
+            }
+            if active || hot {
+                let halo = if site.carbon {
+                    Path::circle(p, 8.5)
+                } else {
+                    Path::rounded_rectangle(site.symbol.position(), site.symbol.size(), 6.into())
+                };
+                let (fill_c, stroke_c) = if is_diastereo && active {
+                    (DIASTEREO.scale_alpha(0.18), DIASTEREO)
+                } else if is_manual || (self.assign_mode && hot) {
+                    (
+                        MANUAL.scale_alpha(if active { 0.18 } else { 0.12 }),
+                        if active {
+                            MANUAL_ACTIVE
+                        } else {
+                            MANUAL.scale_alpha(0.8)
+                        },
+                    )
+                } else {
+                    (
+                        ACCENT.scale_alpha(if active { 0.15 } else { 0.08 }),
+                        if active {
                             ACTIVE
                         } else {
                             ACCENT.scale_alpha(0.65)
-                        }),
+                        },
+                    )
+                };
+                frame.fill(&halo, fill_c);
+                frame.stroke(
+                    &halo,
+                    Stroke::default()
+                        .with_width(if active { 1.5 } else { 1.1 })
+                        .with_color(stroke_c),
                 );
             }
         }
         for anchor in &layout.anchors {
             let active = self.selected.is_some_and(|id| anchor.members.contains(&id));
             let hot = state.hover.is_some_and(|id| anchor.members.contains(&id));
-            if active || hot {
+            let is_manual = anchor.members.iter().any(|id| self.manual.contains(id));
+            let is_sym = !active && anchor.members.iter().any(|id| self.symmetric.contains(id));
+            if active || hot || is_manual || is_sym {
                 let halo = Path::rounded_rectangle(
                     anchor.bounds.position(),
                     anchor.bounds.size(),
                     6.into(),
                 );
-                frame.fill(&halo, ACCENT.scale_alpha(if active { 0.15 } else { 0.08 }));
+                let (fill_c, stroke_c, width) = if active || hot {
+                    if is_manual || (self.assign_mode && hot) {
+                        (
+                            MANUAL.scale_alpha(if active { 0.18 } else { 0.12 }),
+                            if active {
+                                MANUAL_ACTIVE
+                            } else {
+                                MANUAL.scale_alpha(0.8)
+                            },
+                            if active { 1.5 } else { 1.1 },
+                        )
+                    } else {
+                        (
+                            ACCENT.scale_alpha(if active { 0.15 } else { 0.08 }),
+                            if active {
+                                ACTIVE
+                            } else {
+                                ACCENT.scale_alpha(0.65)
+                            },
+                            if active { 1.4 } else { 1. },
+                        )
+                    }
+                } else if is_sym {
+                    (SYM_RING.scale_alpha(0.10), SYM_RING.scale_alpha(0.65), 1.1)
+                } else {
+                    (MANUAL.scale_alpha(0.10), MANUAL.scale_alpha(0.65), 1.1)
+                };
+                frame.fill(&halo, fill_c);
                 frame.stroke(
                     &halo,
-                    Stroke::default()
-                        .with_width(if active { 1.4 } else { 1. })
-                        .with_color(if active {
-                            ACTIVE
-                        } else {
-                            ACCENT.scale_alpha(0.65)
-                        }),
+                    Stroke::default().with_width(width).with_color(stroke_c),
                 );
             }
         }
         if let Some((content, r, active)) =
             self.note_with_anchors(bounds.size(), sites, &layout.anchors, selected)
         {
+            let active_manual = active && self.selected.is_some_and(|id| self.manual.contains(&id));
             if active {
                 frame.fill(
                     &Path::rounded_rectangle(r.position(), r.size(), 5.into()),
-                    ACTIVE_BG,
+                    if active_manual { MANUAL_BG } else { ACTIVE_BG },
                 );
             }
             frame.fill_text(text(
                 content,
                 r.center(),
                 11.5,
-                if active { ACTIVE } else { PREDICTED },
+                if active_manual {
+                    MANUAL_ACTIVE
+                } else if active {
+                    ACTIVE
+                } else {
+                    PREDICTED
+                },
                 NUM_FONT,
             ));
         }
@@ -1048,6 +1183,10 @@ mod tests {
             focus: None,
             selected: None,
             labels: vec![],
+            manual: vec![],
+            diastereotopic: vec![],
+            symmetric: vec![],
+            assign_mode: false,
         };
         for size in [Size::new(272., 155.), Size::new(184., 112.)] {
             let bounds = Rectangle::new(Point::new(400., 100.), size);
@@ -1106,6 +1245,10 @@ mod tests {
             focus: None,
             selected: Some(3),
             labels,
+            manual: vec![],
+            diastereotopic: vec![],
+            symmetric: vec![],
+            assign_mode: false,
         };
         let bounds = Rectangle::new(Point::new(400., 100.), Size::new(315., 180.));
         let sites = drawing.sites(bounds.size());
@@ -1151,6 +1294,10 @@ mod tests {
             focus: None,
             selected: None,
             labels: vec![(1, "C1".into(), None), (2, "N2".into(), None)],
+            manual: vec![],
+            diastereotopic: vec![],
+            symmetric: vec![],
+            assign_mode: false,
         };
         let bounds = Rectangle::with_size(Size::new(315., 180.));
         for site in drawing.sites(bounds.size()) {
@@ -1183,6 +1330,10 @@ mod tests {
             focus: None,
             selected: None,
             labels,
+            manual: vec![],
+            diastereotopic: vec![],
+            symmetric: vec![],
+            assign_mode: false,
         };
         for size in [Size::new(315., 180.), Size::new(184., 112.)] {
             let sites = drawing.sites(size);
@@ -1222,6 +1373,10 @@ mod tests {
             focus: None,
             selected: Some(5),
             labels,
+            manual: vec![],
+            diastereotopic: vec![],
+            symmetric: vec![],
+            assign_mode: false,
         };
         for size in [Size::new(310.4, 164.), Size::new(315., 180.)] {
             let bounds = Rectangle::with_size(size);
@@ -1288,6 +1443,10 @@ mod tests {
                 (9, "C9".into(), Some("δ 2.032".into())),
                 (7, "C7".into(), None),
             ],
+            manual: vec![],
+            diastereotopic: vec![],
+            symmetric: vec![],
+            assign_mode: false,
         };
         let size = Size::new(310.4, 164.);
         let sites = drawing.sites(size);
@@ -1331,6 +1490,10 @@ mod tests {
                 (901, "H901".into(), Some("δ −12.0".into())),
                 (919, "O919".into(), Some("δ −1.0".into())),
             ],
+            manual: vec![],
+            diastereotopic: vec![],
+            symmetric: vec![],
+            assign_mode: false,
         };
         let state = State::default();
         let size = drawing.natural_size();
@@ -1376,6 +1539,10 @@ mod tests {
             focus: Some(1),
             selected: Some(1),
             labels: vec![],
+            manual: vec![],
+            diastereotopic: vec![],
+            symmetric: vec![],
+            assign_mode: false,
         };
         let sites = drawing.sites(drawing.natural_size());
         let positions = sites
@@ -1420,6 +1587,10 @@ mod tests {
             focus: None,
             selected: None,
             labels: vec![],
+            manual: vec![],
+            diastereotopic: vec![],
+            symmetric: vec![],
+            assign_mode: false,
         };
         let (sites, anchors) = drawing.compute_layout(Size::new(320., 180.));
         // Only Ru and the two ethylene carbons are visible real atoms; the 10 Cp* carbons stay hidden inside the abbreviation.
@@ -1434,6 +1605,24 @@ mod tests {
             drawing.hit(&State::default(), canvas, cursor),
             Some(anchors[0].representative)
         );
+        // All 5 Cp* methyl carbons and all 5 Cp* ring carbons stay in 5-fold equivalence classes.
+        let cp_methyls: Vec<u64> = molecule
+            .atoms
+            .iter()
+            .filter(|a| molecule.total_hydrogens(a.id) == 3)
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(cp_methyls.len(), 5);
+        assert_eq!(molecule.symmetric_partners(cp_methyls[0]).len(), 4);
+        let cp_ring: Vec<u64> = molecule.attachments[0]
+            .members
+            .iter()
+            .map(|&i| molecule.atoms[i].id)
+            .collect();
+        assert_eq!(cp_ring.len(), 5);
+        assert_eq!(molecule.symmetric_partners(cp_ring[0]).len(), 4);
+        // Representative on a <= 24 atom complex prefers a proton-bearing Cp* methyl.
+        assert!(molecule.total_hydrogens(anchors[0].representative) > 0);
     }
 
     #[test]
@@ -1452,6 +1641,10 @@ mod tests {
             focus: None,
             selected: None,
             labels: vec![],
+            manual: vec![],
+            diastereotopic: vec![],
+            symmetric: vec![],
+            assign_mode: false,
         };
         let (sites, anchors) = drawing.compute_layout(Size::new(260., 160.));
         assert!(

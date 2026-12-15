@@ -1,8 +1,8 @@
 //! Editable measurements live on the applied spectrum. Editing a line list
 //! regroups Signals but never changes the trace, spin fit or custom integrals.
 use super::{
-    AreaBasis, Document, Msg, MultipletOverride, Sheet, SignalTag, Tab, Task, Workspace, plot,
-    process, spin,
+    AreaBasis, Document, ManualAssignment, Msg, MultipletOverride, Sheet, SignalTag, Tab, Task,
+    Workspace, plot, process, spin,
 };
 use plot::{Action, Tool};
 use process::Peak;
@@ -215,9 +215,10 @@ impl Document {
     pub(crate) fn reanchor_annotations(
         &mut self,
         offset: f64,
+        indirect_offset: Option<f64>,
         old_groups: &[spin::Multiplet],
         old_peaks: &[f64],
-    ) -> Vec<&'static str> {
+    ) -> Vec<String> {
         let tol = self.annotation_tol();
         let mut notes = Vec::new();
 
@@ -281,12 +282,87 @@ impl Document {
         }
         self.multiplet_overrides = next_overrides;
         if dropped_override {
-            notes.push("manual multiplet overrides cleared");
+            notes.push("manual multiplet overrides cleared".to_owned());
+        }
+
+        let y_tol = self.indirect_annotation_tol();
+        let y_off = indirect_offset.unwrap_or(0.0);
+        let mut next_manual: Vec<ManualAssignment> = Vec::new();
+        let mut dropped_manual = 0usize;
+        for entry in &self.manual_assignments {
+            if let Some(old_y) = entry.indirect_ppm {
+                let sx = entry.ppm + offset;
+                let sy = old_y + y_off;
+                if let Some(c) = self
+                    .cross
+                    .iter()
+                    .filter(|c| {
+                        (c.x_ppm - sx).abs() <= tol * 4.0 && (c.y_ppm - sy).abs() <= y_tol * 4.0
+                    })
+                    .min_by(|a, b| {
+                        let da = (a.x_ppm - sx).hypot((a.y_ppm - sy) * 0.1);
+                        let db = (b.x_ppm - sx).hypot((b.y_ppm - sy) * 0.1);
+                        da.total_cmp(&db)
+                    })
+                {
+                    if !next_manual.iter().any(|m| {
+                        m.atom_id == entry.atom_id
+                            && m.indirect_ppm.is_some_and(|my| {
+                                (m.ppm - c.x_ppm).abs() <= tol && (my - c.y_ppm).abs() <= y_tol
+                            })
+                    }) {
+                        next_manual.push(ManualAssignment {
+                            ppm: c.x_ppm,
+                            indirect_ppm: Some(c.y_ppm),
+                            atom_id: entry.atom_id,
+                        });
+                    }
+                } else {
+                    dropped_manual += 1;
+                }
+            } else {
+                let shifted = entry.ppm + offset;
+                let anchor = self
+                    .groups
+                    .iter()
+                    .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&shifted))
+                    .map(|g| g.ppm)
+                    .or_else(|| {
+                        self.peaks
+                            .iter()
+                            .copied()
+                            .filter(|&p| (p - shifted).abs() <= tol * 2.0)
+                            .min_by(|a, b| (a - shifted).abs().total_cmp(&(b - shifted).abs()))
+                    });
+                if let Some(a) = anchor
+                    && self.signal_tag(a).is_none()
+                {
+                    if !next_manual.iter().any(|m| {
+                        m.atom_id == entry.atom_id
+                            && m.indirect_ppm.is_none()
+                            && (m.ppm - a).abs() <= tol
+                    }) {
+                        next_manual.push(ManualAssignment {
+                            ppm: a,
+                            indirect_ppm: None,
+                            atom_id: entry.atom_id,
+                        });
+                    }
+                } else {
+                    dropped_manual += 1;
+                }
+            }
+        }
+        self.manual_assignments = next_manual;
+        if dropped_manual == 1 {
+            notes.push("1 manual assignment cleared".to_owned());
+        } else if dropped_manual > 1 {
+            notes.push(format!("{dropped_manual} manual assignments cleared"));
         }
         notes
     }
 
-    fn rebuild_groups(&mut self, local_edit: bool) -> Vec<&'static str> {
+    fn rebuild_groups(&mut self, local_edit: bool) -> Vec<String> {
         self.line_review = None;
         let old_groups = std::mem::take(&mut self.groups);
         let old_peaks = std::mem::take(&mut self.peaks);
@@ -325,7 +401,7 @@ impl Document {
             rebuilt.sort_by(|a, b| b.ppm.total_cmp(&a.ppm));
             self.adjusted_signals = kept_any_custom;
             if reset_any_custom {
-                notes.push("edited grouping recalculated in changed region");
+                notes.push("edited grouping recalculated in changed region".to_owned());
             }
             rebuilt
         } else {
@@ -333,7 +409,7 @@ impl Document {
             self.adjusted_signals =
                 local_edit && windows::preserve(&old_groups, &old_peaks, &mut groups, &peaks);
             if was_adjusted && !self.adjusted_signals {
-                notes.push("manual grouping reset");
+                notes.push("manual grouping reset".to_owned());
             }
             groups
         };
@@ -341,7 +417,7 @@ impl Document {
         self.peaks = peaks;
         self.groups = groups;
         self.refresh_signal_checks();
-        notes.extend(self.reanchor_annotations(0.0, &old_groups, &old_peaks));
+        notes.extend(self.reanchor_annotations(0.0, None, &old_groups, &old_peaks));
         notes
     }
 
@@ -359,7 +435,7 @@ impl Document {
         }
         for note in notes {
             status.push_str(" · ");
-            status.push_str(note);
+            status.push_str(&note);
         }
         if let Some(old) = reference {
             let current = self.area_group();
@@ -510,6 +586,7 @@ pub(crate) struct SavedMeasurements {
     pub custom_groups: Vec<spin::Multiplet>,
     pub signal_tags: Vec<(f64, SignalTag)>,
     pub multiplet_overrides: Vec<MultipletOverride>,
+    pub manual_assignments: Vec<ManualAssignment>,
     pub regions: Vec<(f64, f64, f64)>,
     pub area_units: usize,
     pub area_basis: AreaBasis,
@@ -611,6 +688,7 @@ impl Document {
         }
         self.signal_tags = saved.signal_tags;
         self.multiplet_overrides = saved.multiplet_overrides;
+        self.manual_assignments = saved.manual_assignments;
         self.area_units = saved.area_units;
         self.area_basis = saved.area_basis;
         if let Some(target_ppm) = saved.area_reference {
@@ -931,6 +1009,7 @@ impl Workspace {
         let enabled = self.tool != tool;
         self.tool = if enabled { tool } else { Tool::Zoom };
         if enabled {
+            self.assign_mode = false;
             if self.tab == Tab::Process && self.phase_preview.is_some() {
                 self.status = "Apply or discard the phase preview before measuring.".into();
                 self.tool = Tool::Zoom;
@@ -1178,10 +1257,13 @@ impl Workspace {
             self.checkpoint("automatic integral reset");
             let d = &mut self.docs[self.active];
             let recompute = d.adjusted_signals && !d.custom_ranges;
-            if recompute {
-                d.regroup();
+            let notes = if recompute {
+                let n = d.rebuild_groups(false);
                 d.reset_area();
-            }
+                n
+            } else {
+                Vec::new()
+            };
             d.load_signal_ranges();
             self.selected = d.region_reference.map(|i| {
                 let (hi, lo, _) = d.regions[i];
@@ -1189,15 +1271,22 @@ impl Workspace {
             });
             self.atom = None;
             self.hover = None;
+            self.assign_mode = false;
             self.sheet = Sheet::Integrals;
             self.tool = Tool::Integrate;
             self.sheet_hidden = false;
-            self.status = if recompute {
-                "Automatic ranges and area ratios restored"
+            let mut status = if recompute {
+                "Automatic ranges and area ratios restored".to_owned()
             } else {
-                "Linked to Signals · Undo restores custom ranges"
+                "Linked to Signals · Undo restores custom ranges".to_owned()
+            };
+            for note in notes {
+                if note != "manual grouping reset" {
+                    status.push_str(" · ");
+                    status.push_str(&note);
+                }
             }
-            .into();
+            self.status = status;
             self.cache.clear();
             return self.reveal_row();
         }
@@ -1434,15 +1523,40 @@ impl Workspace {
                 d.signal_tags.retain(|&(p, _)| (p - anchor).abs() > tol);
                 if let Some(t) = tag {
                     d.signal_tags.push((anchor, t));
+                    let before_manual = d.manual_assignments.len();
+                    d.manual_assignments.retain(|m| {
+                        !(m.indirect_ppm.is_none()
+                            && ((m.ppm - anchor).abs() <= tol
+                                || d.groups.iter().any(|g| {
+                                    (g.ppm - anchor).abs() <= tol
+                                        && (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&m.ppm)
+                                })))
+                    });
+                    let cleared_manual = d.manual_assignments.len() < before_manual;
+                    let mut notes = Vec::new();
                     if d.area_reference.is_some_and(|r| (r - anchor).abs() <= tol) {
                         d.reset_area();
-                        self.status = format!(
-                            "Tagged {:.3} ppm as {} · removed from area reference",
-                            anchor,
-                            t.label()
-                        );
-                    } else {
+                        notes.push("removed from area reference");
+                    }
+                    if cleared_manual {
+                        notes.push("manual assignment cleared");
+                    }
+                    if notes.is_empty() {
                         self.status = format!("Tagged {:.3} ppm as {}", anchor, t.label());
+                    } else {
+                        self.status = format!(
+                            "Tagged {:.3} ppm as {} · {}",
+                            anchor,
+                            t.label(),
+                            notes.join(" · ")
+                        );
+                    }
+                    if self.assign_mode
+                        && self
+                            .selected
+                            .is_some_and(|s| (d.manual_anchor_1d(s) - anchor).abs() <= tol)
+                    {
+                        self.assign_mode = false;
                     }
                 } else {
                     self.status = format!("Cleared tag at {:.3} ppm", anchor);
@@ -1570,6 +1684,15 @@ impl Workspace {
                 }
                 d.multiplet_overrides
                     .retain(|o| (o.ppm - old_ppm).abs() > tol);
+                let mut dropped_manual = false;
+                d.manual_assignments.retain(|m| {
+                    if m.indirect_ppm.is_none() && (m.ppm - old_ppm).abs() <= tol {
+                        dropped_manual = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
                 let mut ref_cleared = false;
                 if d.area_reference.is_some_and(|r| (r - old_ppm).abs() <= tol) {
                     d.reset_area();
@@ -1583,10 +1706,23 @@ impl Workspace {
                 self.atom = None;
                 self.hover = None;
                 self.j_draft = None;
-                self.status = if ref_cleared {
-                    format!("Split signal at {cut:.4} ppm · area reference cleared")
-                } else {
-                    format!("Split signal at {cut:.4} ppm · Undo restores the original")
+                self.status = match (ref_cleared, dropped_manual) {
+                    (true, true) => {
+                        format!(
+                            "Split signal at {cut:.4} ppm · area reference and manual assignment cleared"
+                        )
+                    }
+                    (true, false) => {
+                        format!("Split signal at {cut:.4} ppm · area reference cleared")
+                    }
+                    (false, true) => {
+                        format!(
+                            "Split signal at {cut:.4} ppm · manual assignment cleared, re-assign split halves"
+                        )
+                    }
+                    (false, false) => {
+                        format!("Split signal at {cut:.4} ppm · Undo restores the original")
+                    }
                 };
                 self.cache.clear();
                 self.reveal_row()
@@ -1617,6 +1753,26 @@ impl Workspace {
                 }
                 d.multiplet_overrides
                     .retain(|o| (o.ppm - p0).abs() > tol && (o.ppm - p1).abs() > tol);
+                let mut merged_manual: Vec<ManualAssignment> = Vec::new();
+                let mut collapsed_pair = false;
+                for m in &d.manual_assignments {
+                    let mut next = m.clone();
+                    if next.indirect_ppm.is_none()
+                        && ((next.ppm - p0).abs() <= tol || (next.ppm - p1).abs() <= tol)
+                    {
+                        next.ppm = merged.ppm;
+                    }
+                    if !merged_manual.iter().any(|existing| {
+                        existing.atom_id == next.atom_id
+                            && existing.indirect_ppm == next.indirect_ppm
+                            && (existing.ppm - next.ppm).abs() <= tol
+                    }) {
+                        merged_manual.push(next);
+                    } else if next.indirect_ppm.is_none() {
+                        collapsed_pair = true;
+                    }
+                }
+                d.manual_assignments = merged_manual;
                 let mut ref_cleared = false;
                 if d.area_reference
                     .is_some_and(|r| (r - p0).abs() <= tol || (r - p1).abs() <= tol)
@@ -1634,7 +1790,19 @@ impl Workspace {
                 self.j_draft = None;
                 self.status = if ref_cleared {
                     format!(
-                        "Merged signals into {:.3} ppm ({:.2}–{:.2} ppm) · area reference cleared",
+                        "Merged signals into {:.3} ppm ({:.2}–{:.2} ppm) · area reference cleared{}",
+                        merged.ppm,
+                        hi,
+                        lo,
+                        if collapsed_pair {
+                            " · diastereotopic pair collapsed"
+                        } else {
+                            ""
+                        }
+                    )
+                } else if collapsed_pair {
+                    format!(
+                        "Merged signals into {:.3} ppm ({:.2}–{:.2} ppm) · diastereotopic pair collapsed",
                         merged.ppm, hi, lo
                     )
                 } else {
@@ -1682,7 +1850,7 @@ impl Workspace {
                 for note in notes {
                     if note != "manual grouping reset" {
                         status.push_str(" · ");
-                        status.push_str(note);
+                        status.push_str(&note);
                     }
                 }
                 self.status = status;
