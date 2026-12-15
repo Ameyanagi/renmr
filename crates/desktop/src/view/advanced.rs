@@ -198,6 +198,14 @@ impl Workspace {
                 if title != nucleus {
                     info.push(nucleus);
                 }
+                if let Some(kind) = doc.effective_edit_kind() {
+                    let role = if doc.invert_edit_sign {
+                        format!("{} ±180°", kind.label())
+                    } else {
+                        kind.label().to_owned()
+                    };
+                    info.push(role);
+                }
                 if !doc.spectrum.experiment.is_empty() {
                     info.push(doc.spectrum.experiment.clone());
                 } else if info.is_empty() {
@@ -997,7 +1005,77 @@ impl Workspace {
                 } else {
                     Icon::Right
                 };
-                body = body.push(self.evidence(d)).push(hair()).push(
+                body = body.push(self.evidence(d));
+                let is_1d_13c = !two
+                    && axis
+                        .nucleus
+                        .trim_start_matches('^')
+                        .eq_ignore_ascii_case("13C");
+                let is_2d_hc = two
+                    && s.axes[0]
+                        .nucleus
+                        .trim_start_matches('^')
+                        .eq_ignore_ascii_case("1H")
+                    && s.axes[1]
+                        .nucleus
+                        .trim_start_matches('^')
+                        .eq_ignore_ascii_case("13C");
+                if is_1d_13c || is_2d_hc {
+                    let active_idx = self.active;
+                    let current_kind = d.effective_edit_kind();
+                    let role_txt = match d.edit_role {
+                        renmr::process::CarbonEditRole::Standard => "Standard (not edited)",
+                        _ => current_kind.map_or("Standard / Auto", |k| k.label()),
+                    };
+                    let mut choices: Vec<renmr::process::CarbonEditRole> = vec![
+                        renmr::process::CarbonEditRole::Auto,
+                        renmr::process::CarbonEditRole::Standard,
+                    ];
+                    if is_1d_13c {
+                        choices.extend(
+                            renmr::process::CarbonEditKind::ALL_1D
+                                .into_iter()
+                                .map(renmr::process::CarbonEditRole::from_kind),
+                        );
+                    } else if d.raw.processed || d.settings.signed_2d {
+                        choices.push(renmr::process::CarbonEditRole::EditedHsqc);
+                        choices.push(renmr::process::CarbonEditRole::Hsqc);
+                    } else {
+                        choices.push(renmr::process::CarbonEditRole::Hsqc);
+                    }
+                    let mut role_chips = row![].spacing(4).align_y(Center);
+                    for role in choices {
+                        let on = d.edit_role == role;
+                        role_chips = role_chips.push(
+                            button(txt(role.label(), 12., if on { BLUE } else { INK }).font(MED))
+                                .padding([3, 7])
+                                .style(flat(on))
+                                .on_press(Msg::SetEditRole(active_idx, role)),
+                        );
+                    }
+                    body = body
+                        .push(hair())
+                        .push(
+                            row![title("Carbon editing role"), gap(), sub(role_txt)]
+                                .align_y(Center),
+                        )
+                        .push(role_chips.wrap());
+                    if current_kind.is_some_and(renmr::process::CarbonEditKind::is_signed_edited) {
+                        if let Some(warn) = d
+                            .carbon_edit_source()
+                            .and_then(|src| src.polarity_warning())
+                        {
+                            body = body.push(warning(&warn));
+                        }
+                        body = body.push(check(
+                            "Invert edited peak signs (±180°)",
+                            d.invert_edit_sign,
+                            Msg::ToggleEditPolarity(active_idx),
+                            WARN,
+                        ));
+                    }
+                }
+                body = body.push(hair()).push(
                     button(
                         row![
                             icon(expand, MUTED, 13.),
@@ -1251,6 +1329,28 @@ impl Workspace {
                         Msg::ToggleSiAssignments,
                         TEAL,
                     ));
+                let has_13c_in_si = (!two
+                    && axis
+                        .nucleus
+                        .trim_start_matches('^')
+                        .eq_ignore_ascii_case("13C"))
+                    || (self.si_options.all_linked_1d
+                        && self.docs.iter().enumerate().any(|(i, doc)| {
+                            doc.spectrum.axes.len() == 1
+                                && doc.spectrum.axes[0]
+                                    .nucleus
+                                    .trim_start_matches('^')
+                                    .eq_ignore_ascii_case("13C")
+                                && (i == self.active || self.is_linked(doc))
+                        }));
+                if has_13c_in_si {
+                    body = body.push(check(
+                        "Include ¹³C multiplicities (C/CH/CH₂/CH₃)",
+                        self.si_options.include_carbon_types,
+                        Msg::ToggleSiCarbonTypes,
+                        TEAL,
+                    ));
+                }
                 if linked_1d_count > 1 || (two && linked_1d_count > 0) {
                     body = body.push(check(
                         &format!("All linked 1D experiments ({linked_1d_count})"),

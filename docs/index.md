@@ -44,13 +44,15 @@ Choose **Fit & assign**. The measured trace is black, the fitted trace blue and 
 
 The four main proton groups can agree with the drawing while smaller signals remain unexplained. Check the [fit and its residuals](fitting.md) before accepting assignments.
 
-## 4. Follow an unexplained line
+## 4. Follow an unexplained line & carbon multiplicity typing
 
 1. Open **Residuals** and select the line near **1.96 ppm**.
 2. Follow the HSQC link near **1.97 / 21.2 ppm**.
 3. Follow the nearby **¹³C** line around **21.23 ppm**.
 
 The extra correlation is evidence worth investigating. The deposited drawing shows the keto form. A minor enol form could account for some extra signals, but this comparison alone cannot identify them.
+
+When a ¹³C spectrum is opened alongside linked **DEPT-135**, **DEPT-90**, **DEPT-45**, **DEPTQ-135**, **APT**, or **¹H–¹³C HSQC** (standard or multiplicity-edited) experiments, the **¹³C Peaks** table shows a **Type** column (`C`, `CH`, `CH₂`, `CH₃`, or explicit unresolved badges such as `CH/CH₃`, `C/CH₂`, and `CHn`) together with polarity-sanity warnings and one-click **Invert ±180°** toggles. Confirm or override any carbon multiplicity in the peak inspector, set non-standard experiment roles under **Experiments → Carbon editing role**, and export unambiguous `(C)`, `(CH)`, `(CH₂)`, `(CH₃)` annotations in **Journal SI text** and **Analysis report** (while keeping unresolved ambiguities omitted with explicit warnings).
 
 ## 5. Save the analysis
 

@@ -97,10 +97,15 @@ fn rotate(data: &mut [C], offset: f64, slope: f64) {
 }
 
 mod carbon_reference;
+mod carbon_type;
 mod integral;
 mod phase;
 mod ringing;
 pub use carbon_reference::{CarbonReference, CarbonReferenceTier, carbon_reference};
+pub use carbon_type::{
+    CarbonEditKind, CarbonEditRole, CarbonEditSource, CarbonType, CarbonTyping, EditedPeak,
+    classify_carbon_peak, cross_source_polarity_warnings,
+};
 mod proton_reference;
 pub use integral::{
     IntegralDiagnostics, IntegralReview, Volume2D, integral_diagnostics, integral_review,
@@ -111,7 +116,7 @@ pub use ringing::{RingingCheck, RingingStatus, check_ringing, review_ringing};
 mod local_line;
 pub use local_line::{LocalLineArea, local_line_area};
 mod picking;
-pub use picking::{PeakDetection, auto_peaks, detect_peaks, peaks_in_range};
+pub use picking::{PeakDetection, auto_peaks, detect_peaks, detect_signed_peaks, peaks_in_range};
 mod plane;
 
 /// Common polarization-transfer and edited sequences may contain negative peaks.
