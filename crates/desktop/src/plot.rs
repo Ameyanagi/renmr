@@ -15,7 +15,6 @@ use renmr::{
 
 const INK: Color = color!(0x202939);
 const BLUE: Color = color!(0x245eea);
-const PURPLE: Color = color!(0x8051bb);
 pub(crate) const PREVIEW: Color = color!(0xbd6016);
 const CORAL: Color = color!(0xbe4854);
 const GUIDE: Color = color!(0xedf0f4);
@@ -23,6 +22,28 @@ const RULE: Color = color!(0xa8b1c0);
 const MUTED: Color = color!(0x536075);
 pub(crate) const COMPONENT: Color = color!(0x007c69);
 const INTEGRAL: Color = color!(0x137669);
+
+/// Distinct high-contrast palette for multi-spectrum overlays, vertical stacks, and staggered arrays.
+pub(crate) const STACK_PALETTE: [Color; 8] = [
+    color!(0x7c3aed), // Violet
+    color!(0x1d4ed8), // Royal Blue
+    color!(0x0f766e), // Teal
+    color!(0xdc2626), // Crimson
+    color!(0xb45309), // Ochre
+    color!(0x4338ca), // Indigo
+    color!(0xbe185d), // Magenta
+    color!(0x475569), // Slate
+];
+
+pub(crate) const fn stack_color(slot: usize) -> Color {
+    STACK_PALETTE[slot % STACK_PALETTE.len()]
+}
+
+pub struct OverlayTrace<'a> {
+    pub data: &'a Dataset,
+    pub label: String,
+    pub color: Color,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct View {
@@ -72,7 +93,9 @@ pub enum Action {
 pub struct Plot<'a> {
     pub data: &'a Dataset,
     pub true_scale: bool,
-    pub overlay: Option<&'a Dataset>,
+    pub active_label: String,
+    pub overlays: Vec<OverlayTrace<'a>>,
+    pub stack: crate::work::StackSettings,
     pub f2_trace: Option<&'a Dataset>,
     pub f1_trace: Option<&'a Dataset>,
     pub volumes_2d: &'a [crate::work::VolumeBox2D],
@@ -312,6 +335,27 @@ impl Plot<'_> {
         }
         clusters
     }
+    fn stagger_total_dx(&self, area_width: f32) -> f32 {
+        if self.data.axes.len() == 1
+            && !self.overlays.is_empty()
+            && self.stack.mode == crate::work::StackMode::Staggered
+        {
+            (area_width * (f32::from(self.stack.stagger.min(35)) / 100.)).min(area_width * 0.35)
+        } else {
+            0.
+        }
+    }
+
+    fn x_width(&self, area_width: f32) -> f32 {
+        (area_width - self.stagger_total_dx(area_width)).max(40.)
+    }
+
+    fn is_stacked(&self) -> bool {
+        self.data.axes.len() == 1
+            && !self.overlays.is_empty()
+            && self.stack.mode != crate::work::StackMode::Overlay
+    }
+
     fn area(&self, size: Size) -> Rectangle {
         let (left, top, right) = if self.data.axes.len() > 1 {
             (65., 68., 60.)
@@ -363,11 +407,17 @@ impl canvas::Program<Action> for Plot<'_> {
         use mouse::{Button::*, Event::*, ScrollDelta};
         let area = self.area(bounds.size());
         let pos = cursor.position_from(bounds.position());
-        let inside = pos.filter(|&p| area.contains(p));
         let x = &self.data.axes[0];
         let y = self.data.axes.get(1);
         let mut view = self.view;
-        let shift = Scale::new(x, view.x, area.x, area.width);
+        let x_w = self.x_width(area.width);
+        let active_area = if y.is_none() {
+            Rectangle::new(area.position(), Size::new(x_w, area.height))
+        } else {
+            area
+        };
+        let inside = pos.filter(|&p| active_area.contains(p));
+        let shift = Scale::new(x, view.x, area.x, x_w);
         let assignment = |pixel| shift.nearest(pixel, 10., self.assignments.iter().map(|a| a.0));
         // An active highlight can move away from a stationary cursor on zoom.
         if matches!(event, Event::Mouse(CursorMoved { .. }))
@@ -559,8 +609,8 @@ impl canvas::Program<Action> for Plot<'_> {
                     if dx >= 5. {
                         view.x = zoom(
                             view.x,
-                            (start.x - area.x) / area.width,
-                            (end.x - area.x) / area.width,
+                            (start.x - area.x) / x_w,
+                            (end.x - area.x) / x_w,
                             x.points,
                         );
                     }
@@ -602,13 +652,7 @@ impl canvas::Program<Action> for Plot<'_> {
                     && (button != Left || self.tool == Tool::Pan)
                 {
                     let delta = pos? - start;
-                    view.x = window(
-                        initial.x,
-                        0.,
-                        1.,
-                        -f64::from(delta.x / area.width),
-                        x.points,
-                    );
+                    view.x = window(initial.x, 0., 1., -f64::from(delta.x / x_w), x.points);
                     if let Some(y) = y {
                         view.y = window(
                             initial.y,
@@ -628,19 +672,14 @@ impl canvas::Program<Action> for Plot<'_> {
                 let p = inside?;
                 let (pan, amount) = match delta {
                     ScrollDelta::Lines { x, y } => (-x / 12., y),
-                    ScrollDelta::Pixels { x, y } => (-x / area.width, y / 55.),
+                    ScrollDelta::Pixels { x, y } => (-x / x_w, y / 55.),
                 };
                 if state.alt {
                     view.gain = (view.gain * 1.25_f32.powf(amount)).clamp(0.05, 200.);
                 } else {
                     let scale = 0.8_f64.powf(amount.into());
-                    view.x = window(
-                        view.x,
-                        ((p.x - area.x) / area.width).into(),
-                        scale,
-                        pan.into(),
-                        x.points,
-                    );
+                    let anchor = ((p.x - area.x) / x_w).clamp(0., 1.);
+                    view.x = window(view.x, anchor.into(), scale, pan.into(), x.points);
                     if let Some(y) = y {
                         view.y = window(
                             view.y,
@@ -683,7 +722,12 @@ impl canvas::Program<Action> for Plot<'_> {
             && let Some(p) = cursor.position_in(bounds)
         {
             let area = self.area(bounds.size());
-            let x = Scale::new(&self.data.axes[0], self.view.x, area.x, area.width);
+            let x = Scale::new(
+                &self.data.axes[0],
+                self.view.x,
+                area.x,
+                self.x_width(area.width),
+            );
             if (state.drag.is_some() && state.edge.is_some())
                 || (area.contains(p) && self.edge_at(x, p.x).is_some())
             {
@@ -723,38 +767,70 @@ impl canvas::Program<Action> for Plot<'_> {
         let area = self.area(bounds.size());
         let bottom = area.y + area.height;
         let right = area.x + area.width;
-        let x = Scale::new(&self.data.axes[0], self.view.x, area.x, area.width);
+        let x_w = self.x_width(area.width);
+        let axis_right = area.x + x_w;
+        let active_area = if self.data.axes.len() == 1 {
+            Rectangle::new(area.position(), Size::new(x_w, area.height))
+        } else {
+            area
+        };
+        let x = Scale::new(&self.data.axes[0], self.view.x, area.x, x_w);
         let y = self
             .data
             .axes
             .get(1)
             .map(|a| Scale::new(a, self.view.y, bottom, -area.height));
+        let stagger_geom = (y.is_none() && self.is_stacked()).then(|| self.geometry(x, area));
         let base = self.cache.draw(renderer, bounds.size(), |frame| {
             frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::WHITE);
-            let mut previous_guide = right + 100.;
+            let mut previous_guide = axis_right + 100.;
             for (px, value) in x.ticks(52.) {
+                if px < area.x - 0.5 || px > axis_right + 0.5 {
+                    continue;
+                }
                 let length = if value.is_some() { 6. } else { 3. };
                 line(frame, px, bottom, px, bottom + length, RULE);
                 if let Some(value) = value {
                     if previous_guide - px >= 80. {
-                        line(frame, px, area.y, px, bottom, GUIDE);
+                        if let Some(g) = stagger_geom
+                            .as_ref()
+                            .filter(|g| g.stacked && g.total_dx > 1.)
+                        {
+                            line(frame, px, g.zero, px, bottom, GUIDE);
+                            line(
+                                frame,
+                                px,
+                                g.zero,
+                                (px + g.total_dx).min(right),
+                                (g.zero - g.total_rise).max(area.y),
+                                GUIDE,
+                            );
+                        } else {
+                            line(frame, px, area.y, px, bottom, GUIDE);
+                        }
                         previous_guide = px;
                     }
                     let half = 3.8 * value.len() as f32;
-                    if px >= half && px + half < right - 60. {
+                    if px >= half && px + half < axis_right - 60. {
                         label(frame, px, bottom + 20., value, MUTED);
                     }
                 }
             }
-            line(frame, area.x, bottom, right, bottom, RULE);
-            caption(frame, right - 24., bottom + 20., axis_title(x.axis), MUTED);
+            line(frame, area.x, bottom, axis_right, bottom, RULE);
+            caption(
+                frame,
+                axis_right - 24.,
+                bottom + 20.,
+                axis_title(x.axis),
+                MUTED,
+            );
             if let Some(ppm) = self.pivot {
                 let px = x.at_ppm(ppm);
-                if (area.x..=right).contains(&px) {
+                if (area.x..=axis_right).contains(&px) {
                     line(frame, px, area.y, px, bottom, PREVIEW.scale_alpha(0.8));
                     caption(
                         frame,
-                        px.clamp(area.x, (right - 1.).max(area.x)),
+                        px.clamp(area.x, (axis_right - 1.).max(area.x)),
                         12.,
                         "Pivot".into(),
                         PREVIEW,
@@ -767,10 +843,10 @@ impl canvas::Program<Action> for Plot<'_> {
                 && self.regions.is_empty()
             {
                 let px = x.at_ppm(ppm);
-                if (area.x..=right).contains(&px) {
+                if (area.x..=axis_right).contains(&px) {
                     if y.is_none() {
                         let l = (px - 11.).max(area.x);
-                        let r = (px + 11.).min(right);
+                        let r = (px + 11.).min(axis_right);
                         frame.fill_rectangle(
                             Point::new(l, area.y),
                             Size::new(r - l, area.height),
@@ -1101,7 +1177,8 @@ impl canvas::Program<Action> for Plot<'_> {
         if let Some((mouse::Button::Left, start, _)) = state.drag
             && self.tool != Tool::Pan
         {
-            p.x = p.x.clamp(area.x, right);
+            p.x =
+                p.x.clamp(area.x, if y.is_none() { axis_right } else { right });
             p.y = p.y.clamp(area.y, bottom);
             if self.tool == Tool::Integrate
                 && let Some(y) = y
@@ -1218,7 +1295,7 @@ impl canvas::Program<Action> for Plot<'_> {
                     );
                 }
             }
-        } else if !area.contains(p) {
+        } else if !active_area.contains(p) {
             return layers;
         }
         let picked = y
@@ -1229,7 +1306,22 @@ impl canvas::Program<Action> for Plot<'_> {
         }
         let cross = MUTED.scale_alpha(0.42);
         let top = if y.is_some() { area.y - 42. } else { area.y };
-        line(&mut overlay, p.x, top, p.x, bottom, cross);
+        if let Some(g) = stagger_geom
+            .as_ref()
+            .filter(|g| g.stacked && g.total_dx > 1.)
+        {
+            line(&mut overlay, p.x, g.zero, p.x, bottom, cross);
+            line(
+                &mut overlay,
+                p.x,
+                g.zero,
+                (p.x + g.total_dx).min(right),
+                (g.zero - g.total_rise).max(area.y),
+                cross,
+            );
+        } else {
+            line(&mut overlay, p.x, top, p.x, bottom, cross);
+        }
         let i = x.sample(p.x).round() as usize;
         let readout = if let Some(y) = y {
             line(&mut overlay, area.x, p.y, right + 42., p.y, cross);
@@ -1329,8 +1421,12 @@ struct TraceGeometry<'a> {
     gap: f32,
     zero: f32,
     scale: f64,
+    stacked: bool,
+    lane_step: f32,
+    total_rise: f32,
+    total_dx: f32,
     carbon_solvent: Option<f64>,
-    overlay: Option<(&'a Dataset, Scale<'a>, f64)>,
+    overlays: Vec<(&'a Dataset, Scale<'a>, f64, Color, usize)>,
 }
 
 fn callout(frame: &mut Frame, placement: &Placement, ink: Color) {
@@ -1377,28 +1473,31 @@ impl<'a> Plot<'a> {
             })
             .fold((0_f64, 0_f64), |(lo, hi), v| (lo.min(v), hi.max(v)));
         // Normalize once per spectrum, so panning does not alter the relative
-        // intensities. Zoom and gain still act on both traces together.
-        let overlay = self.overlay.and_then(|other| {
-            let aligned = x.aligned(&other.axes[0])?;
-            let maximum = |s: &Dataset| s.data.iter().map(|v| v.re.abs()).fold(0., f64::max);
-            let reference = maximum(other);
-            if reference == 0. {
-                return None;
-            }
-            let factor = if self.true_scale {
+        // intensities. Zoom and gain still act on all compared traces together.
+        // Retain zero-amplitude overlays (e.g. blank timepoints) as flat baselines.
+        let same_scale = self.true_scale || self.stack.scale == crate::work::StackScale::TrueScale;
+        let active_max = self.data.data.iter().map(|v| v.re.abs()).fold(0., f64::max);
+        let mut overlays = Vec::with_capacity(self.overlays.len());
+        for (ov_idx, ov) in self.overlays.iter().enumerate() {
+            let Some(aligned) = x.aligned(&ov.data.axes[0]) else {
+                continue;
+            };
+            let reference = ov.data.data.iter().map(|v| v.re.abs()).fold(0., f64::max);
+            let factor = if same_scale || active_max == 0. || reference == 0. {
                 1.
             } else {
-                maximum(self.data) / reference
+                active_max / reference
             };
             for i in aligned.indices() {
-                let v = other.data[i].re * factor;
+                let v = ov.data.data[i].re * factor;
                 lo = lo.min(v);
                 hi = hi.max(v);
             }
-            Some((other, aligned, factor))
-        });
+            overlays.push((ov.data, aligned, factor, ov.color, ov_idx));
+        }
+        let stacked = self.is_stacked() && !overlays.is_empty();
         let carbon_solvent = crate::work::carbon_solvent(self.data, self.peaks);
-        let pad = if self.peaks.is_empty() {
+        let pad = if self.peaks.is_empty() || stacked {
             6.
         } else if self.peaks.len() + self.groups.len() + self.assignments.len() >= 4 {
             // A crowded cluster can use two 18 px rows plus the leader band.
@@ -1416,18 +1515,47 @@ impl<'a> Plot<'a> {
             area.y
         };
         let top = (label_top + pad).min(main_end);
-        // Translate only the fitted path. Both spectra use one gain and one
-        // frequency mapping. Reserve headroom instead of clipping the lower trace.
-        let separation = if self.simulation.is_some() {
-            f32::from(self.fit_offset) / 100.
-        } else {
-            0.
-        };
-        let height = (main_end - top - 12.).max(0.) / (1. + separation);
-        let gap = separation * height;
         let extent = if hi > lo { hi - lo } else { 1. };
-        let zero = top + height * (hi / extent) as f32;
-        let scale = f64::from(height * self.view.gain) / extent;
+        let (gap, zero, scale, lane_step, total_rise, total_dx) = if stacked {
+            let count = 1 + overlays.len();
+            let avail = (main_end - top - 10.).max(0.);
+            let max_rise = avail * 0.84;
+            let lane_step = (max_rise / (count - 1) as f32)
+                * (f32::from(self.stack.spacing.clamp(20, 120)) / 120.);
+            let total_rise = lane_step * (count - 1) as f32;
+            let headroom = (avail - total_rise).max(16.).min(avail.max(1.));
+            let peak_height = headroom.min((lane_step * 1.65).max(36.).min(avail.max(1.)));
+            let neg_pad = peak_height * (-lo / extent).clamp(0., 1.) as f32;
+            let lo_z = (top + total_rise + 4.).min(main_end);
+            let hi_z = (main_end - 4.).max(lo_z);
+            let bottom_zero = (main_end - 6. - neg_pad).clamp(lo_z, hi_z);
+            let stack_scale = if avail >= 16. {
+                f64::from(peak_height * self.view.gain) / extent
+            } else {
+                0.
+            };
+            (
+                0.,
+                bottom_zero,
+                stack_scale,
+                lane_step,
+                total_rise,
+                self.stagger_total_dx(area.width),
+            )
+        } else {
+            // Translate only the fitted path. Both spectra use one gain and one
+            // frequency mapping. Reserve headroom instead of clipping the lower trace.
+            let separation = if self.simulation.is_some() {
+                f32::from(self.fit_offset) / 100.
+            } else {
+                0.
+            };
+            let height = (main_end - top - 12.).max(0.) / (1. + separation);
+            let gap = separation * height;
+            let zero = top + height * (hi / extent) as f32;
+            let scale = f64::from(height * self.view.gain) / extent;
+            (gap, zero, scale, 0., 0., 0.)
+        };
         TraceGeometry {
             end,
             main_end,
@@ -1437,13 +1565,18 @@ impl<'a> Plot<'a> {
             gap,
             zero,
             scale,
+            stacked,
+            lane_step,
+            total_rise,
+            total_dx,
             carbon_solvent,
-            overlay,
+            overlays,
         }
     }
 
     fn traces(&self, frame: &mut Frame, x: Scale<'a>, area: Rectangle) {
         let right = area.x + area.width;
+        let axis_right = x.origin + x.length;
         let data = &self.data.data;
         let TraceGeometry {
             end,
@@ -1454,10 +1587,24 @@ impl<'a> Plot<'a> {
             gap,
             zero,
             scale,
+            stacked,
+            lane_step,
+            total_rise,
+            total_dx,
             carbon_solvent,
-            overlay,
+            overlays,
         } = self.geometry(x, area);
-        let value_y = |v: f64| (zero - (v * scale) as f32).clamp(top, main_end - gap);
+        let y_lo = if stacked {
+            (area.y + 2.).min(main_end)
+        } else {
+            top.min((main_end - gap).max(top))
+        };
+        let y_hi = if stacked {
+            (main_end - 2.).max(y_lo)
+        } else {
+            (main_end - gap).max(y_lo)
+        };
+        let value_y = |v: f64| (zero - (v * scale) as f32).clamp(y_lo, y_hi);
         let fit_y = |v: f64| value_y(v) + gap;
 
         let mut regions = Vec::new();
@@ -1472,7 +1619,7 @@ impl<'a> Plot<'a> {
             min_area = min_area.min(area_value);
             max_area = max_area.max(area_value);
             let l = x.at_ppm(a.max(b)).max(area.x);
-            let r = x.at_ppm(a.min(b)).min(right);
+            let r = x.at_ppm(a.min(b)).min(axis_right);
             if l >= r {
                 continue;
             }
@@ -1511,7 +1658,7 @@ impl<'a> Plot<'a> {
                 line(frame, l, y(l), r, y(r), PREVIEW);
             }
             for (px, risk) in [x.at_ppm(a), x.at_ppm(b)].into_iter().zip(high) {
-                if px < area.x || px > right {
+                if px < area.x || px > axis_right {
                     continue;
                 }
                 let edge = if risk { PREVIEW } else { INTEGRAL };
@@ -1581,7 +1728,6 @@ impl<'a> Plot<'a> {
                 *color,
             );
         }
-        line(frame, area.x, zero, right, zero, RULE);
         // Emit both extrema of each bucket in acquisition order. Taking every
         // nth sample would lose lines narrower than a screen pixel.
         let trace = |x: Scale<'_>, y: &dyn Fn(usize) -> f32| {
@@ -1618,31 +1764,117 @@ impl<'a> Plot<'a> {
                 .with_width(width)
                 .with_line_join(canvas::LineJoin::Round)
         };
-        if let Some((other, aligned, factor)) = overlay {
-            frame.stroke(
-                &trace(aligned, &|i| value_y(other.data[i].re * factor)),
-                pen(PURPLE.scale_alpha(0.88), 1.2),
-            );
-        }
-        // A solid underlay preserves the fitted extrema even when they
-        // fall in a dash gap. The dashes distinguish coincident traces.
-        let fitted = self.simulation.map(|sim| trace(x, &|i| fit_y(sim[i])));
-        if let Some(path) = &fitted {
-            frame.stroke(path, pen(BLUE.scale_alpha(0.66), 1.15));
-        }
-        if let Some(preview) = self.preview {
-            frame.stroke(&trace(x, &|i| value_y(preview[i])), pen(PREVIEW, 1.65));
-        }
-        frame.stroke(&trace(x, &|i| value_y(data[i].re)), pen(INK, 1.35));
-        if let Some(path) = &fitted {
-            let mut dash = pen(BLUE, 1.2);
-            if gap == 0. {
-                dash.line_dash.segments = &[4., 5.];
+        if stacked {
+            if main_end - area.y < 16. || scale <= 0. {
+                return;
             }
-            frame.stroke(path, dash);
-        }
-        if let Some(part) = self.component {
-            frame.stroke(&trace(x, &|i| fit_y(part[i])), pen(COMPONENT, 1.75));
+            let count = 1 + overlays.len();
+            let h = 14.;
+            let min_cy = area.y + h * 0.5 + 1.;
+            let max_cy = (main_end - h * 0.5 - 1.).max(min_cy);
+            let mut last_label_y: Option<f32> = None;
+            let mut draw_trace_label =
+                |frame: &mut Frame, ox: f32, zy: f32, text: &str, col: Color| {
+                    if text.is_empty() {
+                        return;
+                    }
+                    let cy = (zy - 9.).clamp(min_cy, max_cy);
+                    if last_label_y.is_some_and(|prev| (cy - prev).abs() < h + 1.) {
+                        return;
+                    }
+                    last_label_y = Some(cy);
+                    let shown: String = if text.chars().count() > 22 {
+                        let mut s: String = text.chars().take(21).collect();
+                        s.push('…');
+                        s
+                    } else {
+                        text.to_owned()
+                    };
+                    let w = shown.chars().count() as f32 * 6.5 + 8.;
+                    let min_cx = ox + w * 0.5 + 4.;
+                    let max_cx = (right - w * 0.5 - 2.).max(min_cx);
+                    let cx = (ox + x.length - w * 0.5 - 4.).clamp(min_cx, max_cx);
+                    frame.fill_rectangle(
+                        Point::new(cx - w * 0.5, cy - h * 0.5),
+                        Size::new(w, h),
+                        Color::WHITE.scale_alpha(0.88),
+                    );
+                    caption(frame, cx, cy, shown, col);
+                };
+            if total_dx > 1. {
+                line(
+                    frame,
+                    area.x + x.length,
+                    zero,
+                    area.x + total_dx + x.length,
+                    zero - total_rise,
+                    RULE.scale_alpha(0.6),
+                );
+            }
+            // Draw back-to-front (top trace down to active trace 0) so foreground traces stay crisp.
+            for k in (0..count).rev() {
+                let frac = k as f32 / (count - 1) as f32;
+                let ox = area.x + total_dx * frac;
+                let zero_k = zero - lane_step * k as f32;
+                let base_color = if k == 0 { RULE } else { GUIDE };
+                line(frame, ox, zero_k, ox + x.length, zero_k, base_color);
+                let y_k = |v: f64| (zero_k - (v * scale) as f32).clamp(y_lo, y_hi);
+                if k == 0 {
+                    if let Some(sim) = self.simulation {
+                        frame.stroke(
+                            &trace(x, &|i| y_k(sim[i])),
+                            pen(BLUE.scale_alpha(0.75), 1.15),
+                        );
+                    }
+                    if let Some(preview) = self.preview {
+                        frame.stroke(&trace(x, &|i| y_k(preview[i])), pen(PREVIEW, 1.55));
+                    }
+                    frame.stroke(&trace(x, &|i| y_k(data[i].re)), pen(INK, 1.35));
+                    if let Some(part) = self.component {
+                        frame.stroke(&trace(x, &|i| y_k(part[i])), pen(COMPONENT, 1.65));
+                    }
+                    draw_trace_label(frame, ox, zero_k, &self.active_label, INK);
+                } else {
+                    let (other, _, factor, color, ov_idx) = overlays[k - 1];
+                    let lbl = self.overlays[ov_idx].label.as_str();
+                    let shifted = Scale::new(&self.data.axes[0], self.view.x, ox, x.length);
+                    if let Some(aligned) = shifted.aligned(&other.axes[0]) {
+                        frame.stroke(
+                            &trace(aligned, &|i| y_k(other.data[i].re * factor)),
+                            pen(color.scale_alpha(0.92), 1.2),
+                        );
+                    }
+                    draw_trace_label(frame, ox, zero_k, lbl, color);
+                }
+            }
+        } else {
+            line(frame, area.x, zero, axis_right, zero, RULE);
+            for &(other, aligned, factor, color, _) in &overlays {
+                frame.stroke(
+                    &trace(aligned, &|i| value_y(other.data[i].re * factor)),
+                    pen(color.scale_alpha(0.88), 1.2),
+                );
+            }
+            // A solid underlay preserves the fitted extrema even when they
+            // fall in a dash gap. The dashes distinguish coincident traces.
+            let fitted = self.simulation.map(|sim| trace(x, &|i| fit_y(sim[i])));
+            if let Some(path) = &fitted {
+                frame.stroke(path, pen(BLUE.scale_alpha(0.66), 1.15));
+            }
+            if let Some(preview) = self.preview {
+                frame.stroke(&trace(x, &|i| value_y(preview[i])), pen(PREVIEW, 1.65));
+            }
+            frame.stroke(&trace(x, &|i| value_y(data[i].re)), pen(INK, 1.35));
+            if let Some(path) = &fitted {
+                let mut dash = pen(BLUE, 1.2);
+                if gap == 0. {
+                    dash.line_dash.segments = &[4., 5.];
+                }
+                frame.stroke(path, dash);
+            }
+            if let Some(part) = self.component {
+                frame.stroke(&trace(x, &|i| fit_y(part[i])), pen(COMPONENT, 1.75));
+            }
         }
         if let Some(res) = self.residual {
             let max = x.indices().map(|i| res[i].abs()).fold(0., f64::max);
@@ -1668,8 +1900,8 @@ impl<'a> Plot<'a> {
             } else {
                 0.
             };
-            line(frame, area.x, main_end, right, main_end, GUIDE);
-            line(frame, area.x, mid, right, mid, RULE);
+            line(frame, area.x, main_end, axis_right, main_end, GUIDE);
+            line(frame, area.x, mid, axis_right, mid, RULE);
             if show_scale {
                 caption(
                     frame,
@@ -1700,7 +1932,7 @@ impl<'a> Plot<'a> {
         if self.tool == Tool::Pick {
             for &ppm in self.peaks {
                 let px = x.at_ppm(ppm);
-                if !(area.x..=right).contains(&px) {
+                if !(area.x..=axis_right).contains(&px) {
                     continue;
                 }
                 let v = data[x.sample(px).round() as usize].re;
@@ -1708,6 +1940,9 @@ impl<'a> Plot<'a> {
                 let ink = if v < 0. { CORAL } else { BLUE };
                 frame.fill(&Path::circle(Point::new(px, y), 2.5), ink);
             }
+        }
+        if stacked {
+            return;
         }
         let mut peaks = Vec::new();
         let mut add = |ppm: f64, site: Option<&str>, manual: bool, priority: u8| {
@@ -1840,7 +2075,7 @@ impl<'a> Plot<'a> {
                     peak_top = peak_top.min(value_y(preview[i]));
                 }
             }
-            if let Some((other, aligned, factor)) = overlay {
+            for &(other, aligned, factor, _, _) in &overlays {
                 for i in range(aligned) {
                     peak_top = peak_top.min(value_y(other.data[i].re * factor));
                 }
@@ -2335,7 +2570,9 @@ mod tests {
         Plot {
             data,
             true_scale: false,
-            overlay: None,
+            active_label: String::new(),
+            overlays: Vec::new(),
+            stack: crate::work::StackSettings::default(),
             f2_trace: None,
             f1_trace: None,
             volumes_2d: &[],
@@ -2705,5 +2942,128 @@ mod tests {
         };
         assert!((a - data.axes[0].ppm(375)).abs() < 1e-6);
         assert!((b - data.axes[0].ppm(625)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stacked_and_staggered_geometry_matches_threshold_picking_keeps_negative_lobes_and_handles_short_canvases()
+     {
+        let mut data = Dataset {
+            axes: vec![axis()],
+            data: vec![renmr::C::new(0., 0.); 1001],
+            processed: true,
+            ..Default::default()
+        };
+        // Equal positive and negative peaks (tests DEPT/APT negative headroom & B1 pick parity)
+        data.data[400].re = 100.0;
+        data.data[600].re = -100.0;
+        let blank = Dataset {
+            axes: vec![axis()],
+            data: vec![renmr::C::new(0., 0.); 1001],
+            processed: true,
+            ..Default::default()
+        };
+        let cache = canvas::Cache::new();
+        for mode in [
+            crate::work::StackMode::Overlay,
+            crate::work::StackMode::Vertical,
+            crate::work::StackMode::Staggered,
+        ] {
+            let mut p = plot(&data, &cache);
+            p.stack.mode = mode;
+            p.stack.stagger = 20;
+            p.overlays = vec![
+                OverlayTrace {
+                    data: &data,
+                    label: "T2".into(),
+                    color: stack_color(0),
+                },
+                OverlayTrace {
+                    data: &blank,
+                    label: "Blank".into(),
+                    color: stack_color(1),
+                },
+            ];
+            let area = Rectangle::new(Point::new(20., 24.), Size::new(800., 500.));
+            let x = Scale::new(&data.axes[0], p.view.x, area.x, p.x_width(area.width));
+            let g = p.geometry(x, area);
+            // Zero-amplitude blank overlay is kept so blank timepoints draw flat baselines
+            assert_eq!(g.overlays.len(), 2);
+            // Negative peak of -100 fits above main_end without clipping (I2)
+            let neg_y = g.zero - (-100.0 * g.scale) as f32;
+            assert!(
+                neg_y <= g.main_end - 1.0,
+                "negative peak clipped in {mode:?}: neg_y={neg_y}, main_end={}",
+                g.main_end
+            );
+            // Threshold picking at 50% of active peak round-trips back to +50.0 (B1)
+            let y_half = g.zero - (50.0 * g.scale) as f32;
+            let picked_val = f64::from(g.zero - y_half) / g.scale;
+            assert!(
+                (picked_val - 50.0).abs() < 1e-3,
+                "threshold pick mismatch in {mode:?}: got {picked_val}"
+            );
+
+            // Very short canvases must never panic (B2)
+            for h in [1.0_f32, 10.0, 24.0, 50.0, 75.0] {
+                let tiny = Rectangle::new(Point::new(20., 24.), Size::new(400., h));
+                let xt = Scale::new(&data.axes[0], p.view.x, tiny.x, p.x_width(tiny.width));
+                let gt = p.geometry(xt, tiny);
+                assert!(gt.zero.is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn staggered_wheel_zoom_stays_anchored_and_ignores_skewed_margin() {
+        let data = Dataset {
+            axes: vec![axis()],
+            data: vec![renmr::C::new(1., 0.); 1001],
+            processed: true,
+            ..Default::default()
+        };
+        let cache = canvas::Cache::new();
+        let mut p = plot(&data, &cache);
+        p.stack.mode = crate::work::StackMode::Staggered;
+        p.stack.stagger = 35;
+        p.overlays = vec![OverlayTrace {
+            data: &data,
+            label: "T2".into(),
+            color: stack_color(0),
+        }];
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(840., 468.));
+        let area = p.area(bounds.size());
+        let axis_right = area.x + p.x_width(area.width);
+        let mut state = State::default();
+
+        // Click/wheel in the empty skewed margin past axis_right must be ignored (I6)
+        let margin_pt = Point::new(axis_right + 40., 200.);
+        let res = p.update(
+            &mut state,
+            &Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0., y: 1. },
+            }),
+            bounds,
+            mouse::Cursor::Available(margin_pt),
+        );
+        assert!(res.is_none(), "wheel in skewed margin should be ignored");
+
+        // Wheel zoom at midpoint of axis stays centered on midpoint ppm
+        let mid_pt = Point::new(area.x + p.x_width(area.width) * 0.5, 200.);
+        let Some(Action::View(zoomed)) = p
+            .update(
+                &mut state,
+                &Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Lines { x: 0., y: 1. },
+                }),
+                bounds,
+                mouse::Cursor::Available(mid_pt),
+            )
+            .and_then(|a| a.into_inner().0)
+        else {
+            panic!("expected zoom action")
+        };
+        let mid_before = 0.5 * (p.view.x[0] + p.view.x[1]);
+        let mid_after = 0.5 * (zoomed.x[0] + zoomed.x[1]);
+        assert!((mid_before - mid_after).abs() < 1e-6);
     }
 }

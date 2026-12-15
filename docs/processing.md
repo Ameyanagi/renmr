@@ -266,7 +266,7 @@ If the removed curve follows a resonance, compare the wings and area with correc
 
 ## Open a Varian array
 
-Open a VNMR `.fid` directory containing `fid` and `procpar`. In **Experiments**, choose a step by its acquisition number and parameter value. Repeated settings stay separate. Each raw trace has its own processing settings, scan count when recorded, and export. Check the carrier and phase in each step. The ordinary overlay normalizes peak heights, so compare unscaled integrals or exported intensities for quantitative work.
+Open a VNMR `.fid` directory containing `fid` and `procpar`. In **Experiments**, choose a step by its acquisition number and parameter value, or choose **Stack all** to compare traces in **Overlay**, **Stack**, or **Staggered** array view. Repeated settings stay separate. Each raw trace has its own processing settings, scan count when recorded, and export. Check the carrier and phase in each step. Overlay defaults to **Normalized** peak heights; switch to **Same scale** to compare shared amplitudes when scan counts, receiver gain and processing match, or compare unscaled integrals and exported intensities for quantitative work.
 
 The reader supports a single array of `d1`, `d2`, `d3`, `d4` or `pad` (seconds) or `dof` or `dof2` (Hz), with one complex FID per block. A delay is an instrument setting. Establish the reaction time from the experimental log. See the [VNMR command and parameter reference](https://www.agilent.com/cs/library/usermanuals/public/0199934600b.pdf). Multiple array variables, arrayed phase cycles and block-scale changes are unsupported. The library functions `import` and `open_all` return the series in acquisition order. Use `varian::read_all` for a raw pair of buffers.
 

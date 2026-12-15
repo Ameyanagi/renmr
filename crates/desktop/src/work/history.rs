@@ -5,9 +5,12 @@ use super::*;
 pub(super) struct Snapshot {
     action: &'static str,
     target: usize,
+    batch_count: Option<usize>,
     indirect_selected: Option<f64>,
     atom: Option<u64>,
-    overlay: Option<usize>,
+    overlays: Vec<usize>,
+    stack_order: Vec<usize>,
+    stack: StackSettings,
     background: bool,
     blank_scale: String,
     component: Option<usize>,
@@ -48,7 +51,8 @@ impl Workspace {
     }
     pub(super) fn last_applied_processing(&self) -> bool {
         self.snapshots.last().is_some_and(|s| {
-            s.active == self.active
+            s.batch_count.is_none()
+                && s.active == self.active
                 && s.documents[self.active].history.len() + 1
                     == self.docs[self.active].history.len()
         })
@@ -65,12 +69,19 @@ impl Workspace {
         } else {
             (self.snapshots.last()?, "Undo", "Cmd/Ctrl+Z")
         };
-        Some(format!(
-            "{verb} {} · {}   {keys}",
-            entry.action, entry.documents[entry.target].name
-        ))
+        let subject = match entry.batch_count {
+            Some(n) => format!("{n} spectra"),
+            None => entry.documents[entry.target].name.clone(),
+        };
+        Some(format!("{verb} {} · {subject}   {keys}", entry.action))
     }
     pub(super) fn checkpoint(&mut self, action: &'static str) {
+        self.checkpoint_inner(action, None);
+    }
+    pub(super) fn checkpoint_batch(&mut self, action: &'static str, count: usize) {
+        self.checkpoint_inner(action, Some(count));
+    }
+    fn checkpoint_inner(&mut self, action: &'static str, batch_count: Option<usize>) {
         if self.docs.is_empty() {
             return;
         }
@@ -85,15 +96,19 @@ impl Workspace {
         if self.snapshots.len() >= limit {
             self.snapshots.remove(0);
         }
-        self.snapshots.push(self.capture(action, self.active));
+        self.snapshots
+            .push(self.capture(action, self.active, batch_count));
     }
-    fn capture(&self, action: &'static str, target: usize) -> Snapshot {
+    fn capture(&self, action: &'static str, target: usize, batch_count: Option<usize>) -> Snapshot {
         Snapshot {
             action,
             target,
+            batch_count,
             indirect_selected: self.indirect_selected,
             atom: self.atom,
-            overlay: self.overlay,
+            overlays: self.overlays.clone(),
+            stack_order: self.stack_order.clone(),
+            stack: self.stack,
             background: self.background,
             blank_scale: self.blank_scale.clone(),
             component: self.component,
@@ -123,7 +138,11 @@ impl Workspace {
             return Task::none();
         };
         self.cancel();
-        let current = self.capture(s.action, s.target.min(self.docs.len().saturating_sub(1)));
+        let current = self.capture(
+            s.action,
+            s.target.min(self.docs.len().saturating_sub(1)),
+            s.batch_count,
+        );
         if redo {
             self.snapshots.push(current);
         } else {
@@ -145,7 +164,10 @@ impl Workspace {
         self.atom = s.atom;
         self.simulation = s.draft;
         self.spin_library = s.spin_library;
-        self.overlay = s.overlay;
+        self.overlays = s.overlays;
+        self.stack_order = s.stack_order;
+        self.stack = s.stack;
+        self.prune_overlays();
         self.background = undo_difference || s.background;
         self.blank_scale = s.blank_scale;
         self.component = s.component;
@@ -160,11 +182,14 @@ impl Workspace {
         } else {
             Tab::Structure
         };
+        let subject = match s.batch_count {
+            Some(n) => format!("{n} spectra"),
+            None => self.docs[s.target].name.clone(),
+        };
         self.status = format!(
-            "{} {} · {}",
+            "{} {} · {subject}",
             if redo { "Redid" } else { "Undid" },
             s.action,
-            self.docs[s.target].name
         );
         self.reveal_row()
     }

@@ -157,6 +157,7 @@ pub struct FigureOptions {
     pub show_insets: bool,
     pub show_fit: bool,
     pub show_structure: bool,
+    pub show_overlays: bool,
     pub outline_text_svg: bool,
 }
 
@@ -176,6 +177,7 @@ impl Default for FigureOptions {
             show_insets: true,
             show_fit: true,
             show_structure: true,
+            show_overlays: true,
             outline_text_svg: true,
         }
     }
@@ -283,6 +285,21 @@ impl Rgb {
     const CARD_BORDER: Self = Self(208, 215, 226);
     const CARD_BG: Self = Self(252, 253, 255);
     const MUTED: Self = Self(83, 96, 117);
+
+    const STACK_PALETTE: [Self; 8] = [
+        Self(124, 58, 237), // Violet
+        Self(29, 78, 216),  // Royal Blue
+        Self(15, 118, 110), // Teal
+        Self(220, 38, 38),  // Crimson
+        Self(180, 83, 9),   // Ochre
+        Self(67, 56, 202),  // Indigo
+        Self(190, 24, 93),  // Magenta
+        Self(71, 85, 105),  // Slate
+    ];
+
+    const fn stack(slot: usize) -> Self {
+        Self::STACK_PALETTE[slot % Self::STACK_PALETTE.len()]
+    }
 
     fn blend_white(self, alpha: f32) -> Self {
         let a = alpha.clamp(0.0, 1.0);
@@ -394,10 +411,20 @@ pub struct FigureScene {
     items: Vec<Item>,
 }
 
+/// An additional 1D spectrum overlaid or stacked alongside the active spectrum.
+pub struct FigureOverlay<'a> {
+    pub data: &'a Dataset,
+    pub label: String,
+    pub slot: usize,
+}
+
 /// Snapshot of workspace data needed to build a figure for the active document.
 pub struct FigureInput<'a> {
     pub doc: &'a Document,
     pub molecule: Option<&'a Molecule>,
+    pub active_label: String,
+    pub overlays_1d: Vec<FigureOverlay<'a>>,
+    pub stack: crate::work::StackSettings,
     pub f2_trace: Option<&'a Dataset>,
     pub f1_trace: Option<&'a Dataset>,
     pub assignments_1d: Vec<(f64, String, bool)>,
@@ -410,7 +437,19 @@ impl<'a> FigureInput<'a> {
         let s = &doc.spectrum;
         let mut assignments_1d = Vec::new();
         let mut manual_cross_2d = Vec::new();
+        let mut overlays_1d = Vec::new();
         if s.axes.len() == 1 {
+            for &idx in &ws.overlays {
+                if let Some(other) = ws.docs.get(idx)
+                    && other.spectrum.axes.len() == 1
+                {
+                    overlays_1d.push(FigureOverlay {
+                        data: other.spectrum.as_ref(),
+                        label: ws.trace_label_for(idx),
+                        slot: ws.overlay_color_slot(idx),
+                    });
+                }
+            }
             let tol = doc.annotation_tol();
             let mut seen_manual = Vec::new();
             for m in &doc.manual_assignments {
@@ -481,6 +520,9 @@ impl<'a> FigureInput<'a> {
         Some(Self {
             doc,
             molecule: linked_molecule,
+            active_label: ws.trace_label_for(ws.active),
+            overlays_1d,
+            stack: ws.stack.clamped(),
             f2_trace,
             f1_trace,
             assignments_1d,
@@ -563,6 +605,27 @@ impl<'a> AxisScale<'a> {
 
     fn ppm_span(self) -> f64 {
         (self.samples[1] - self.samples[0]).abs() * self.axis.step_ppm()
+    }
+
+    fn aligned(self, axis: &'a Axis) -> Option<Self> {
+        if axis.points < 2 {
+            return None;
+        }
+        let step = axis.step_ppm();
+        if !step.is_finite() || step <= 0.0 {
+            return None;
+        }
+        let left = self.at_ppm(axis.ppm(0)).max(self.origin);
+        let right = self
+            .at_ppm(axis.ppm(axis.points - 1))
+            .min(self.origin + self.length);
+        (right > left).then(|| Self {
+            axis,
+            samples: [left, right]
+                .map(|p| ((axis.ppm(0) - self.ppm(p)) / step).clamp(0.0, (axis.points - 1) as f64)),
+            origin: left,
+            length: right - left,
+        })
     }
 
     fn ticks(self, spacing_pt: f32) -> Vec<(f32, Option<String>)> {
@@ -1056,6 +1119,115 @@ fn build_1d(
         }
     }
 
+    let tick_font = (body.height * 0.028).clamp(5.8, 7.5);
+    let label_font = (body.height * 0.026).clamp(5.6, 7.2);
+
+    // Filter overlays that actually overlap the visible sweep (keep zero-amplitude blank traces!).
+    let active_overlays: &[FigureOverlay<'_>] = if opts.show_overlays {
+        &input.overlays_1d
+    } else {
+        &[]
+    };
+    let probe_x = AxisScale::from_view(
+        &data.axes[0],
+        view.x,
+        body.x + 2.0,
+        (body.width - 4.0).max(30.0),
+    );
+    let same_scale =
+        doc.difference.is_some() || input.stack.scale == crate::work::StackScale::TrueScale;
+    let active_max = data.data.iter().map(|v| v.re.abs()).fold(0.0_f64, f64::max);
+    let mut drawable_overlays: Vec<(&Dataset, f64, Rgb, &str)> = Vec::new();
+    for ov in active_overlays {
+        if probe_x.aligned(&ov.data.axes[0]).is_none() {
+            continue;
+        }
+        let reference = ov
+            .data
+            .data
+            .iter()
+            .map(|v| v.re.abs())
+            .fold(0.0_f64, f64::max);
+        let factor = if same_scale || active_max <= 0.0 || reference <= 0.0 {
+            1.0
+        } else {
+            active_max / reference
+        };
+        drawable_overlays.push((ov.data, factor, Rgb::stack(ov.slot), ov.label.as_str()));
+    }
+    let is_stacked =
+        !drawable_overlays.is_empty() && input.stack.mode != crate::work::StackMode::Overlay;
+    let show_overlay_legend =
+        !drawable_overlays.is_empty() && input.stack.mode == crate::work::StackMode::Overlay;
+
+    // Compact legend strip for Overlay figures so every colored trace is identified (I7).
+    if show_overlay_legend {
+        let leg_font = (tick_font * 0.88).clamp(4.8, 6.4);
+        let mut leg_items = Vec::new();
+        let mut cx = body.x + 2.0;
+        let max_x = body.x + body.width - 2.0;
+        let ly = plot_top + leg_font + 1.0;
+        let mut entries: Vec<(Rgb, &str)> = Vec::with_capacity(1 + drawable_overlays.len());
+        let active_name = if input.active_label.is_empty() {
+            "Active"
+        } else {
+            input.active_label.as_str()
+        };
+        entries.push((Rgb::INK, active_name));
+        for &(_, _, col, lbl) in &drawable_overlays {
+            entries.push((col, if lbl.is_empty() { "Overlay" } else { lbl }));
+        }
+        let mut shown = 0_usize;
+        for (idx, (col, raw_lbl)) in entries.iter().enumerate() {
+            let remaining = entries.len() - idx;
+            let budget = (max_x - cx - 14.0).min(88.0);
+            if budget < 24.0 {
+                if remaining > 0 && cx + 28.0 <= max_x {
+                    let more = format!("+{remaining} more");
+                    leg_items.push(Item::Text {
+                        x: cx,
+                        y: ly,
+                        text: fit_text_width(&more, leg_font, (max_x - cx).max(16.0)),
+                        size: leg_font,
+                        color: Rgb::MUTED,
+                        align: Align::Start,
+                        bold: false,
+                    });
+                }
+                break;
+            }
+            let text = fit_text_width(raw_lbl, leg_font, budget);
+            let tw = measure_text(&text, leg_font);
+            leg_items.push(Item::Line {
+                x1: cx,
+                y1: ly - leg_font * 0.34,
+                x2: cx + 8.0,
+                y2: ly - leg_font * 0.34,
+                stroke: *col,
+                stroke_width: 1.2,
+                dash: None,
+            });
+            leg_items.push(Item::Text {
+                x: cx + 10.5,
+                y: ly,
+                text,
+                size: leg_font,
+                color: *col,
+                align: Align::Start,
+                bold: idx == 0,
+            });
+            cx += 10.5 + tw + 8.0;
+            shown += 1;
+        }
+        if shown > 0 {
+            out.push(Item::Group {
+                id: "overlay-legend",
+                items: leg_items,
+            });
+            plot_top += leg_font + 5.5;
+        }
+    }
+
     let axis_band_h = 20.0_f32;
     let plot_area = Rectangle::new(
         Point::new(body.x + 2.0, plot_top),
@@ -1066,17 +1238,23 @@ fn build_1d(
     );
     let right = plot_area.x + plot_area.width;
     let bottom = plot_area.y + plot_area.height;
-    let x = AxisScale::from_view(&data.axes[0], view.x, plot_area.x, plot_area.width);
-
-    let tick_font = (body.height * 0.028).clamp(5.8, 7.5);
-    let label_font = (body.height * 0.026).clamp(5.6, 7.2);
+    let total_dx =
+        if !drawable_overlays.is_empty() && input.stack.mode == crate::work::StackMode::Staggered {
+            (plot_area.width * (f32::from(input.stack.stagger.min(35)) / 100.0))
+                .min(plot_area.width * 0.35)
+        } else {
+            0.0
+        };
+    let axis_w = (plot_area.width - total_dx).max(30.0);
+    let axis_right = plot_area.x + axis_w;
+    let x = AxisScale::from_view(&data.axes[0], view.x, plot_area.x, axis_w);
 
     // Axis ticks & subtle vertical grid
     let mut axis_items = Vec::new();
-    let ticks = x.ticks((plot_area.width / 7.5).clamp(28.0, 52.0));
-    let mut last_label_x = right + 100.0;
+    let ticks = x.ticks((axis_w / 7.5).clamp(28.0, 52.0));
+    let mut last_label_x = axis_right + 100.0;
     for (px, maybe_val) in &ticks {
-        if *px < plot_area.x - 0.5 || *px > right + 0.5 {
+        if *px < plot_area.x - 0.5 || *px > axis_right + 0.5 {
             continue;
         }
         let tick_len = if maybe_val.is_some() { 3.5 } else { 1.8 };
@@ -1101,7 +1279,7 @@ fn build_1d(
             });
             let half = measure_text(val, tick_font) * 0.5 + 3.0;
             if *px >= plot_area.x + half - 2.0
-                && *px + half < right - 34.0
+                && *px + half < axis_right - 34.0
                 && (last_label_x - *px).abs() >= half * 2.0
             {
                 axis_items.push(Item::Text {
@@ -1120,14 +1298,14 @@ fn build_1d(
     axis_items.push(Item::Line {
         x1: plot_area.x,
         y1: bottom,
-        x2: right,
+        x2: axis_right,
         y2: bottom,
         stroke: Rgb::RULE,
         stroke_width: 0.65,
         dash: None,
     });
     axis_items.push(Item::Text {
-        x: right,
+        x: axis_right,
         y: bottom + 3.5 + tick_font + 1.5,
         text: axis_title(&data.axes[0]),
         size: tick_font,
@@ -1142,7 +1320,7 @@ fn build_1d(
 
     // Vertical geometry inside plot_area
     let int_font = (tick_font * 0.92).clamp(5.2, 6.8);
-    let show_integrals = opts.show_integrals && !doc.regions.is_empty();
+    let show_integrals = opts.show_integrals && !doc.regions.is_empty() && !is_stacked;
     let integral_footer = if show_integrals {
         (int_font + 10.0).max(16.0).min(plot_area.height * 0.30)
     } else {
@@ -1150,8 +1328,7 @@ fn build_1d(
     };
     let end = bottom - integral_footer;
 
-    let sim_and_res = opts
-        .show_fit
+    let sim_and_res = (opts.show_fit && !is_stacked)
         .then(|| {
             doc.analysis
                 .as_ref()
@@ -1174,7 +1351,7 @@ fn build_1d(
     let label_top = plot_area.y + integral_strip_h;
     let one_line_need = label_font + 2.5 + 6.5;
     let two_line_need = label_font * 2.0 + 3.0 + 6.5;
-    let label_pad = if !opts.show_labels || doc.peaks.is_empty() {
+    let label_pad = if !opts.show_labels || doc.peaks.is_empty() || is_stacked {
         4.0
     } else if !input.assignments_1d.is_empty() || doc.groups.len() >= 4 {
         two_line_need
@@ -1198,6 +1375,18 @@ fn build_1d(
             lo = lo.min(sv);
             hi = hi.max(sv);
         }
+    }
+    let mut overlay_specs: Vec<(&Dataset, f64, Rgb, &str)> = Vec::new();
+    for &(other, factor, color, lbl) in &drawable_overlays {
+        let Some(aligned) = x.aligned(&other.axes[0]) else {
+            continue;
+        };
+        for i in aligned.indices() {
+            let v = other.data[i].re * factor;
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        overlay_specs.push((other, factor, color, lbl));
     }
     let extent = if hi > lo { hi - lo } else { 1.0 };
     let trace_h = (main_end - trace_top - 4.0).max(8.0);
@@ -1348,16 +1537,132 @@ fn build_1d(
         });
     }
 
+    if is_stacked && !overlay_specs.is_empty() {
+        let count = 1 + overlay_specs.len();
+        let avail = (main_end - trace_top - 6.0).max(16.0);
+        let max_rise = avail * 0.84;
+        let lane_step = (max_rise / (count - 1) as f32)
+            * (f32::from(input.stack.spacing.clamp(20, 120)) / 120.0);
+        let total_rise = lane_step * (count - 1) as f32;
+        let headroom = (avail - total_rise).max(18.0).min(avail);
+        let peak_height = headroom.min((lane_step * 1.65).max(28.0).min(avail));
+        let stack_scale = f64::from(peak_height * view.gain) / extent;
+        let neg_pad = peak_height * (-lo / extent).clamp(0.0, 1.0) as f32;
+        let lo_z = (trace_top + total_rise + 4.0).min(main_end);
+        let hi_z = (main_end - 3.0).max(lo_z);
+        let bottom_zero = (main_end - 4.0 - neg_pad).clamp(lo_z, hi_z);
+        let trace_font = (tick_font * 0.86).clamp(4.8, 6.2);
+        let mut last_label_y: Option<f32> = None;
+        let mut stack_items = Vec::new();
+        if total_dx > 0.5 {
+            stack_items.push(Item::Line {
+                x1: plot_area.x + axis_w,
+                y1: bottom_zero,
+                x2: plot_area.x + total_dx + axis_w,
+                y2: bottom_zero - total_rise,
+                stroke: Rgb::LIGHT_RULE,
+                stroke_width: 0.45,
+                dash: None,
+            });
+        }
+        let y_lo = (plot_area.y + 1.0).min(main_end);
+        let y_hi = (main_end - 1.0).max(y_lo);
+        let lbl_lo = (plot_area.y + trace_font + 1.0).min(main_end);
+        let lbl_hi = (main_end - 1.0).max(lbl_lo);
+        for k in (0..count).rev() {
+            let frac = k as f32 / (count - 1) as f32;
+            let ox = plot_area.x + total_dx * frac;
+            let zero_k = bottom_zero - lane_step * k as f32;
+            stack_items.push(Item::Line {
+                x1: ox,
+                y1: zero_k,
+                x2: ox + axis_w,
+                y2: zero_k,
+                stroke: if k == 0 { Rgb::LIGHT_RULE } else { Rgb::GUIDE },
+                stroke_width: 0.45,
+                dash: None,
+            });
+            let y_k = |v: f64| (zero_k - (v * stack_scale) as f32).clamp(y_lo, y_hi);
+            let (col, lbl_text) = if k == 0 {
+                let pts = decimate_trace(x, |i| y_k(data.data[i].re), 2.0);
+                stack_items.push(Item::Polyline {
+                    points: pts,
+                    closed: false,
+                    fill: None,
+                    stroke: Some(Rgb::INK),
+                    stroke_width: 0.65,
+                    dash: None,
+                });
+                (Rgb::INK, input.active_label.as_str())
+            } else {
+                let (other, factor, color, lbl) = overlay_specs[k - 1];
+                let shifted = AxisScale::from_view(&data.axes[0], view.x, ox, axis_w);
+                if let Some(aligned) = shifted.aligned(&other.axes[0]) {
+                    let pts = decimate_trace(aligned, |i| y_k(other.data[i].re * factor), 2.0);
+                    stack_items.push(Item::Polyline {
+                        points: pts,
+                        closed: false,
+                        fill: None,
+                        stroke: Some(color),
+                        stroke_width: 0.6,
+                        dash: None,
+                    });
+                }
+                (color, lbl)
+            };
+            let ly = (zero_k - 2.5).clamp(lbl_lo, lbl_hi);
+            if !lbl_text.is_empty()
+                && last_label_y.is_none_or(|prev| (ly - prev).abs() >= trace_font + 3.0)
+            {
+                last_label_y = Some(ly);
+                let fitted = fit_text_width(lbl_text, trace_font, (axis_w * 0.45).max(24.0));
+                stack_items.push(Item::Text {
+                    x: (ox + axis_w - 2.0).min(right - 1.0),
+                    y: ly,
+                    text: fitted,
+                    size: trace_font,
+                    color: col,
+                    align: Align::End,
+                    bold: false,
+                });
+            }
+        }
+        out.push(Item::Group {
+            id: "stack-traces",
+            items: vec![Item::ClipRect {
+                x: plot_area.x,
+                y: plot_area.y,
+                w: plot_area.width,
+                h: plot_area.height,
+                items: stack_items,
+            }],
+        });
+        return;
+    }
+
     // Baseline + Traces (clipped to plot_area)
     let mut trace_items = vec![Item::Line {
         x1: plot_area.x,
         y1: zero,
-        x2: right,
+        x2: axis_right,
         y2: zero,
         stroke: Rgb::LIGHT_RULE,
         stroke_width: 0.5,
         dash: None,
     }];
+    for &(other, factor, color, _) in &overlay_specs {
+        if let Some(aligned) = x.aligned(&other.axes[0]) {
+            let ov_pts = decimate_trace(aligned, |i| value_y(other.data[i].re * factor), 2.0);
+            trace_items.push(Item::Polyline {
+                points: ov_pts,
+                closed: false,
+                fill: None,
+                stroke: Some(color),
+                stroke_width: 0.6,
+                dash: None,
+            });
+        }
+    }
     let exp_pts = decimate_trace(x, |i| value_y(data.data[i].re), 2.0);
     trace_items.push(Item::Polyline {
         points: exp_pts,
@@ -3909,6 +4214,9 @@ mod tests {
         let input = FigureInput {
             doc: &doc,
             molecule: ws.molecule.as_ref(),
+            active_label: String::new(),
+            overlays_1d: Vec::new(),
+            stack: Default::default(),
             f2_trace: None,
             f1_trace: None,
             assignments_1d: Vec::new(),
@@ -3988,6 +4296,9 @@ mod tests {
         let input = FigureInput {
             doc: &doc,
             molecule: ws.molecule.as_ref(),
+            active_label: String::new(),
+            overlays_1d: Vec::new(),
+            stack: Default::default(),
             f2_trace: None,
             f1_trace: None,
             assignments_1d: Vec::new(),
@@ -4066,6 +4377,9 @@ mod tests {
         let input = FigureInput {
             doc: &doc,
             molecule: None,
+            active_label: String::new(),
+            overlays_1d: Vec::new(),
+            stack: Default::default(),
             f2_trace: None,
             f1_trace: None,
             assignments_1d: Vec::new(),
@@ -4090,6 +4404,9 @@ mod tests {
         let input_na = FigureInput {
             doc: input_base.doc,
             molecule: Some(&na),
+            active_label: String::new(),
+            overlays_1d: Vec::new(),
+            stack: Default::default(),
             f2_trace: None,
             f1_trace: None,
             assignments_1d: Vec::new(),
@@ -4106,6 +4423,9 @@ mod tests {
         let input_cp = FigureInput {
             doc: input_base.doc,
             molecule: Some(&cp),
+            active_label: String::new(),
+            overlays_1d: Vec::new(),
+            stack: Default::default(),
             f2_trace: None,
             f1_trace: None,
             assignments_1d: Vec::new(),
@@ -4171,5 +4491,49 @@ mod tests {
         }
         assert!(drawn_rects >= 4, "expected drawn 2D volume box rects");
         assert!(render_pdf(&scene).starts_with(b"%PDF-1.4\n"));
+    }
+
+    #[test]
+    fn renders_multi_spectrum_overlay_vertical_stack_and_staggered_arrays() {
+        let mut ws = demo_workspace();
+        // Append 5 synthetic array steps of the same 1H nucleus to test multi-trace layouts.
+        for step in 1..=5 {
+            let mut copy = ws.docs[0].clone();
+            copy.name = format!("VT series/T{step}");
+            ws.docs.push(copy);
+        }
+        let _ = ws.update(crate::work::Msg::StackAllSameNucleus);
+        assert_eq!(ws.overlays.len(), 5);
+        for mode in [
+            crate::work::StackMode::Overlay,
+            crate::work::StackMode::Vertical,
+            crate::work::StackMode::Staggered,
+        ] {
+            let _ = ws.update(crate::work::Msg::StackMode(mode));
+            let input = FigureInput::from_workspace(&ws).expect("figure input");
+            assert_eq!(input.overlays_1d.len(), 5);
+            let scene = build_scene(&input, &FigureOptions::default());
+            let svg = render_svg(&scene, false);
+            if mode == crate::work::StackMode::Overlay {
+                assert!(svg.contains("id=\"spectrum-1d\""));
+                assert!(
+                    svg.contains("id=\"overlay-legend\""),
+                    "Overlay figure must include trace legend (I7)"
+                );
+            } else {
+                assert!(svg.contains("id=\"stack-traces\""));
+            }
+            assert!(render_pdf(&scene).starts_with(b"%PDF-1.4\n"));
+        }
+        // Disabling show_overlays produces a clean single-spectrum figure without legend or stack
+        let opts_single = FigureOptions {
+            show_overlays: false,
+            ..Default::default()
+        };
+        let input = FigureInput::from_workspace(&ws).expect("figure input");
+        let svg_single = render_svg(&build_scene(&input, &opts_single), false);
+        assert!(svg_single.contains("id=\"spectrum-1d\""));
+        assert!(!svg_single.contains("id=\"overlay-legend\""));
+        assert!(!svg_single.contains("id=\"stack-traces\""));
     }
 }

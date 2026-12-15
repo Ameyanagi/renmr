@@ -3,7 +3,7 @@ use crate::{
     export, plot,
     work::{
         AreaBasis, Document, ManualAssignment, MultipletOverride, ReferenceMarker,
-        SavedMeasurements, SignalTag, TraceSource, VolumeBox2D, Workspace,
+        SavedMeasurements, SignalTag, StackSettings, TraceSource, VolumeBox2D, Workspace,
     },
 };
 use renmr::{
@@ -20,7 +20,8 @@ const MAX_HISTORY_ENTRIES: usize = 4096;
 pub struct RestoredStudy {
     pub docs: Vec<Document>,
     pub active: usize,
-    pub overlay: Option<usize>,
+    pub overlays: Vec<usize>,
+    pub stack: StackSettings,
     pub source: String,
     pub formula: String,
     pub notes: Vec<String>,
@@ -147,7 +148,12 @@ struct Manifest {
     format: String,
     version: u32,
     active: usize,
+    #[serde(default)]
     overlay: Option<usize>,
+    #[serde(default)]
+    overlays: Vec<usize>,
+    #[serde(default)]
+    stack: StackSettings,
     source: String,
     #[serde(default)]
     formula: String,
@@ -288,11 +294,19 @@ pub(crate) fn prepare_save(w: &Workspace) -> Result<PendingSave> {
         })
         .collect();
     let active = w.active.min(docs.len() - 1);
+    let overlays: Vec<usize> = w
+        .overlays
+        .iter()
+        .copied()
+        .filter(|&i| i < docs.len() && i != active)
+        .collect();
     let manifest = Manifest {
         format: FORMAT.to_owned(),
         version: VERSION,
         active,
-        overlay: w.overlay.filter(|&i| i < docs.len()),
+        overlay: overlays.first().copied(),
+        overlays,
+        stack: w.stack.clamped(),
         source: w.source.clone(),
         formula: w.formula.clone(),
         docs,
@@ -563,16 +577,36 @@ pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
         docs.push(doc);
     }
     let active = manifest.active.min(docs.len() - 1);
-    let overlay = manifest.overlay.filter(|&i| {
-        i < docs.len()
-            && i != active
-            && docs[active].spectrum.axes.len() == 1
-            && docs[i].spectrum.axes.len() == 1
-    });
+    let raw_overlays: Vec<usize> = if !manifest.overlays.is_empty() {
+        manifest.overlays
+    } else {
+        manifest.overlay.into_iter().collect()
+    };
+    let mut overlays = Vec::new();
+    if docs[active].spectrum.axes.len() == 1 {
+        let active_nuc = docs[active].spectrum.axes[0]
+            .nucleus
+            .trim_start_matches('^')
+            .to_owned();
+        for i in raw_overlays {
+            if i < docs.len()
+                && i != active
+                && !overlays.contains(&i)
+                && docs[i].spectrum.axes.len() == 1
+                && docs[i].spectrum.axes[0]
+                    .nucleus
+                    .trim_start_matches('^')
+                    .eq_ignore_ascii_case(&active_nuc)
+            {
+                overlays.push(i);
+            }
+        }
+    }
     Ok(RestoredStudy {
         docs,
         active,
-        overlay,
+        overlays,
+        stack: manifest.stack.clamped(),
         source: manifest.source,
         formula: manifest.formula,
         notes,
@@ -958,5 +992,33 @@ mod tests {
             "{}",
             clean.status
         );
+    }
+
+    #[test]
+    fn legacy_v1_single_overlay_manifest_restores_into_overlays() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let mut second = w.docs[0].clone();
+        second.name = "Ethyl acetoacetate/Run 2".into();
+        w.docs.push(second);
+        let run2 = w.docs.len() - 1;
+        let _ = w.update(Msg::Overlay(run2));
+        let pending = prepare_save(&w).expect("prepare save");
+        // Strip the newer `overlays` and `stack` fields from manifest JSON to simulate an older v1 archive.
+        let mut json: serde_json::Value =
+            serde_json::to_value(&pending.manifest).expect("manifest json");
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("overlays");
+        obj.remove("stack");
+        assert_eq!(
+            obj.get("overlay").and_then(|v| v.as_u64()),
+            Some(run2 as u64)
+        );
+        let manifest_bytes = serde_json::to_vec(&json).unwrap();
+        let refs: Vec<&Dataset> = pending.datasets.iter().map(Arc::as_ref).collect();
+        let legacy_archive = write_archive(&manifest_bytes, &refs).expect("write legacy archive");
+        let restored = load(&legacy_archive).expect("load legacy archive");
+        assert_eq!(restored.overlays, vec![run2]);
+        assert_eq!(restored.stack, StackSettings::default());
     }
 }

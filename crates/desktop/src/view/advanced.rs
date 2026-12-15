@@ -81,15 +81,70 @@ impl Workspace {
         }
         let mut list = column![top].spacing(8).width(Fill);
         if self.docs.len() > 1 {
+            if browse {
+                let groups = self.nucleus_groups();
+                if groups.len() > 1 {
+                    let mut pills = row![].spacing(4).align_y(Center);
+                    for (nuc_label, idxs) in groups {
+                        let is_cur = idxs.contains(&self.active);
+                        let target = idxs[0];
+                        pills = pills.push(
+                            button(
+                                txt(
+                                    format!("{nuc_label} ({})", idxs.len()),
+                                    11.,
+                                    if is_cur { BLUE } else { MUTED },
+                                )
+                                .font(MED),
+                            )
+                            .padding([3, 7])
+                            .style(flat(is_cur))
+                            .on_press_maybe((!is_cur).then_some(Msg::Switch(target))),
+                        );
+                    }
+                    list = list.push(pills.wrap());
+                }
+                let peers = self.same_nucleus_1d_peers(self.active);
+                if !peers.is_empty() {
+                    let all_stacked = peers.iter().all(|p| self.overlays.contains(p));
+                    let total = 1 + peers.len();
+                    let stack_label = if all_stacked {
+                        "Clear stack".to_owned()
+                    } else {
+                        format!("Stack all {total} {}", d.label())
+                    };
+                    let mut bar = row![hint(
+                        button(
+                            row![
+                                icon(Icon::Spectra, if all_stacked { TEAL } else { BLUE }, 14.),
+                                txt(stack_label, 12., if all_stacked { TEAL } else { BLUE })
+                                    .font(MED)
+                            ]
+                            .spacing(5)
+                            .align_y(Center)
+                        )
+                        .padding([5, 8])
+                        .style(flat(all_stacked))
+                        .on_press(Msg::StackAllSameNucleus),
+                        "Compare all same-nucleus 1D spectra in overlay, stack or staggered array view",
+                    )]
+                    .spacing(6)
+                    .align_y(Center);
+                    if !self.overlays.is_empty() && !all_stacked {
+                        bar = bar.push(ghost("Clear", Msg::ClearOverlays));
+                    }
+                    list = list.push(bar);
+                }
+            }
             if let Some(step) = &d.raw.array_step {
                 list = list.push(sub(format!(
                     "Series · {} of {}   {} = {} {}",
                     step.number, step.total, step.parameter, step.value, step.unit
                 )));
                 list = list.push(sub(if step.unit == "s" {
-                    "Delays are instrument settings. Verify elapsed time separately. Overlays are normalized."
+                    "Delays are instrument settings. Verify elapsed time separately. Compare intensities in Same scale only when scans and gain match."
                 } else {
-                    "The parameter is the decoupler setting. Overlays are normalized."
+                    "The parameter is the decoupler setting. Choose Normalized or Same scale in the comparison bar."
                 }));
             } else {
                 list = list.push(sub("Include only spectra from the same sample. Folder names alone cannot verify a match."));
@@ -155,12 +210,22 @@ impl Workspace {
                         .into(),
                     );
                 }
+                if let Some(step) = &doc.raw.array_step {
+                    let unit = if step.unit.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", step.unit)
+                    };
+                    info.push(format!("{} = {}{unit}", step.parameter, step.value));
+                }
                 let overlay = browse
                     && !active
                     && d.spectrum.axes.len() == 1
                     && doc.spectrum.axes.len() == 1
-                    && doc.spectrum.axes[0].nucleus.trim_start_matches('^')
-                        == d.spectrum.axes[0].nucleus.trim_start_matches('^');
+                    && doc.spectrum.axes[0]
+                        .nucleus
+                        .trim_start_matches('^')
+                        .eq_ignore_ascii_case(d.spectrum.axes[0].nucleus.trim_start_matches('^'));
                 let max = if overlay { 18 } else { 25 };
                 let mut name = column![txt(shorten(&title, max), 13., color).font(MED)]
                     .width(Fill)
@@ -183,13 +248,21 @@ impl Workspace {
                     .spacing(4)
                     .width(Fill);
                 if overlay {
-                    let on = self.overlay == Some(i);
+                    let on = self.overlays.contains(&i);
+                    let swatch = if on {
+                        plot::stack_color(self.overlay_color_slot(i))
+                    } else {
+                        MUTED
+                    };
                     item = item.push(hint(
-                        tool(Icon::Spectra, "", Msg::Overlay(i), on),
+                        button(icon(Icon::Spectra, swatch, 16.))
+                            .padding([6, 7])
+                            .style(flat(on))
+                            .on_press(Msg::Overlay(i)),
                         if on {
-                            "Hide this overlay"
+                            "Remove from comparison stack"
                         } else {
-                            "Overlay normalized spectrum by ppm. Evidence stays unchanged."
+                            "Add to comparison stack / overlay by ppm. Evidence stays unchanged."
                         },
                     ));
                 }
@@ -1498,6 +1571,14 @@ impl Workspace {
                         Msg::ToggleFigureInsets,
                         BLUE,
                     ));
+                    if !self.overlays.is_empty() {
+                        body = body.push(check(
+                            "Compared spectra & stack",
+                            fo.show_overlays,
+                            Msg::ToggleFigureOverlays,
+                            BLUE,
+                        ));
+                    }
                     if d.analysis.is_some() {
                         body = body.push(check(
                             "Fitted trace & residual",

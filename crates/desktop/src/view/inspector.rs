@@ -2086,9 +2086,44 @@ impl Workspace {
                     "Reprocessing clears the fit and integrals. Undo restores them.",
                 ));
             }
-            panel = panel
-                .push(hair())
-                .push(actions.push(buttons).padding([12, 18]));
+            actions = actions.push(buttons);
+            if d.spectrum.axes.len() == 1 {
+                let batch_targets = self.batch_processing_targets();
+                if batch_targets.len() > 1 {
+                    let clears_peers = batch_targets.iter().any(|&i| {
+                        i != self.active
+                            && self.docs.get(i).is_some_and(|p| {
+                                p.analysis.is_some()
+                                    || p.mixture.is_some()
+                                    || (p.custom_ranges && !p.regions.is_empty())
+                            })
+                    });
+                    if clears_peers {
+                        actions = actions.push(sub(
+                            "Batch apply also clears fits and custom integrals on updated peer spectra. Undo restores all.",
+                        ));
+                    }
+                    let batch_label = if !self.overlays.is_empty() {
+                        format!("Apply to {} compared spectra", batch_targets.len())
+                    } else {
+                        format!("Apply to all {} {} spectra", batch_targets.len(), d.label())
+                    };
+                    actions = actions.push(hint(
+                        button(
+                            txt(batch_label, 12., BLUE)
+                                .font(MED)
+                                .align_x(Center)
+                                .width(Fill),
+                        )
+                        .padding([6, 10])
+                        .style(flat(false))
+                        .width(Fill)
+                        .on_press(Msg::BatchApplyProcessing),
+                        "Propagate compatible processing settings to matching 1D spectra in one undoable batch (preserves each spectrum's shift unless edited)",
+                    ));
+                }
+            }
+            panel = panel.push(hair()).push(actions.padding([12, 18]));
         }
         container(panel)
             .width(width)

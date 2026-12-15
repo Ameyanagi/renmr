@@ -14,7 +14,7 @@ In this example, the tail still contains signal. Check for ripples either side o
 
 ## 2. Choose the evidence
 
-In **Experiments**, include only recordings from the same sample. A raw acquisition and its vendor-processed spectrum represent the same measurement. Keep just one as evidence. Changing the included set clears current structure fits.
+In **Experiments**, include only recordings from the same sample. A raw acquisition and its vendor-processed spectrum represent the same measurement. Keep just one as evidence. Changing the included set clears current structure fits. To compare multiple 1D spectra of the same nucleus (such as reaction timepoints, VT series, or Varian arrays), toggle individual traces or click **Stack all** to switch between **Overlay**, **Stack**, and **Staggered** array views (with **Normalized** or **Same scale** intensity), and use **Process → Apply to compared / all spectra** to propagate compatible processing settings in one undoable batch (preserving individual chemical shift offsets unless edited).
 
 With **Find by formula**, compare candidates using the same selected experiments. If even the leader has conflicting evidence, check which spectra control its lead. For example, *Ambiguous without HSQC* means the best candidate changes or the lead falls below 0.05 when HSQC is omitted. ReNMR tests each omission against the full candidate pool, including structures outside the 100 displayed. The reported order and scores still use all selected experiments. These scores are heuristic.
 
