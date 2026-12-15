@@ -5,6 +5,13 @@ use iced::widget::column;
 fn pair<'a>(key: &str, value: impl Into<String>) -> El<'a> {
     row![sub(key), gap(), num(value)].align_y(Center).into()
 }
+fn chip<'a>(label: &'a str, msg: Msg, active: bool) -> El<'a> {
+    button(txt(label, 12., if active { BLUE } else { MUTED }))
+        .padding([3, 7])
+        .style(flat(active))
+        .on_press(msg)
+        .into()
+}
 pub(super) fn pattern(code: &str) -> &str {
     match code {
         "s" => "Singlet",
@@ -12,6 +19,14 @@ pub(super) fn pattern(code: &str) -> &str {
         "t" => "Triplet",
         "q" => "Quartet",
         "m" => "Multiplet",
+        "dd" => "dd",
+        "dt" => "dt",
+        "td" => "td",
+        "ddd" => "ddd",
+        "br s" => "Broad singlet",
+        "br d" => "Broad doublet",
+        "br m" => "Broad multiplet",
+        other if !other.is_empty() => other,
         _ => "Unresolved",
     }
 }
@@ -959,12 +974,16 @@ impl Workspace {
                                             }
                                         } else if let Some(site) = &fitted_site {
                                             format!("Model · {site}")
+                                        } else if let Some(tag) = d.signal_tag(p) {
+                                            tag.label().to_owned()
                                         } else if d.origin(p) != "Unexplained" {
                                             d.origin(p).to_owned()
+                                        } else if let Some(g) = group {
+                                            pattern(d.display_multiplet_code(g)).to_owned()
                                         } else if missing.is_some() {
                                             "Incomplete".to_owned()
                                         } else {
-                                            group.map_or("", |g| pattern(&g.label)).to_owned()
+                                            String::new()
                                         },
                                         13.,
                                         MUTED
@@ -1205,6 +1224,132 @@ impl Workspace {
                                         &format!("Fitted J  ·  {sites}"),
                                         format!("{:.2} Hz", c.hz),
                                     ));
+                                }
+                            }
+                        }
+                        if self.hover.is_none()
+                            && matches!(self.sheet, Sheet::Signals | Sheet::Peaks)
+                        {
+                            let tag_anchor = group.map_or(p, |g| g.ppm);
+                            let current_tag = d.signal_tag(tag_anchor);
+                            let mut tags = row![chip(
+                                "Analyte",
+                                Msg::TagSignal(tag_anchor, None),
+                                current_tag.is_none()
+                            )]
+                            .spacing(4)
+                            .align_y(Center);
+                            for tag in crate::work::SignalTag::ALL {
+                                tags = tags.push(chip(
+                                    tag.label(),
+                                    Msg::TagSignal(tag_anchor, Some(tag)),
+                                    current_tag == Some(tag),
+                                ));
+                            }
+                            items = items.push(hair()).push(sub("Type")).push(tags.wrap());
+                        }
+                        if self.hover.is_none()
+                            && self.sheet == Sheet::Signals
+                            && let Some(g) = group
+                        {
+                            let ov = d.multiplet_override(g.ppm);
+                            let open = self.edit_multiplet || ov.is_some();
+                            items = items.push(
+                                row![
+                                    sub("Multiplet"),
+                                    gap(),
+                                    ghost(
+                                        if open {
+                                            "Hide editor"
+                                        } else {
+                                            "Edit multiplet"
+                                        },
+                                        Msg::ToggleMultipletEditor,
+                                    )
+                                ]
+                                .align_y(Center),
+                            );
+                            if open {
+                                let active_label = ov.and_then(|o| o.label.as_deref());
+                                let mut mults = row![chip(
+                                    "Auto",
+                                    Msg::SetMultipletLabel(g.ppm, None),
+                                    active_label.is_none()
+                                )]
+                                .spacing(4)
+                                .align_y(Center);
+                                for code in crate::work::MultipletOverride::LABELS {
+                                    mults = mults.push(chip(
+                                        code,
+                                        Msg::SetMultipletLabel(g.ppm, Some(code.into())),
+                                        active_label == Some(code),
+                                    ));
+                                }
+                                items = items.push(mults.wrap());
+                                let tol = d.annotation_tol();
+                                let draft_val = self
+                                    .j_draft
+                                    .as_ref()
+                                    .filter(|(anchor, _)| (*anchor - g.ppm).abs() <= tol)
+                                    .map(|(_, s)| s.as_str())
+                                    .unwrap_or("");
+                                let manual_j = ov
+                                    .filter(|o| !o.j_hz.is_empty())
+                                    .map(|o| {
+                                        o.j_hz
+                                            .iter()
+                                            .map(|j| format!("{j:.2}"))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    })
+                                    .unwrap_or_default();
+                                let shown_j = if self
+                                    .j_draft
+                                    .as_ref()
+                                    .is_some_and(|(anchor, _)| (*anchor - g.ppm).abs() <= tol)
+                                {
+                                    draft_val
+                                } else {
+                                    manual_j.as_str()
+                                };
+                                let placeholder = g.j_hz.map_or_else(
+                                    || "J (Hz), e.g. 14.2, 7.1".to_owned(),
+                                    |j| format!("Auto {j:.2} Hz · enter manual J"),
+                                );
+                                let anchor_ppm = g.ppm;
+                                let j_row = row![
+                                    text_input(&placeholder, shown_j)
+                                        .on_input(move |s| Msg::EditMultipletJ(anchor_ppm, s))
+                                        .on_submit(Msg::ApplyMultipletJ(anchor_ppm))
+                                        .padding([4, 8])
+                                        .size(12)
+                                        .width(Fill),
+                                    ghost("Set J", Msg::ApplyMultipletJ(anchor_ppm)),
+                                ]
+                                .spacing(6)
+                                .align_y(Center);
+                                items = items.push(j_row);
+                                let mut group_actions = row![].spacing(6).align_y(Center);
+                                let mut has_action = false;
+                                if d.can_split_signal(g.ppm) {
+                                    group_actions =
+                                        group_actions.push(ghost("Split", Msg::SplitSignal(g.ppm)));
+                                    has_action = true;
+                                }
+                                if let Some(next_ppm) = d.merge_next_target(g.ppm) {
+                                    group_actions = group_actions.push(ghost(
+                                        format!("Merge with {next_ppm:.2} ppm"),
+                                        Msg::MergeNextSignal(g.ppm),
+                                    ));
+                                    has_action = true;
+                                }
+                                if d.adjusted_signals {
+                                    group_actions = group_actions
+                                        .push(ghost("Reset grouping", Msg::ResetSignalGrouping));
+                                    has_action = true;
+                                }
+                                if has_action {
+                                    items = items.push(group_actions.wrap());
                                 }
                             }
                         }

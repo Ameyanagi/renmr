@@ -693,14 +693,26 @@ impl Workspace {
                         let p = g.ppm;
                         let reading = d.area_reading(g, reference);
                         let missing = d.picks.omission(g.interval_ppm);
+                        let ov = d.multiplet_override(p);
+                        let code = d.display_multiplet_code(g);
+                        let user_tag = d.signal_tag(p);
                         let satellite;
-                        let note = match reading.origin {
-                            "Unexplained" if d.satellite_for(p).is_some() => {
-                                satellite = format!("{} · ¹³C satellite?", g.label);
-                                &satellite
+                        let edited_label;
+                        let note = if let Some(tag) = user_tag {
+                            tag.label()
+                        } else {
+                            match reading.origin {
+                                "Unexplained" if d.satellite_for(p).is_some() => {
+                                    satellite = format!("{code} · ¹³C satellite?");
+                                    &satellite
+                                }
+                                "Unexplained" if ov.is_some() => {
+                                    edited_label = format!("{} · edited", inspector::pattern(code));
+                                    &edited_label
+                                }
+                                "Unexplained" => inspector::pattern(code),
+                                s => s,
                             }
-                            "Unexplained" => inspector::pattern(&g.label),
-                            s => s,
                         };
                         let weak = d.picks.below_cutoff(g.interval_ppm);
                         let mut content = row![];
@@ -708,8 +720,18 @@ impl Workspace {
                             content = content.push(mini(d, p, self.sheet));
                         }
                         content = content
-                            .push(if let Some(missing) = missing {
-                                hint(txt("Incomplete", 13., WARN).width(Fill), missing.note())
+                            .push(if let Some(tag) = user_tag {
+                                hint(
+                                    txt(tag.label(), 13., WARN).width(Fill),
+                                    "Tagged non-analyte signal · excluded from automatic H-count reference.",
+                                )
+                            } else if let Some(missing) = missing {
+                                let text = if ov.is_some() {
+                                    format!("{note} · incomplete")
+                                } else {
+                                    "Incomplete".into()
+                                };
+                                hint(txt(text, 13., WARN).width(Fill), missing.note())
                             } else if g.additional_lines > 0 {
                                 let suffix = if weak {" · weak"} else {""};
                                 hint(txt(format!("{note} +{} extra{suffix}",g.additional_lines),13.,WARN).width(Fill),
@@ -721,7 +743,13 @@ impl Workspace {
                             })
                             .push(cell(shift(p)))
                             .push(cell(
-                                g.j_hz.filter(|_| missing.is_none()).map_or_else(|| "–".into(), |j| format!("{j:.2}")),
+                                if ov.is_some_and(|o| !o.j_hz.is_empty() || o.label.is_some()) {
+                                    d.display_j_text(g, 2).unwrap_or_else(|| "–".into())
+                                } else {
+                                    g.j_hz
+                                        .filter(|_| missing.is_none())
+                                        .map_or_else(|| "–".into(), |j| format!("{j:.2}"))
+                                },
                             ))
                             .push(area_cell(reading.value, 2, d.signal_issue(g)));
                         if fitted.is_some() {
@@ -755,7 +783,9 @@ impl Workspace {
 
                     let solvent = d.carbon_solvent();
                     for &p in &d.peaks {
-                        let note = if d.weak_flank_parent(p).is_some() {
+                        let note = if let Some(tag) = d.signal_tag(p) {
+                            tag.label().to_string()
+                        } else if d.weak_flank_parent(p).is_some() {
                             "Weak flank pair".into()
                         } else if d.origin(p) == "Possible CDCl₃" {
                             if solvent.is_some_and(|c| c != p) {

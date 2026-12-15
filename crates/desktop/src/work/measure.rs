@@ -1,6 +1,9 @@
 //! Editable measurements live on the applied spectrum. Editing a line list
 //! regroups Signals but never changes the trace, spin fit or custom integrals.
-use super::{AreaBasis, Document, Msg, Sheet, Tab, Task, Workspace, plot, process, spin};
+use super::{
+    AreaBasis, Document, Msg, MultipletOverride, Sheet, SignalTag, Tab, Task, Workspace, plot,
+    process, spin,
+};
 use plot::{Action, Tool};
 use process::Peak;
 use std::{collections::BTreeMap, sync::Arc};
@@ -206,19 +209,140 @@ impl Document {
         format!("{:.digits$}", if ppm.abs() < cutoff { 0. } else { ppm })
     }
     pub(super) fn regroup(&mut self) {
-        self.rebuild_groups(false);
+        let _ = self.rebuild_groups(false);
     }
 
-    fn rebuild_groups(&mut self, local_edit: bool) {
+    pub(crate) fn reanchor_annotations(
+        &mut self,
+        offset: f64,
+        old_groups: &[spin::Multiplet],
+        old_peaks: &[f64],
+    ) -> Vec<&'static str> {
+        let tol = self.annotation_tol();
+        let mut notes = Vec::new();
+
+        let mut next_tags: Vec<(f64, SignalTag)> = Vec::new();
+        for &(old_ppm, tag) in &self.signal_tags {
+            let shifted = old_ppm + offset;
+            let anchor = self
+                .groups
+                .iter()
+                .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&shifted))
+                .map(|g| g.ppm)
+                .or_else(|| {
+                    self.peaks
+                        .iter()
+                        .copied()
+                        .filter(|&p| (p - shifted).abs() <= tol)
+                        .min_by(|a, b| (a - shifted).abs().total_cmp(&(b - shifted).abs()))
+                });
+            if let Some(a) = anchor
+                && !next_tags.iter().any(|&(p, _)| (p - a).abs() <= tol)
+            {
+                next_tags.push((a, tag));
+            }
+        }
+        self.signal_tags = next_tags;
+
+        let mut next_overrides: Vec<MultipletOverride> = Vec::new();
+        let mut dropped_override = false;
+        for ov in &self.multiplet_overrides {
+            let shifted = ov.ppm + offset;
+            let old_group = old_groups
+                .iter()
+                .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&ov.ppm));
+            let new_group = self
+                .groups
+                .iter()
+                .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&shifted));
+            let same_lines = match (old_group, new_group) {
+                (Some(og), Some(ng)) => {
+                    let old_m = windows::members(old_peaks, og.interval_ppm);
+                    let new_m = windows::members(&self.peaks, ng.interval_ppm);
+                    old_m.len() == new_m.len()
+                        && old_m
+                            .iter()
+                            .zip(new_m)
+                            .all(|(&a, &b)| ((a + offset) - b).abs() <= tol)
+                }
+                _ => false,
+            };
+            if same_lines && let Some(ng) = new_group {
+                if !next_overrides.iter().any(|o| (o.ppm - ng.ppm).abs() <= tol) {
+                    next_overrides.push(MultipletOverride {
+                        ppm: ng.ppm,
+                        label: ov.label.clone(),
+                        j_hz: ov.j_hz.clone(),
+                    });
+                }
+            } else {
+                dropped_override = true;
+            }
+        }
+        self.multiplet_overrides = next_overrides;
+        if dropped_override {
+            notes.push("manual multiplet overrides cleared");
+        }
+        notes
+    }
+
+    fn rebuild_groups(&mut self, local_edit: bool) -> Vec<&'static str> {
         self.line_review = None;
+        let old_groups = std::mem::take(&mut self.groups);
+        let old_peaks = std::mem::take(&mut self.peaks);
+        let was_adjusted = self.adjusted_signals;
         let lines = self.picks.lines();
         let peaks: Vec<_> = lines.iter().map(|p| p.ppm).collect();
-        let mut groups = spin::multiplets_from_peaks(&self.spectrum, &lines);
-        self.adjusted_signals =
-            local_edit && windows::preserve(&self.groups, &self.peaks, &mut groups, &peaks);
+        let mut notes = Vec::new();
+
+        let groups = if local_edit && was_adjusted && !old_groups.is_empty() {
+            // Keep untouched manual/split/merged groups intact when a local peak edit
+            // only affects another part of the spectrum.
+            let mut kept = Vec::new();
+            let mut kept_any_custom = false;
+            let mut reset_any_custom = false;
+            let mut remaining_lines = Vec::new();
+            for g in &old_groups {
+                let before = windows::members(&old_peaks, g.interval_ppm);
+                let after = windows::members(&peaks, g.interval_ppm);
+                if !before.is_empty() && before == after {
+                    kept.push(g.clone());
+                    kept_any_custom = true;
+                } else {
+                    reset_any_custom = true;
+                }
+            }
+            for line in &lines {
+                let inside_kept = kept
+                    .iter()
+                    .any(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&line.ppm));
+                if !inside_kept {
+                    remaining_lines.push(*line);
+                }
+            }
+            let mut rebuilt = spin::multiplets_from_peaks(&self.spectrum, &remaining_lines);
+            rebuilt.extend(kept);
+            rebuilt.sort_by(|a, b| b.ppm.total_cmp(&a.ppm));
+            self.adjusted_signals = kept_any_custom;
+            if reset_any_custom {
+                notes.push("edited grouping recalculated in changed region");
+            }
+            rebuilt
+        } else {
+            let mut groups = spin::multiplets_from_peaks(&self.spectrum, &lines);
+            self.adjusted_signals =
+                local_edit && windows::preserve(&old_groups, &old_peaks, &mut groups, &peaks);
+            if was_adjusted && !self.adjusted_signals {
+                notes.push("manual grouping reset");
+            }
+            groups
+        };
+
         self.peaks = peaks;
         self.groups = groups;
         self.refresh_signal_checks();
+        notes.extend(self.reanchor_annotations(0.0, &old_groups, &old_peaks));
+        notes
     }
 
     fn replace_picks(&mut self, picks: Picks, local_edit: bool, status: &mut String) {
@@ -227,11 +351,15 @@ impl Document {
         let previous = self.peaks.clone();
         let adjusted = self.adjusted_signals;
         self.picks = picks;
-        self.rebuild_groups(local_edit);
+        let notes = self.rebuild_groups(local_edit);
         if self.adjusted_signals {
             status.push_str(" · some prior bounds kept, check area ratios");
         } else if adjusted {
             status.push_str(" · signal bounds recalculated");
+        }
+        for note in notes {
+            status.push_str(" · ");
+            status.push_str(note);
         }
         if let Some(old) = reference {
             let current = self.area_group();
@@ -379,6 +507,9 @@ pub(crate) struct SavedMeasurements {
     pub custom_ranges: bool,
     pub adjusted_signals: bool,
     pub adjusted_groups: Vec<(f64, f64, f64, f64)>,
+    pub custom_groups: Vec<spin::Multiplet>,
+    pub signal_tags: Vec<(f64, SignalTag)>,
+    pub multiplet_overrides: Vec<MultipletOverride>,
     pub regions: Vec<(f64, f64, f64)>,
     pub area_units: usize,
     pub area_basis: AreaBasis,
@@ -415,47 +546,71 @@ impl Document {
             self.regroup();
         }
         if saved.adjusted_signals {
-            let tol = self
-                .spectrum
-                .axes
-                .first()
-                .map_or(1e-5, |a| a.step_ppm().max(1e-5));
-            let mut matched = Vec::with_capacity(self.groups.len());
-            let mut used = vec![false; saved.adjusted_groups.len()];
-            let ok = saved.adjusted_groups.len() == self.groups.len()
-                && self.groups.iter().all(|g| {
-                    let mut best: Option<(usize, f64)> = None;
-                    for (j, &(ppm, _, _, _)) in saved.adjusted_groups.iter().enumerate() {
-                        if used[j] {
-                            continue;
-                        }
-                        let dist = (ppm - g.ppm).abs();
-                        if dist <= tol && best.is_none_or(|(_, d)| dist < d) {
-                            best = Some((j, dist));
-                        }
+            if !saved.custom_groups.is_empty() {
+                let mut valid = Vec::with_capacity(saved.custom_groups.len());
+                let mut ok = true;
+                for mut g in saved.custom_groups {
+                    let [lo, hi] = g.interval_ppm;
+                    if windows::members(&self.peaks, [lo, hi]).is_empty() {
+                        ok = false;
+                        break;
                     }
-                    if let Some((j, _)) = best {
-                        used[j] = true;
-                        matched.push(saved.adjusted_groups[j]);
-                        true
-                    } else {
-                        false
-                    }
-                });
-            if ok {
-                for (g, (_, lo, hi, area)) in self.groups.iter_mut().zip(matched) {
-                    g.interval_ppm = [lo, hi];
-                    g.area = area;
+                    g.area = process::integrate(&self.spectrum, hi, lo);
+                    valid.push(g);
                 }
-                self.refresh_signal_checks();
-                self.adjusted_signals = true;
+                if ok {
+                    self.groups = valid;
+                    self.refresh_signal_checks();
+                    self.adjusted_signals = true;
+                } else {
+                    self.adjusted_signals = false;
+                    notes.push("edited signal bounds reverted to automatic windows");
+                }
             } else {
-                self.adjusted_signals = false;
-                notes.push("edited signal bounds reverted to automatic windows");
+                let tol = self
+                    .spectrum
+                    .axes
+                    .first()
+                    .map_or(1e-5, |a| a.step_ppm().max(1e-5));
+                let mut matched = Vec::with_capacity(self.groups.len());
+                let mut used = vec![false; saved.adjusted_groups.len()];
+                let ok = saved.adjusted_groups.len() == self.groups.len()
+                    && self.groups.iter().all(|g| {
+                        let mut best: Option<(usize, f64)> = None;
+                        for (j, &(ppm, _, _, _)) in saved.adjusted_groups.iter().enumerate() {
+                            if used[j] {
+                                continue;
+                            }
+                            let dist = (ppm - g.ppm).abs();
+                            if dist <= tol && best.is_none_or(|(_, d)| dist < d) {
+                                best = Some((j, dist));
+                            }
+                        }
+                        if let Some((j, _)) = best {
+                            used[j] = true;
+                            matched.push(saved.adjusted_groups[j]);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if ok {
+                    for (g, (_, lo, hi, area)) in self.groups.iter_mut().zip(matched) {
+                        g.interval_ppm = [lo, hi];
+                        g.area = area;
+                    }
+                    self.refresh_signal_checks();
+                    self.adjusted_signals = true;
+                } else {
+                    self.adjusted_signals = false;
+                    notes.push("edited signal bounds reverted to automatic windows");
+                }
             }
         } else {
             self.adjusted_signals = false;
         }
+        self.signal_tags = saved.signal_tags;
+        self.multiplet_overrides = saved.multiplet_overrides;
         self.area_units = saved.area_units;
         self.area_basis = saved.area_basis;
         if let Some(target_ppm) = saved.area_reference {
@@ -629,6 +784,98 @@ impl Document {
         self.regions
             .iter()
             .position(|&(hi, lo, _)| (lo..=hi).contains(&ppm))
+    }
+
+    pub(crate) fn can_split_signal(&self, ppm: f64) -> bool {
+        let Some(g) = self.group(ppm) else {
+            return false;
+        };
+        windows::members(&self.peaks, g.interval_ppm).len() >= 2
+    }
+
+    pub(crate) fn merge_next_target(&self, ppm: f64) -> Option<f64> {
+        let i = self.groups.iter().position(|g| g.ppm == ppm)?;
+        let next = self.groups.get(i + 1)?;
+        ((ppm - next.ppm).abs() <= 2.0).then_some(next.ppm)
+    }
+
+    fn split_valley_cut(&self, members: &[f64], lo: f64, hi: f64) -> f64 {
+        let mid_window = 0.5 * (lo + hi);
+        let Some(axis) = self.spectrum.axes.first() else {
+            return mid_window;
+        };
+        let to_idx = |p: f64| {
+            ((axis.ppm(0) - p) / axis.step_ppm())
+                .round()
+                .clamp(0.0, (self.spectrum.data.len().saturating_sub(1)) as f64)
+                as usize
+        };
+        let mut best: Option<(f64, f64, f64)> = None;
+        for pair in members.windows(2) {
+            let (p_hi, p_lo) = (pair[0].max(pair[1]), pair[0].min(pair[1]));
+            let i0 = to_idx(p_hi);
+            let i1 = to_idx(p_lo);
+            let (start, end) = (i0.min(i1), i0.max(i1));
+            let (min_idx, min_val) = if start + 1 < end {
+                (start + 1..end)
+                    .map(|idx| (idx, self.spectrum.data[idx].re))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .unwrap_or((start, self.spectrum.data[start].re))
+            } else {
+                (start, self.spectrum.data[start].re)
+            };
+            let cut = if start + 1 < end {
+                axis.ppm(min_idx).clamp(p_lo, p_hi)
+            } else {
+                0.5 * (p_hi + p_lo)
+            };
+            let dist = (cut - mid_window).abs();
+            let better = match best {
+                None => true,
+                Some((bh, bd, _)) => {
+                    let scale = bh.abs().max(min_val.abs()).max(1e-9);
+                    if (min_val - bh).abs() <= 0.05 * scale {
+                        dist < bd
+                    } else {
+                        min_val < bh
+                    }
+                }
+            };
+            if better {
+                best = Some((min_val, dist, cut));
+            }
+        }
+        best.map_or(mid_window, |(_, _, cut)| cut)
+    }
+
+    fn build_subset_multiplet(&self, lo: f64, hi: f64) -> spin::Multiplet {
+        let area = process::integrate(&self.spectrum, hi, lo);
+        let lines: Vec<Peak> = self
+            .picks
+            .lines()
+            .into_iter()
+            .filter(|p| (lo..=hi).contains(&p.ppm))
+            .collect();
+        let sub = spin::multiplets_from_peaks(&self.spectrum, &lines);
+        if sub.len() == 1 {
+            let mut m = sub.into_iter().next().unwrap();
+            m.interval_ppm = [lo, hi];
+            m.area = area;
+            return m;
+        }
+        let center = if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
+            0.5 * (first.ppm + last.ppm)
+        } else {
+            0.5 * (lo + hi)
+        };
+        spin::Multiplet {
+            ppm: center,
+            label: if lines.len() == 1 { "s" } else { "m" }.into(),
+            j_hz: None,
+            area,
+            interval_ppm: [lo, hi],
+            additional_lines: 0,
+        }
     }
 }
 
@@ -1153,6 +1400,297 @@ impl Workspace {
         self.sheet_hidden = false;
         self.cache.clear();
         self.reveal_row()
+    }
+
+    pub(super) fn edit_signals(&mut self, msg: Msg) -> Task<Msg> {
+        let Some(d) = self.docs.get(self.active) else {
+            return Task::none();
+        };
+        if d.spectrum.axes.len() != 1 {
+            return Task::none();
+        }
+        let tol = d.annotation_tol();
+        match msg {
+            Msg::ToggleMultipletEditor => {
+                self.edit_multiplet = !self.edit_multiplet;
+                Task::none()
+            }
+            Msg::EditMultipletJ(ppm, text) => {
+                self.j_draft = Some((ppm, text));
+                Task::none()
+            }
+            Msg::TagSignal(ppm, tag) => {
+                let anchor = d
+                    .groups
+                    .iter()
+                    .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&ppm))
+                    .map_or(ppm, |g| g.ppm);
+                let current = d.signal_tag(anchor);
+                if current == tag {
+                    return Task::none();
+                }
+                self.checkpoint("signal tag");
+                let d = &mut self.docs[self.active];
+                d.signal_tags.retain(|&(p, _)| (p - anchor).abs() > tol);
+                if let Some(t) = tag {
+                    d.signal_tags.push((anchor, t));
+                    if d.area_reference.is_some_and(|r| (r - anchor).abs() <= tol) {
+                        d.reset_area();
+                        self.status = format!(
+                            "Tagged {:.3} ppm as {} · removed from area reference",
+                            anchor,
+                            t.label()
+                        );
+                    } else {
+                        self.status = format!("Tagged {:.3} ppm as {}", anchor, t.label());
+                    }
+                } else {
+                    self.status = format!("Cleared tag at {:.3} ppm", anchor);
+                }
+                if !d.custom_ranges && !d.regions.is_empty() {
+                    d.load_signal_ranges();
+                }
+                self.cache.clear();
+                Task::none()
+            }
+            Msg::SetMultipletLabel(ppm, label) => {
+                let Some(anchor) = d.group(ppm).map(|g| g.ppm) else {
+                    return Task::none();
+                };
+                let existing = d.multiplet_override(anchor).and_then(|o| o.label.clone());
+                let next = if existing == label { None } else { label };
+                if existing == next {
+                    return Task::none();
+                }
+                self.checkpoint("multiplet label");
+                let d = &mut self.docs[self.active];
+                if let Some(ov) = d
+                    .multiplet_overrides
+                    .iter_mut()
+                    .find(|o| (o.ppm - anchor).abs() <= tol)
+                {
+                    ov.ppm = anchor;
+                    ov.label = next.clone();
+                } else if let Some(lbl) = next.clone() {
+                    d.multiplet_overrides.push(MultipletOverride {
+                        ppm: anchor,
+                        label: Some(lbl),
+                        j_hz: Vec::new(),
+                    });
+                }
+                d.multiplet_overrides.retain(|o| !o.is_empty());
+                self.status = match next {
+                    Some(lbl) => format!("Set multiplet at {:.3} ppm to {lbl}", anchor),
+                    None => format!("Restored automatic multiplet label at {:.3} ppm", anchor),
+                };
+                self.cache.clear();
+                Task::none()
+            }
+            Msg::ApplyMultipletJ(ppm) => {
+                let Some(anchor) = d.group(ppm).map(|g| g.ppm) else {
+                    return Task::none();
+                };
+                let Some(raw) = self
+                    .j_draft
+                    .as_ref()
+                    .filter(|(p, _)| (*p - anchor).abs() <= tol)
+                    .map(|(_, text)| text.clone())
+                else {
+                    return Task::none();
+                };
+                let parsed = match MultipletOverride::parse_j_list(&raw) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.status = e;
+                        return Task::none();
+                    }
+                };
+                let existing_j = d
+                    .multiplet_override(anchor)
+                    .map(|o| o.j_hz.as_slice())
+                    .unwrap_or(&[]);
+                if existing_j == parsed.as_slice() {
+                    self.j_draft = None;
+                    return Task::none();
+                }
+                self.checkpoint("multiplet J");
+                let d = &mut self.docs[self.active];
+                if let Some(ov) = d
+                    .multiplet_overrides
+                    .iter_mut()
+                    .find(|o| (o.ppm - anchor).abs() <= tol)
+                {
+                    ov.ppm = anchor;
+                    ov.j_hz = parsed.clone();
+                } else if !parsed.is_empty() {
+                    d.multiplet_overrides.push(MultipletOverride {
+                        ppm: anchor,
+                        label: None,
+                        j_hz: parsed.clone(),
+                    });
+                }
+                d.multiplet_overrides.retain(|o| !o.is_empty());
+                self.j_draft = None;
+                self.status = if parsed.is_empty() {
+                    format!("Restored automatic J at {:.3} ppm", anchor)
+                } else {
+                    let list = parsed
+                        .iter()
+                        .map(|j| format!("{j:.2}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("Set J at {:.3} ppm to {list} Hz", anchor)
+                };
+                self.cache.clear();
+                Task::none()
+            }
+            Msg::SplitSignal(ppm) => {
+                let Some(i) = d.groups.iter().position(|g| g.ppm == ppm) else {
+                    return Task::none();
+                };
+                let [lo, hi] = d.groups[i].interval_ppm;
+                let members = windows::members(&d.peaks, [lo, hi]);
+                if members.len() < 2 {
+                    self.status = "Need at least two picked lines to split this signal.".into();
+                    return Task::none();
+                }
+                let cut = d.split_valley_cut(members, lo, hi);
+                let high = d.build_subset_multiplet(cut, hi);
+                let low = d.build_subset_multiplet(lo, cut);
+                let inherited_tag = d.signal_tag(ppm);
+                self.checkpoint("split multiplet");
+                let d = &mut self.docs[self.active];
+                let old_ppm = d.groups[i].ppm;
+                d.groups.splice(i..=i, [high.clone(), low.clone()]);
+                d.adjusted_signals = true;
+                d.signal_tags.retain(|&(p, _)| (p - old_ppm).abs() > tol);
+                if let Some(tag) = inherited_tag {
+                    d.signal_tags.push((high.ppm, tag));
+                    d.signal_tags.push((low.ppm, tag));
+                }
+                d.multiplet_overrides
+                    .retain(|o| (o.ppm - old_ppm).abs() > tol);
+                let mut ref_cleared = false;
+                if d.area_reference.is_some_and(|r| (r - old_ppm).abs() <= tol) {
+                    d.reset_area();
+                    ref_cleared = true;
+                }
+                d.refresh_signal_checks();
+                if !d.custom_ranges && !d.regions.is_empty() {
+                    d.load_signal_ranges();
+                }
+                self.selected = Some(high.ppm);
+                self.atom = None;
+                self.hover = None;
+                self.j_draft = None;
+                self.status = if ref_cleared {
+                    format!("Split signal at {cut:.4} ppm · area reference cleared")
+                } else {
+                    format!("Split signal at {cut:.4} ppm · Undo restores the original")
+                };
+                self.cache.clear();
+                self.reveal_row()
+            }
+            Msg::MergeNextSignal(ppm) => {
+                if d.merge_next_target(ppm).is_none() {
+                    return Task::none();
+                }
+                let Some(i) = d.groups.iter().position(|g| g.ppm == ppm) else {
+                    return Task::none();
+                };
+                let lo = d.groups[i].interval_ppm[0].min(d.groups[i + 1].interval_ppm[0]);
+                let hi = d.groups[i].interval_ppm[1].max(d.groups[i + 1].interval_ppm[1]);
+                let merged = d.build_subset_multiplet(lo, hi);
+                let tag0 = d.signal_tag(d.groups[i].ppm);
+                let tag1 = d.signal_tag(d.groups[i + 1].ppm);
+                let shared_tag = tag0.filter(|&t| Some(t) == tag1);
+                self.checkpoint("merge multiplets");
+                let d = &mut self.docs[self.active];
+                let p0 = d.groups[i].ppm;
+                let p1 = d.groups[i + 1].ppm;
+                d.groups.splice(i..=i + 1, [merged.clone()]);
+                d.adjusted_signals = true;
+                d.signal_tags
+                    .retain(|&(p, _)| (p - p0).abs() > tol && (p - p1).abs() > tol);
+                if let Some(tag) = shared_tag {
+                    d.signal_tags.push((merged.ppm, tag));
+                }
+                d.multiplet_overrides
+                    .retain(|o| (o.ppm - p0).abs() > tol && (o.ppm - p1).abs() > tol);
+                let mut ref_cleared = false;
+                if d.area_reference
+                    .is_some_and(|r| (r - p0).abs() <= tol || (r - p1).abs() <= tol)
+                {
+                    d.reset_area();
+                    ref_cleared = true;
+                }
+                d.refresh_signal_checks();
+                if !d.custom_ranges && !d.regions.is_empty() {
+                    d.load_signal_ranges();
+                }
+                self.selected = Some(merged.ppm);
+                self.atom = None;
+                self.hover = None;
+                self.j_draft = None;
+                self.status = if ref_cleared {
+                    format!(
+                        "Merged signals into {:.3} ppm ({:.2}–{:.2} ppm) · area reference cleared",
+                        merged.ppm, hi, lo
+                    )
+                } else {
+                    format!(
+                        "Merged signals into {:.3} ppm ({:.2}–{:.2} ppm)",
+                        merged.ppm, hi, lo
+                    )
+                };
+                self.cache.clear();
+                self.reveal_row()
+            }
+            Msg::ResetSignalGrouping => {
+                if !d.adjusted_signals {
+                    return Task::none();
+                }
+                let old_ref = d
+                    .area_reference
+                    .and_then(|r| d.groups.iter().find(|g| g.ppm == r && g.area > 0.).cloned());
+                let pinned = d.area_reference.is_some() || d.area_calibrated();
+                self.checkpoint("reset signal grouping");
+                let d = &mut self.docs[self.active];
+                d.adjusted_signals = false;
+                let notes = d.rebuild_groups(false);
+                let mut ref_reset = false;
+                if pinned
+                    && let Some(old) = old_ref
+                    && !d.groups.iter().any(|g| {
+                        g.ppm == old.ppm && g.interval_ppm == old.interval_ppm && g.area > 0.
+                    })
+                {
+                    d.reset_area();
+                    ref_reset = true;
+                }
+                if !d.custom_ranges && !d.regions.is_empty() {
+                    d.load_signal_ranges();
+                }
+                self.selected = d.initial_signal();
+                self.atom = None;
+                self.hover = None;
+                self.j_draft = None;
+                let mut status = "Automatic signal grouping restored".to_owned();
+                if ref_reset {
+                    status.push_str(" · signal reference changed, back to area ratios");
+                }
+                for note in notes {
+                    if note != "manual grouping reset" {
+                        status.push_str(" · ");
+                        status.push_str(note);
+                    }
+                }
+                self.status = status;
+                self.cache.clear();
+                self.reveal_row()
+            }
+            _ => Task::none(),
+        }
     }
 }
 
@@ -1943,5 +2481,164 @@ mod tests {
         assert_eq!(w.opts.zero_fill, 8);
         let _ = w.update(Msg::Auto(crate::work::ProcessStep::ZeroFill));
         assert_eq!(w.opts.zero_fill, 2);
+    }
+
+    #[test]
+    fn tag_signal_override_multiplet_split_merge_and_study_round_trip() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let initial_groups = w.docs[0].groups.len();
+        assert!(initial_groups >= 4);
+
+        // 1. Tagging the pinned reference removes it from area_reference and excludes it from area_group.
+        let ref_ppm = w.docs[0].area_reference.expect("demo has 3H reference");
+        let _ = w.update(Msg::TagSignal(ref_ppm, Some(SignalTag::Solvent)));
+        assert_eq!(w.docs[0].signal_tag(ref_ppm), Some(SignalTag::Solvent));
+        assert_eq!(w.docs[0].area_reference, None);
+        assert_ne!(w.docs[0].area_group().map(|g| g.ppm), Some(ref_ppm));
+        assert!(w.status.contains("removed from area reference"));
+
+        // Undo restores the pinned reference and clears the tag.
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[0].signal_tag(ref_ppm), None);
+        assert_eq!(w.docs[0].area_reference, Some(ref_ppm));
+
+        // 2. Tag another signal as Grease and override quartet multiplicity + multi-J.
+        let grease_ppm = w.docs[0].groups[0].ppm;
+        let quartet_ppm = w.docs[0]
+            .groups
+            .iter()
+            .find(|g| g.label == "q")
+            .expect("demo has quartet")
+            .ppm;
+        let _ = w.update(Msg::TagSignal(grease_ppm, Some(SignalTag::Grease)));
+        let _ = w.update(Msg::SetMultipletLabel(quartet_ppm, Some("dd".into())));
+        // Overriding label without J does not contradict the new label with auto J.
+        let q_no_j = w.docs[0].group(quartet_ppm).unwrap();
+        assert!(w.docs[0].display_j_values(q_no_j).is_empty());
+
+        let _ = w.update(Msg::EditMultipletJ(quartet_ppm, "7.1, 14.2".into()));
+        let _ = w.update(Msg::ApplyMultipletJ(quartet_ppm));
+
+        let q_group = w.docs[0].group(quartet_ppm).unwrap();
+        assert_eq!(w.docs[0].display_multiplet_code(q_group), "dd");
+        assert_eq!(w.docs[0].display_j_values(q_group), vec![14.2, 7.1]);
+        assert_eq!(
+            w.docs[0].display_j_text(q_group, 2).as_deref(),
+            Some("14.20, 7.10")
+        );
+
+        // Inspecting another signal must NOT apply the previous signal's J draft.
+        let other_ppm = w.docs[0].groups[0].ppm;
+        let _ = w.update(Msg::EditMultipletJ(quartet_ppm, "9.5".into()));
+        let _ = w.update(Msg::Inspect(other_ppm));
+        let _ = w.update(Msg::ApplyMultipletJ(other_ppm));
+        assert!(w.docs[0].multiplet_override(other_ppm).is_none());
+
+        let report = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
+        assert!(report.contains("Grease (tagged)"), "{report}");
+        assert!(report.contains("14.200, 7.100"), "{report}");
+        assert!(report.contains("Manual multiplet override"), "{report}");
+
+        // 3. Split the quartet, verify count increases, delete an unrelated peak and confirm split survives!
+        assert!(w.docs[0].can_split_signal(quartet_ppm));
+        let _ = w.update(Msg::SplitSignal(quartet_ppm));
+        assert_eq!(w.docs[0].groups.len(), initial_groups + 1);
+        assert!(w.docs[0].adjusted_signals);
+
+        let (_, archive) = crate::project::save(&w).expect("save study");
+        let mut reopened = Workspace::default();
+        reopened.apply_study(crate::project::load(&archive).expect("load study"));
+        assert_eq!(reopened.docs[0].groups.len(), initial_groups + 1);
+        assert!(reopened.docs[0].adjusted_signals);
+        assert_eq!(
+            reopened.docs[0].signal_tag(grease_ppm),
+            Some(SignalTag::Grease)
+        );
+
+        // Delete an unrelated peak far from the split quartet: the split stays intact.
+        let unrelated_peak = w.docs[0].groups[0].ppm;
+        let _ = w.update(Msg::DeletePeak(unrelated_peak));
+        assert!(w.docs[0].adjusted_signals);
+        assert_eq!(w.docs[0].groups.len(), initial_groups);
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[0].groups.len(), initial_groups + 1);
+
+        // 4. Undo split -> merge two nearby signals -> reset automatic grouping.
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[0].groups.len(), initial_groups);
+        let merge_ppm = w.docs[0]
+            .groups
+            .iter()
+            .find(|g| w.docs[0].merge_next_target(g.ppm).is_some())
+            .expect("demo has nearby signals to merge")
+            .ppm;
+        let _ = w.update(Msg::MergeNextSignal(merge_ppm));
+        assert_eq!(w.docs[0].groups.len(), initial_groups - 1);
+        let _ = w.update(Msg::ResetSignalGrouping);
+        assert_eq!(w.docs[0].groups.len(), initial_groups);
+        assert!(!w.docs[0].adjusted_signals);
+    }
+
+    #[test]
+    fn split_tagged_signal_keeps_tags_and_reset_clears_stale_calibration() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let quartet_ppm = w.docs[0]
+            .groups
+            .iter()
+            .find(|g| g.label == "q")
+            .unwrap()
+            .ppm;
+
+        // Tag quartet as Impurity and split: both halves must inherit Impurity and stay out of area_group.
+        let _ = w.update(Msg::TagSignal(quartet_ppm, Some(SignalTag::Impurity)));
+        let _ = w.update(Msg::SplitSignal(quartet_ppm));
+        let high_ppm = w.selected.unwrap();
+        let high_idx = w.docs[0]
+            .groups
+            .iter()
+            .position(|g| g.ppm == high_ppm)
+            .unwrap();
+        let low_ppm = w.docs[0].groups[high_idx + 1].ppm;
+        assert_eq!(w.docs[0].signal_tag(high_ppm), Some(SignalTag::Impurity));
+        assert_eq!(w.docs[0].signal_tag(low_ppm), Some(SignalTag::Impurity));
+        assert_ne!(w.docs[0].area_group().map(|g| g.ppm), Some(high_ppm));
+        assert_ne!(w.docs[0].area_group().map(|g| g.ppm), Some(low_ppm));
+
+        // Reset grouping after resizing & applying the 3H reference must clear stale calibration.
+        let mut w2 = Workspace::default();
+        let _ = w2.update(Msg::Demo);
+        let _ = w2.update(Msg::Integration);
+        let ref_idx = w2.docs[0]
+            .region_reference
+            .expect("demo has region reference");
+        let (hi, lo, _) = w2.docs[0].regions[ref_idx];
+        let _ = w2.update(Msg::Plot(Action::Resize(ref_idx, hi + 0.04, lo)));
+        let _ = w2.update(Msg::Units(3));
+        let _ = w2.update(Msg::ApplySignalRanges);
+        assert!(w2.docs[0].area_calibrated());
+        let _ = w2.update(Msg::ResetSignalGrouping);
+        assert!(!w2.docs[0].area_calibrated());
+        assert!(w2.status.contains("back to area ratios"));
+    }
+
+    #[test]
+    fn study_archive_rejects_overlapping_custom_groups() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let (_, bytes) = crate::project::save(&w).unwrap();
+        let manifest_bytes = renmr::project::read_manifest(&bytes).unwrap();
+        let mut val: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+        val["docs"][0]["adjusted_signals"] = serde_json::json!(true);
+        val["docs"][0]["custom_groups"] = serde_json::json!([
+            {"ppm": 4.2, "label": "q", "j_hz": 7.1, "area": 100.0, "interval_ppm": [4.0, 4.4], "additional_lines": 0},
+            {"ppm": 4.1, "label": "s", "j_hz": null, "area": 50.0, "interval_ppm": [3.9, 4.2], "additional_lines": 0}
+        ]);
+        let bad_manifest = serde_json::to_vec(&val).unwrap();
+        let refs: Vec<_> = w.docs.iter().map(|d| d.raw.as_ref()).collect();
+        let bad_archive = renmr::project::write_archive(&bad_manifest, &refs).unwrap();
+        let err = crate::project::load(&bad_archive).unwrap_err();
+        assert!(err.contains("non-overlapping"), "{err}");
     }
 }
