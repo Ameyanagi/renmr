@@ -53,11 +53,21 @@ fn minor_line_links_without_becoming_an_assignment() {
 fn keyboard_shortcuts_obey_experiment_dimension() {
     let mut w = demo();
     let key = |s: &str| Msg::Shortcut(Key::Character(s.into()), Modifiers::empty());
+    let _ = w.update(key("p"));
+    assert_eq!(w.tool, plot::Tool::Pick);
     let _ = w.update(key("i"));
     assert_eq!(w.tool, plot::Tool::Integrate);
     let _ = w.update(Msg::Switch(2));
+    // Peak picking is 1D-only; 2D stays in Zoom when `p` is pressed.
+    let _ = w.update(key("p"));
+    assert_ne!(w.tool, plot::Tool::Pick);
+    // 2D supports cross-peak volume integration via `i`.
     let _ = w.update(key("i"));
-    assert_ne!(w.tool, plot::Tool::Integrate);
+    assert_eq!(w.tool, plot::Tool::Integrate);
+    assert_eq!(w.sheet, Sheet::Integrals);
+    let _ = w.update(Msg::Escape);
+    assert_eq!(w.tool, plot::Tool::Zoom);
+    let _ = w.update(Msg::Sheet(Sheet::Signals));
     let _ = w.update(Msg::Step(1));
     let p = &w.docs[2].cross[1];
     assert_eq!(

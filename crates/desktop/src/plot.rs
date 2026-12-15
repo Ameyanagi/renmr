@@ -63,6 +63,8 @@ pub enum Action {
     /// Click takes one apex. A drag sets a signed threshold in trace units.
     Pick(f64, f64, Option<f64>),
     Integrate(f64, f64),
+    Integrate2D([f64; 2], [f64; 2]),
+    SelectVolume2D(usize),
     Resize(usize, f64, f64),
     Split(f64),
 }
@@ -71,6 +73,11 @@ pub struct Plot<'a> {
     pub data: &'a Dataset,
     pub true_scale: bool,
     pub overlay: Option<&'a Dataset>,
+    pub f2_trace: Option<&'a Dataset>,
+    pub f1_trace: Option<&'a Dataset>,
+    pub volumes_2d: &'a [crate::work::VolumeBox2D],
+    pub volume_scale: Option<f64>,
+    pub selected_volume_2d: Option<usize>,
     pub fit_offset: u8,
     pub simulation: Option<&'a [f64]>,
     pub component: Option<&'a [f64]>,
@@ -458,6 +465,39 @@ impl canvas::Program<Action> for Plot<'_> {
                 } else if self.tool == Tool::Split && y.is_none() {
                     state.last_click = None;
                     Action::Split(shift.ppm(end.x))
+                } else if self.tool == Tool::Integrate
+                    && let Some(axis) = y
+                {
+                    state.last_click = None;
+                    let f1 = Scale::new(axis, view.y, area.y + area.height, -area.height);
+                    if dx < 4. && dy < 4. {
+                        let xp = shift.ppm(end.x);
+                        let yp = f1.ppm(end.y);
+                        if let Some((idx, _)) = self
+                            .volumes_2d
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, b)| b.contains(xp, yp))
+                        {
+                            Action::SelectVolume2D(idx)
+                        } else if let Some(peak) = self.nearest_cross(shift, f1, end) {
+                            Action::CrossPeak(peak.x_ppm, peak.y_ppm)
+                        } else {
+                            Action::CrossPeak(xp, yp)
+                        }
+                    } else if dx < 4. || dy < 4. {
+                        return Some(canvas::Action::request_redraw().and_capture());
+                    } else {
+                        let x_hi = shift.ppm(start.x.min(end.x));
+                        let x_lo = shift.ppm(start.x.max(end.x));
+                        let y_a = f1.ppm(start.y);
+                        let y_b = f1.ppm(end.y);
+                        Action::Integrate2D(
+                            [x_hi.max(x_lo), x_hi.min(x_lo)],
+                            [y_a.max(y_b), y_a.min(y_b)],
+                        )
+                    }
                 } else if self.tool == Tool::Integrate && y.is_none() {
                     state.last_click = None;
                     let ppm = shift.ppm(end.x);
@@ -743,12 +783,24 @@ impl canvas::Program<Action> for Plot<'_> {
                 }
             }
             if let Some(y) = y {
+                let has_f2 = self
+                    .f2_trace
+                    .is_some_and(|ext| external_trace_covers(ext, x.axis, self.view.x));
+                let has_f1 = self
+                    .f1_trace
+                    .is_some_and(|ext| external_trace_covers(ext, y.axis, self.view.y));
+                let trace_caption = match (has_f2, has_f1) {
+                    (true, true) => "External 1D traces",
+                    (true, false) => "F2 1D trace · F1 max projection",
+                    (false, true) => "F2 max projection · F1 1D trace",
+                    (false, false) => "Absolute max projections",
+                };
                 caption(
                     frame,
-                    area.x + 75.,
+                    area.x + 86.,
                     13.,
-                    "Absolute max projections".into(),
-                    MUTED,
+                    trace_caption.into(),
+                    if has_f2 || has_f1 { INTEGRAL } else { MUTED },
                 );
                 for (py, value) in y.ticks(42.) {
                     let length = if value.is_some() { 6. } else { 3. };
@@ -768,6 +820,7 @@ impl canvas::Program<Action> for Plot<'_> {
                     }
                 }
                 self.contours(frame, x, y);
+                let mut labels: Vec<Rectangle> = self.draw_volumes_2d(frame, x, y, area);
                 let clusters = self.clusters(bounds.size());
                 let visible: usize = clusters.iter().map(|(_, indices)| indices.len()).sum();
                 let picks: Vec<_> = clusters
@@ -794,7 +847,6 @@ impl canvas::Program<Action> for Plot<'_> {
                         MUTED,
                     );
                 }
-                let mut labels: Vec<Rectangle> = vec![];
                 let x_tol = (x.axis.step_ppm() * 2.0).max(1e-4);
                 let y_tol = (y.axis.step_ppm() * 2.0).max(1e-3);
                 // Place selected cluster labels first so manual labels on nearby clusters
@@ -1051,74 +1103,120 @@ impl canvas::Program<Action> for Plot<'_> {
         {
             p.x = p.x.clamp(area.x, right);
             p.y = p.y.clamp(area.y, bottom);
-            let drag_y = y.is_some() && (p.y - start.y).abs() >= 5.;
-            let drag_x =
-                (p.x - start.x).abs() >= if self.tool == Tool::Integrate { 3. } else { 5. };
-            let origin = if self.tool == Tool::Integrate
-                && let Some((_, fixed)) = state.edge
+            if self.tool == Tool::Integrate
+                && let Some(y) = y
             {
-                Point::new(x.at_ppm(fixed).clamp(area.x, right), start.y)
-            } else {
-                start
-            };
-            if drag_x || drag_y {
-                let rect = Rectangle {
-                    x: if drag_x { origin.x.min(p.x) } else { area.x },
-                    y: if drag_y { start.y.min(p.y) } else { area.y },
-                    width: if drag_x {
-                        (origin.x - p.x).abs()
-                    } else {
-                        area.width
-                    },
-                    height: if drag_y {
-                        (start.y - p.y).abs()
-                    } else {
-                        area.height
-                    },
-                };
-                if self.tool == Tool::Pick
-                    && let Some(cutoff) = state.threshold
-                {
-                    let color = if cutoff < 0. { CORAL } else { BLUE };
-                    let left = rect.x;
-                    let right = rect.x + rect.width;
-                    line(&mut overlay, left, start.y, right, start.y, color);
-                    for px in [left, right] {
-                        line(
-                            &mut overlay,
-                            px,
-                            area.y,
-                            px,
-                            bottom,
-                            color.scale_alpha(0.45),
-                        );
-                    }
+                let dx = (p.x - start.x).abs();
+                let dy = (p.y - start.y).abs();
+                if dx >= 4. && dy >= 4. {
+                    let rect = Rectangle {
+                        x: start.x.min(p.x),
+                        y: start.y.min(p.y),
+                        width: dx,
+                        height: dy,
+                    };
+                    overlay.fill_rectangle(rect.position(), rect.size(), INTEGRAL.scale_alpha(0.1));
+                    overlay.stroke_rectangle(
+                        rect.position(),
+                        rect.size(),
+                        Stroke::default().with_color(INTEGRAL),
+                    );
+                    let xa = x.ppm(rect.x);
+                    let xb = x.ppm(rect.x + rect.width);
+                    let ya = y.ppm(rect.y);
+                    let yb = y.ppm(rect.y + rect.height);
+                    let vol = process::integrate_2d(
+                        self.data,
+                        [xa.max(xb), xa.min(xb)],
+                        [ya.max(yb), ya.min(yb)],
+                    )
+                    .map_or(0., |v| v.volume);
                     label(
                         &mut overlay,
                         readout_x,
                         13.,
                         format!(
-                            "Threshold {:+.3}%    {:.4}–{:.4} ppm",
-                            cutoff * self.peak_percent,
-                            x.ppm(left),
-                            x.ppm(right)
+                            "{:.3}–{:.3} × {:.2}–{:.2} ppm    Vol {vol:.3e}",
+                            xa.max(xb),
+                            xa.min(xb),
+                            ya.max(yb),
+                            ya.min(yb)
                         ),
-                        color,
+                        INTEGRAL,
                     );
                     layers.push(overlay.into_geometry());
                     return layers;
                 }
-                let shade = if self.tool == Tool::Integrate && y.is_none() {
-                    INTEGRAL
+            } else {
+                let drag_y = y.is_some() && (p.y - start.y).abs() >= 5.;
+                let drag_x =
+                    (p.x - start.x).abs() >= if self.tool == Tool::Integrate { 3. } else { 5. };
+                let origin = if self.tool == Tool::Integrate
+                    && let Some((_, fixed)) = state.edge
+                {
+                    Point::new(x.at_ppm(fixed).clamp(area.x, right), start.y)
                 } else {
-                    BLUE
+                    start
                 };
-                overlay.fill_rectangle(rect.position(), rect.size(), shade.scale_alpha(0.1));
-                overlay.stroke_rectangle(
-                    rect.position(),
-                    rect.size(),
-                    Stroke::default().with_color(shade),
-                );
+                if drag_x || drag_y {
+                    let rect = Rectangle {
+                        x: if drag_x { origin.x.min(p.x) } else { area.x },
+                        y: if drag_y { start.y.min(p.y) } else { area.y },
+                        width: if drag_x {
+                            (origin.x - p.x).abs()
+                        } else {
+                            area.width
+                        },
+                        height: if drag_y {
+                            (start.y - p.y).abs()
+                        } else {
+                            area.height
+                        },
+                    };
+                    if self.tool == Tool::Pick
+                        && let Some(cutoff) = state.threshold
+                    {
+                        let color = if cutoff < 0. { CORAL } else { BLUE };
+                        let left = rect.x;
+                        let right = rect.x + rect.width;
+                        line(&mut overlay, left, start.y, right, start.y, color);
+                        for px in [left, right] {
+                            line(
+                                &mut overlay,
+                                px,
+                                area.y,
+                                px,
+                                bottom,
+                                color.scale_alpha(0.45),
+                            );
+                        }
+                        label(
+                            &mut overlay,
+                            readout_x,
+                            13.,
+                            format!(
+                                "Threshold {:+.3}%    {:.4}–{:.4} ppm",
+                                cutoff * self.peak_percent,
+                                x.ppm(left),
+                                x.ppm(right)
+                            ),
+                            color,
+                        );
+                        layers.push(overlay.into_geometry());
+                        return layers;
+                    }
+                    let shade = if self.tool == Tool::Integrate {
+                        INTEGRAL
+                    } else {
+                        BLUE
+                    };
+                    overlay.fill_rectangle(rect.position(), rect.size(), shade.scale_alpha(0.1));
+                    overlay.stroke_rectangle(
+                        rect.position(),
+                        rect.size(),
+                        Stroke::default().with_color(shade),
+                    );
+                }
             }
         } else if !area.contains(p) {
             return layers;
@@ -1815,7 +1913,92 @@ impl<'a> Plot<'a> {
         }
         let top = y.origin + y.length;
         let right = x.origin + x.length;
-        for (scale, projection, horizontal) in [(x, direct, true), (y, indirect, false)] {
+        // Draw external 1D marginal trace when attached, falling back to internal max projection.
+        let mut draw_external = |ext: &Dataset, scale: Scale<'_>, horizontal: bool| -> bool {
+            let p_a = scale.ppm(scale.origin);
+            let p_b = scale.ppm(scale.origin + scale.length);
+            let Some((first, last, lo_v, hi_v)) = external_trace_bounds(ext, p_a, p_b) else {
+                return false;
+            };
+            let ext_axis = &ext.axes[0];
+            let span = hi_v - lo_v;
+            let band = 34_f32;
+            let zero_off = (band * (-lo_v / span) as f32).clamp(0., band);
+            let val_off = |v: f64| (band * ((v - lo_v) / span) as f32).clamp(0., band);
+            let span_px = scale.length.abs().max(1.) as usize;
+            let step = ((last - first) / span_px).max(1);
+            let map_pt = |i: usize| {
+                let t = scale.at_ppm(ext_axis.ppm(i));
+                let off = val_off(ext.data[i].re);
+                if horizontal {
+                    Point::new(t.clamp(x.origin, right), top - 7. - off)
+                } else {
+                    Point::new(right + 7. + off, t.clamp(top, y.origin))
+                }
+            };
+            // Subtle baseline rule aligned to zero
+            if horizontal {
+                line(
+                    frame,
+                    x.origin,
+                    top - 7. - zero_off,
+                    right,
+                    top - 7. - zero_off,
+                    GUIDE,
+                );
+            } else {
+                line(
+                    frame,
+                    right + 7. + zero_off,
+                    top,
+                    right + 7. + zero_off,
+                    y.origin,
+                    GUIDE,
+                );
+            }
+            let path = Path::new(|path| {
+                path.move_to(map_pt(first));
+                for i in (first + 1..last).step_by(step) {
+                    let (mut min_i, mut max_i) = (i, i);
+                    let mut min_v = ext.data[i].re;
+                    let mut max_v = min_v;
+                    for j in i + 1..(i + step).min(last) {
+                        let v = ext.data[j].re;
+                        if v < min_v {
+                            min_v = v;
+                            min_i = j;
+                        }
+                        if v > max_v {
+                            max_v = v;
+                            max_i = j;
+                        }
+                    }
+                    path.line_to(map_pt(min_i.min(max_i)));
+                    if min_i != max_i {
+                        path.line_to(map_pt(min_i.max(max_i)));
+                    }
+                }
+                path.line_to(map_pt(last));
+            });
+            frame.stroke(
+                &path,
+                Stroke::default()
+                    .with_color(INK)
+                    .with_width(1.15)
+                    .with_line_join(canvas::LineJoin::Round),
+            );
+            true
+        };
+        let drew_f2 = self.f2_trace.is_some_and(|ext| draw_external(ext, x, true));
+        let drew_f1 = self
+            .f1_trace
+            .is_some_and(|ext| draw_external(ext, y, false));
+        for (scale, projection, horizontal, skip) in
+            [(x, direct, true, drew_f2), (y, indirect, false, drew_f1)]
+        {
+            if skip {
+                continue;
+            }
             let path = Path::new(|path| {
                 for (index, v) in scale.indices().zip(projection) {
                     let t = scale.pixel(index as f64);
@@ -1906,6 +2089,162 @@ impl<'a> Plot<'a> {
             );
         }
     }
+
+    fn draw_volumes_2d(
+        &self,
+        frame: &mut Frame,
+        x: Scale<'_>,
+        y: Scale<'_>,
+        area: Rectangle,
+    ) -> Vec<Rectangle> {
+        let mut occupied = Vec::new();
+        if self.volumes_2d.is_empty() {
+            return occupied;
+        }
+        let right = area.x + area.width;
+        let bottom = area.y + area.height;
+        for (idx, box2d) in self.volumes_2d.iter().enumerate() {
+            let x0 = x.at_ppm(box2d.x_ppm[0].max(box2d.x_ppm[1]));
+            let x1 = x.at_ppm(box2d.x_ppm[0].min(box2d.x_ppm[1]));
+            let ya = y.at_ppm(box2d.y_ppm[0].max(box2d.y_ppm[1]));
+            let yb = y.at_ppm(box2d.y_ppm[0].min(box2d.y_ppm[1]));
+            let l = x0.min(x1).max(area.x);
+            let r = x0.max(x1).min(right);
+            let t = ya.min(yb).max(area.y);
+            let b = ya.max(yb).min(bottom);
+            if r <= l + 1. || b <= t + 1. {
+                continue;
+            }
+            let active = self.selected_volume_2d == Some(idx);
+            let caution = box2d.caution();
+            let color = if caution {
+                PREVIEW
+            } else if box2d.volume < 0. {
+                CORAL
+            } else {
+                INTEGRAL
+            };
+            let rect = Rectangle::new(Point::new(l, t), Size::new(r - l, b - t));
+            frame.fill_rectangle(
+                rect.position(),
+                rect.size(),
+                color.scale_alpha(if active { 0.16 } else { 0.07 }),
+            );
+            frame.stroke_rectangle(
+                rect.position(),
+                rect.size(),
+                Stroke::default()
+                    .with_color(color.scale_alpha(if active { 0.95 } else { 0.72 }))
+                    .with_width(if active { 1.8 } else { 1.15 }),
+            );
+            let text = match self.volume_scale {
+                Some(sc) => {
+                    let s = crate::work::area_number(box2d.volume * sc, 2);
+                    if caution { format!("≈{s}") } else { s }
+                }
+                None => {
+                    if caution {
+                        format!("≈{:.2e}", box2d.volume)
+                    } else {
+                        format!("{:.2e}", box2d.volume)
+                    }
+                }
+            };
+            let w = text.chars().count() as f32 * 6.8 + 8.;
+            let h = 15.;
+            let min_cx = area.x + w * 0.5 + 2.;
+            let max_cx = (right - w * 0.5 - 2.).max(min_cx);
+            let min_cy = area.y + h * 0.5 + 2.;
+            let max_cy = (bottom - h * 0.5 - 2.).max(min_cy);
+            let candidates = [
+                (r + w * 0.5 + 3., t + h * 0.5),
+                (l - w * 0.5 - 3., t + h * 0.5),
+                ((l + r) * 0.5, t - h * 0.5 - 3.),
+                ((l + r) * 0.5, b + h * 0.5 + 3.),
+                (r + w * 0.5 + 3., b - h * 0.5),
+                (l - w * 0.5 - 3., b - h * 0.5),
+            ];
+            let mut chosen = None;
+            for (cand_x, cand_y) in candidates {
+                let cx = cand_x.clamp(min_cx, max_cx);
+                let cy = cand_y.clamp(min_cy, max_cy);
+                let badge = Rectangle::new(Point::new(cx - w * 0.5, cy - h * 0.5), Size::new(w, h));
+                if !occupied.iter().any(|o| o.intersects(&badge)) {
+                    chosen = Some((cx, cy, badge));
+                    break;
+                }
+            }
+            let (cx, cy, badge) = chosen.unwrap_or_else(|| {
+                let cx = (r + w * 0.5 + 3.).clamp(min_cx, max_cx);
+                let cy = (t + h * 0.5).clamp(min_cy, max_cy);
+                (
+                    cx,
+                    cy,
+                    Rectangle::new(Point::new(cx - w * 0.5, cy - h * 0.5), Size::new(w, h)),
+                )
+            });
+            frame.fill_rectangle(
+                badge.position(),
+                badge.size(),
+                Color::WHITE.scale_alpha(0.92),
+            );
+            label(frame, cx, cy, text, color);
+            occupied.push(badge);
+        }
+        occupied
+    }
+}
+
+/// Resolve the sample window and signed vertical span of an external 1D trace overlapping `[p_a, p_b]`.
+/// Returns `None` if the external 1D sweep has fewer than two overlapping samples or zero signal span.
+pub(crate) fn external_trace_bounds(
+    ext: &Dataset,
+    p_a: f64,
+    p_b: f64,
+) -> Option<(usize, usize, f64, f64)> {
+    let ext_axis = ext.axes.first()?;
+    if ext.data.len() < ext_axis.points || ext_axis.points < 2 {
+        return None;
+    }
+    let step = ext_axis.step_ppm();
+    if !step.is_finite() || step <= 0. {
+        return None;
+    }
+    let hi_ppm = p_a.max(p_b);
+    let lo_ppm = p_a.min(p_b);
+    let max_i = ext_axis.points - 1;
+    let ext_hi = ext_axis.ppm(0);
+    let ext_lo = ext_axis.ppm(max_i);
+    if lo_ppm > ext_hi || hi_ppm < ext_lo {
+        return None;
+    }
+    let s0 = ((ext_hi - hi_ppm) / step).floor().clamp(0., max_i as f64) as usize;
+    let s1 = ((ext_hi - lo_ppm) / step).ceil().clamp(0., max_i as f64) as usize;
+    let (first, last) = (s0.min(s1), s0.max(s1));
+    if first >= last {
+        return None;
+    }
+    let (mut lo_v, mut hi_v) = (0_f64, 0_f64);
+    for sample in &ext.data[first..=last] {
+        let v = sample.re;
+        if v.is_finite() {
+            lo_v = lo_v.min(v);
+            hi_v = hi_v.max(v);
+        }
+    }
+    (hi_v > lo_v).then_some((first, last, lo_v, hi_v))
+}
+
+/// Whether `ext` has drawable signal overlapping the visible normalized range `[a, b]` of `axis`.
+pub(crate) fn external_trace_covers(ext: &Dataset, axis: &Axis, range: [f64; 2]) -> bool {
+    if axis.points < 2 {
+        return false;
+    }
+    let span = (axis.points - 1) as f64;
+    let step = axis.step_ppm();
+    let p_a = axis.ppm(0) - range[0] * span * step;
+    let p_b = axis.ppm(0) - range[1] * span * step;
+    external_trace_bounds(ext, p_a, p_b).is_some()
 }
 
 #[cfg(test)]
@@ -1997,6 +2336,11 @@ mod tests {
             data,
             true_scale: false,
             overlay: None,
+            f2_trace: None,
+            f1_trace: None,
+            volumes_2d: &[],
+            volume_scale: None,
+            selected_volume_2d: None,
             groups: &[],
             signal_tags: vec![],
             assignments: vec![],

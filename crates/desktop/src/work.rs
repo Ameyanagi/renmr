@@ -101,6 +101,89 @@ pub struct ManualAssignment {
     pub atom_id: u64,
 }
 
+/// Source for a 2D spectrum's F2 (top) or F1 (right) marginal trace.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum TraceSource {
+    /// Automatically attach the best matching linked/same-sample 1D spectrum by nucleus,
+    /// falling back to the internal absolute max projection.
+    #[default]
+    Auto,
+    /// Always display the internal absolute max projection of the visible 2D plane.
+    Projection,
+    /// Attach a specific open 1D document by name and zero-based occurrence index
+    /// (disambiguating duplicate document names such as Bruker `"1"` or `"Difference"`).
+    External {
+        #[serde(alias = "doc")]
+        name: String,
+        #[serde(default)]
+        occurrence: usize,
+    },
+}
+
+pub const MAX_VOLUMES_2D: usize = 512;
+
+/// User-defined rectangular 2D cross-peak volume integration box.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct VolumeBox2D {
+    /// Direct-axis (F2) interval `[hi_ppm, lo_ppm]`.
+    pub x_ppm: [f64; 2],
+    /// Indirect-axis (F1) interval `[hi_ppm, lo_ppm]`.
+    pub y_ppm: [f64; 2],
+    /// Signed 2D bilinear volume in intensity × ppm².
+    pub volume: f64,
+    /// True when perimeter intensity indicates baseline offset or edge cut.
+    #[serde(default)]
+    pub border_sensitive: bool,
+    /// True when positive and negative lobes inside the box cancel appreciably.
+    #[serde(default)]
+    pub mixed_sign: bool,
+}
+
+impl VolumeBox2D {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        let (x_lo, x_hi) = (
+            self.x_ppm[0].min(self.x_ppm[1]),
+            self.x_ppm[0].max(self.x_ppm[1]),
+        );
+        let (y_lo, y_hi) = (
+            self.y_ppm[0].min(self.y_ppm[1]),
+            self.y_ppm[0].max(self.y_ppm[1]),
+        );
+        (x_lo..=x_hi).contains(&x) && (y_lo..=y_hi).contains(&y)
+    }
+
+    pub fn overlaps(&self, x: [f64; 2], y: [f64; 2]) -> bool {
+        let (ax_lo, ax_hi) = (
+            self.x_ppm[0].min(self.x_ppm[1]),
+            self.x_ppm[0].max(self.x_ppm[1]),
+        );
+        let (ay_lo, ay_hi) = (
+            self.y_ppm[0].min(self.y_ppm[1]),
+            self.y_ppm[0].max(self.y_ppm[1]),
+        );
+        let (bx_lo, bx_hi) = (x[0].min(x[1]), x[0].max(x[1]));
+        let (by_lo, by_hi) = (y[0].min(y[1]), y[0].max(y[1]));
+        ax_lo < bx_hi && bx_lo < ax_hi && ay_lo < by_hi && by_lo < ay_hi
+    }
+
+    pub fn caution(&self) -> bool {
+        self.border_sensitive || self.mixed_sign
+    }
+
+    pub fn center(&self) -> (f64, f64) {
+        (
+            0.5 * (self.x_ppm[0] + self.x_ppm[1]),
+            0.5 * (self.y_ppm[0] + self.y_ppm[1]),
+        )
+    }
+}
+
+fn sample_folder(name: &str) -> &str {
+    let path = name.rsplit_once("/pdata/").map_or(name, |(a, _)| a);
+    path.rsplit_once('/').map_or("", |(a, _)| a)
+}
+
 /// Evidence on the original axis. Retain it when the user applies this
 /// exact offset so the study can distinguish a choice from a live suggestion.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -210,6 +293,11 @@ pub struct Document {
     pub(crate) signal_tags: Vec<(f64, SignalTag)>,
     pub(crate) multiplet_overrides: Vec<MultipletOverride>,
     pub(crate) manual_assignments: Vec<ManualAssignment>,
+    pub(crate) f2_trace: TraceSource,
+    pub(crate) f1_trace: TraceSource,
+    pub volumes_2d: Vec<VolumeBox2D>,
+    pub volume_reference: Option<usize>,
+    pub volume_units: usize,
 }
 impl Document {
     fn defaults(raw: &Dataset) -> Options {
@@ -286,6 +374,11 @@ impl Document {
             signal_tags: Vec::new(),
             multiplet_overrides: Vec::new(),
             manual_assignments: Vec::new(),
+            f2_trace: TraceSource::Auto,
+            f1_trace: TraceSource::Auto,
+            volumes_2d: Vec::new(),
+            volume_reference: None,
+            volume_units: 1,
         };
         doc.regroup();
         doc.repick();
@@ -745,6 +838,211 @@ impl Document {
                 .collect::<Vec<_>>()
                 .join(", ")
         })
+    }
+
+    /// Reference scaling factor that converts raw 2D volumes to relative units.
+    pub fn volume_scale(&self) -> Option<f64> {
+        let idx = self
+            .volume_reference
+            .filter(|&i| i < self.volumes_2d.len() && self.volumes_2d[i].volume.abs() > 0.)
+            .or_else(|| {
+                self.volumes_2d
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.volume.abs() > 0.)
+                    .max_by(|a, b| a.1.volume.abs().total_cmp(&b.1.volume.abs()))
+                    .map(|(i, _)| i)
+            })?;
+        let base = self.volumes_2d[idx].volume.abs();
+        (base > 0.).then_some(self.volume_units.max(1) as f64 / base)
+    }
+
+    pub fn add_volume_2d(&mut self, x_ppm: [f64; 2], y_ppm: [f64; 2]) -> Option<usize> {
+        if self.spectrum.axes.len() != 2 || self.volumes_2d.len() >= MAX_VOLUMES_2D {
+            return None;
+        }
+        let x = [x_ppm[0].max(x_ppm[1]), x_ppm[0].min(x_ppm[1])];
+        let y = [y_ppm[0].max(y_ppm[1]), y_ppm[0].min(y_ppm[1])];
+        let res = process::integrate_2d(&self.spectrum, x, y)?;
+        self.volumes_2d.push(VolumeBox2D {
+            x_ppm: x,
+            y_ppm: y,
+            volume: res.volume,
+            border_sensitive: res.border_sensitive,
+            mixed_sign: res.mixed_sign,
+        });
+        let idx = self.volumes_2d.len() - 1;
+        if self.volume_reference.is_none() && res.volume.abs() > 0. {
+            self.volume_reference = Some(idx);
+        }
+        Some(idx)
+    }
+
+    pub fn remove_volume_2d(&mut self, index: usize) -> bool {
+        if index >= self.volumes_2d.len() {
+            return false;
+        }
+        self.volumes_2d.remove(index);
+        self.volume_reference = match self.volume_reference {
+            Some(r) if r == index => None,
+            Some(r) if r > index => Some(r - 1),
+            other => other,
+        };
+        true
+    }
+
+    /// Compute non-overlapping candidate volume boxes around primary picked 2D cross-peaks
+    /// without mutating `self` (so callers can checkpoint only when boxes will be added).
+    pub fn plan_auto_volumes_2d(&self) -> Vec<([f64; 2], [f64; 2])> {
+        if self.spectrum.axes.len() != 2 || self.volumes_2d.len() >= MAX_VOLUMES_2D {
+            return Vec::new();
+        }
+        let primary = &self.cross[..self.secondary_start.min(self.cross.len())];
+        if primary.is_empty() {
+            return Vec::new();
+        }
+        let default_hx = if self.spectrum.axes[0].nucleus == "1H" {
+            (self.spectrum.axes[0].step_ppm() * 3.0).max(0.12)
+        } else {
+            (self.spectrum.axes[0].step_ppm() * 6.0).max(0.4)
+        };
+        let default_hy = if self.spectrum.axes[1].nucleus == "1H" {
+            (self.spectrum.axes[1].step_ppm() * 3.0).max(0.12)
+        } else {
+            (self.spectrum.axes[1].step_ppm() * 6.0).max(1.5)
+        };
+        let min_hx = self.spectrum.axes[0].step_ppm();
+        let min_hy = self.spectrum.axes[1].step_ppm();
+
+        let active_peaks: Vec<_> = primary
+            .iter()
+            .filter(|p| !self.volumes_2d.iter().any(|b| b.contains(p.x_ppm, p.y_ppm)))
+            .collect();
+        if active_peaks.is_empty() {
+            return Vec::new();
+        }
+
+        let mut half = vec![(default_hx, default_hy); active_peaks.len()];
+        // Symmetrically split every potentially overlapping peak pair along one shared axis.
+        for i in 0..active_peaks.len() {
+            for j in (i + 1)..active_peaks.len() {
+                let dx = (active_peaks[i].x_ppm - active_peaks[j].x_ppm).abs();
+                let dy = (active_peaks[i].y_ppm - active_peaks[j].y_ppm).abs();
+                let sum_x = half[i].0 + half[j].0;
+                let sum_y = half[i].1 + half[j].1;
+                if dx < sum_x && dy < sum_y {
+                    if dx / default_hx.max(1e-9) >= dy / default_hy.max(1e-9) {
+                        let limit = (dx * 0.48).max(0.0);
+                        half[i].0 = half[i].0.min(limit);
+                        half[j].0 = half[j].0.min(limit);
+                    } else {
+                        let limit = (dy * 0.48).max(0.0);
+                        half[i].1 = half[i].1.min(limit);
+                        half[j].1 = half[j].1.min(limit);
+                    }
+                }
+            }
+        }
+        // Shrink against existing user boxes as well.
+        for (i, peak) in active_peaks.iter().enumerate() {
+            for existing in &self.volumes_2d {
+                let (ex_lo, ex_hi) = (
+                    existing.x_ppm[0].min(existing.x_ppm[1]),
+                    existing.x_ppm[0].max(existing.x_ppm[1]),
+                );
+                let (ey_lo, ey_hi) = (
+                    existing.y_ppm[0].min(existing.y_ppm[1]),
+                    existing.y_ppm[0].max(existing.y_ppm[1]),
+                );
+                let gx = if peak.x_ppm < ex_lo {
+                    ex_lo - peak.x_ppm
+                } else if peak.x_ppm > ex_hi {
+                    peak.x_ppm - ex_hi
+                } else {
+                    0.0
+                };
+                let gy = if peak.y_ppm < ey_lo {
+                    ey_lo - peak.y_ppm
+                } else if peak.y_ppm > ey_hi {
+                    peak.y_ppm - ey_hi
+                } else {
+                    0.0
+                };
+                if gx < half[i].0 && gy < half[i].1 {
+                    if gx / default_hx.max(1e-9) >= gy / default_hy.max(1e-9) {
+                        half[i].0 = half[i].0.min(gx * 0.96);
+                    } else {
+                        half[i].1 = half[i].1.min(gy * 0.96);
+                    }
+                }
+            }
+        }
+
+        let remaining_cap = MAX_VOLUMES_2D.saturating_sub(self.volumes_2d.len());
+        let mut planned: Vec<([f64; 2], [f64; 2])> = Vec::new();
+        for (peak, &(hx, hy)) in active_peaks.iter().zip(&half) {
+            if planned.len() >= remaining_cap {
+                break;
+            }
+            if hx < min_hx || hy < min_hy {
+                continue;
+            }
+            let x = [peak.x_ppm + hx, peak.x_ppm - hx];
+            let y = [peak.y_ppm + hy, peak.y_ppm - hy];
+            if self.volumes_2d.iter().any(|b| b.overlaps(x, y))
+                || planned
+                    .iter()
+                    .any(|&(px, py)| px[1] < x[0] && x[1] < px[0] && py[1] < y[0] && y[1] < py[0])
+            {
+                continue;
+            }
+            if process::integrate_2d(&self.spectrum, x, y).is_some() {
+                planned.push((x, y));
+            }
+        }
+        planned
+    }
+
+    pub fn auto_volumes_2d(&mut self) -> usize {
+        let planned = self.plan_auto_volumes_2d();
+        let mut added = 0;
+        for (x, y) in planned {
+            if self.add_volume_2d(x, y).is_some() {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Re-integrate all 2D volume boxes after reprocessing/referencing; returns how many
+    /// boxes fell outside the updated plane and were dropped.
+    pub fn recompute_volumes_2d(&mut self, x_offset: f64, y_offset: f64) -> usize {
+        if self.spectrum.axes.len() != 2 {
+            let dropped = self.volumes_2d.len();
+            self.volumes_2d.clear();
+            self.volume_reference = None;
+            return dropped;
+        }
+        let prior = self.volumes_2d.len();
+        let mut kept = Vec::with_capacity(prior);
+        let mut next_ref = None;
+        for (idx, mut box2d) in std::mem::take(&mut self.volumes_2d).into_iter().enumerate() {
+            box2d.x_ppm = [box2d.x_ppm[0] + x_offset, box2d.x_ppm[1] + x_offset];
+            box2d.y_ppm = [box2d.y_ppm[0] + y_offset, box2d.y_ppm[1] + y_offset];
+            if let Some(res) = process::integrate_2d(&self.spectrum, box2d.x_ppm, box2d.y_ppm) {
+                box2d.volume = res.volume;
+                box2d.border_sensitive = res.border_sensitive;
+                box2d.mixed_sign = res.mixed_sign;
+                if self.volume_reference == Some(idx) {
+                    next_ref = Some(kept.len());
+                }
+                kept.push(box2d);
+            }
+        }
+        let dropped = prior.saturating_sub(kept.len());
+        self.volumes_2d = kept;
+        self.volume_reference = next_ref;
+        dropped
     }
     pub fn tagged_intervals(&self) -> Vec<([f64; 2], &'static str)> {
         let tol = self.annotation_tol();
@@ -1576,6 +1874,13 @@ pub enum Msg {
     SaveFigure,
     CopyFigureSvg,
     CopiedFigureSvg(Result<()>),
+    CycleTrace2D(usize),
+    SelectVolume2D(usize),
+    RemoveVolume2D(usize),
+    VolumeReference2D(usize),
+    VolumeUnits2D(usize),
+    AutoVolumes2D,
+    ClearVolumes2D,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Tab {
@@ -1622,6 +1927,8 @@ struct SiteTrace {
 struct FigurePreviewCache {
     fingerprint: u64,
     spectrum: std::sync::Weak<Dataset>,
+    f2_trace: Option<std::sync::Weak<Dataset>>,
+    f1_trace: Option<std::sync::Weak<Dataset>>,
     analysis: Option<std::sync::Weak<Analysis>>,
     handle: iced::widget::svg::Handle,
     summary: crate::figure::FigureSummary,
@@ -1666,6 +1973,7 @@ pub struct Workspace {
     pub tab: Tab,
     pub selected: Option<f64>,
     pub indirect_selected: Option<f64>,
+    pub selected_volume_2d: Option<usize>,
     pub(crate) j_draft: Option<(f64, String)>,
     pub(crate) edit_multiplet: bool,
     pub assign_mode: bool,
@@ -2570,6 +2878,7 @@ impl Workspace {
         self.params = self.processing_fields(d);
         self.atom = None;
         self.hover = None;
+        self.selected_volume_2d = None;
         self.hover_atom = None;
         self.selected = self
             .docs
@@ -2651,12 +2960,16 @@ impl Workspace {
         use iced::widget::operation::{AbsoluteOffset, scroll_to};
         let d = &self.docs[self.active];
         let row = if d.spectrum.axes.len() == 2 {
-            d.cross
-                .iter()
-                .position(|p| {
-                    Some(p.x_ppm) == self.selected && Some(p.y_ppm) == self.indirect_selected
-                })
-                .map(|i| i + usize::from(i >= d.secondary_start))
+            if self.sheet == Sheet::Integrals {
+                self.selected_volume_2d.filter(|&i| i < d.volumes_2d.len())
+            } else {
+                d.cross
+                    .iter()
+                    .position(|p| {
+                        Some(p.x_ppm) == self.selected && Some(p.y_ppm) == self.indirect_selected
+                    })
+                    .map(|i| i + usize::from(i >= d.secondary_start))
+            }
         } else {
             match self.sheet {
                 Sheet::Signals if !d.groups.is_empty() => self
@@ -2752,18 +3065,30 @@ impl Workspace {
                     },
                     Key::Named(Named::Enter) if mods.command() => Msg::Fit,
                     Key::Named(Named::Delete | Named::Backspace) if !mods.command() => {
-                        let Some(ppm) = self.selected else {
-                            return Task::none();
-                        };
-                        match self.tool {
-                            Tool::Pick => Msg::DeletePeak(ppm),
-                            Tool::Integrate | Tool::Split => {
-                                let Some(i) = self.docs[self.active].region_at(ppm) else {
-                                    return Task::none();
-                                };
-                                Msg::RemoveRegion(i)
+                        let d = &self.docs[self.active];
+                        if d.spectrum.axes.len() == 2 {
+                            if (self.tool == Tool::Integrate || self.sheet == Sheet::Integrals)
+                                && let Some(i) = self.selected_volume_2d
+                                && i < d.volumes_2d.len()
+                            {
+                                Msg::RemoveVolume2D(i)
+                            } else {
+                                return Task::none();
                             }
-                            _ => return Task::none(),
+                        } else {
+                            let Some(ppm) = self.selected else {
+                                return Task::none();
+                            };
+                            match self.tool {
+                                Tool::Pick => Msg::DeletePeak(ppm),
+                                Tool::Integrate | Tool::Split => {
+                                    let Some(i) = d.region_at(ppm) else {
+                                        return Task::none();
+                                    };
+                                    Msg::RemoveRegion(i)
+                                }
+                                _ => return Task::none(),
+                            }
                         }
                     }
                     Key::Named(Named::ArrowDown) => Msg::Step(1),
@@ -2816,6 +3141,26 @@ impl Workspace {
             Msg::Collapse => self.sheet_hidden = !self.sheet_hidden,
             Msg::Sheet(sheet) => {
                 if self.docs[self.active].spectrum.axes.len() == 2 {
+                    match sheet {
+                        Sheet::Signals => {
+                            if self.tool == Tool::Integrate {
+                                self.tool = Tool::Zoom;
+                            }
+                            self.selected_volume_2d = None;
+                            self.sheet = Sheet::Signals;
+                            self.sheet_hidden = false;
+                            self.cache.clear();
+                        }
+                        Sheet::Integrals => {
+                            if self.tool == Tool::Integrate {
+                                self.sheet = Sheet::Integrals;
+                                self.sheet_hidden = false;
+                                return Task::none();
+                            }
+                            return self.update(Msg::Integration);
+                        }
+                        _ => {}
+                    }
                     return Task::none();
                 }
                 let d = &self.docs[self.active];
@@ -2923,6 +3268,19 @@ impl Workspace {
             }
             Msg::Step(delta) => {
                 let d = &self.docs[self.active];
+                if d.spectrum.axes.len() == 2 && self.sheet == Sheet::Integrals {
+                    if !d.volumes_2d.is_empty() {
+                        let i = self
+                            .selected_volume_2d
+                            .filter(|&k| k < d.volumes_2d.len())
+                            .map_or(0, |k| {
+                                (k as i32 + delta).rem_euclid(d.volumes_2d.len() as i32) as usize
+                            });
+                        let _ = self.update(Msg::SelectVolume2D(i));
+                        return self.reveal_row();
+                    }
+                    return Task::none();
+                }
                 if !d.cross.is_empty() {
                     let i = d
                         .cross
@@ -3497,6 +3855,7 @@ impl Workspace {
                     plot::Action::CrossPeak(x, y) => {
                         self.selected = Some(x);
                         self.indirect_selected = Some(y);
+                        self.selected_volume_2d = None;
                         self.atom = self.linked_site(&self.docs[self.active], x, Some(y));
                     }
                     plot::Action::Phase(i, value) => {
@@ -3515,6 +3874,48 @@ impl Workspace {
                         } else {
                             self.linked_site(&self.docs[self.active], p, None)
                         };
+                    }
+                    plot::Action::Integrate2D(x_ppm, y_ppm) => {
+                        let d = &self.docs[self.active];
+                        if d.volumes_2d.len() >= MAX_VOLUMES_2D {
+                            self.status =
+                                format!("Volume box limit reached ({MAX_VOLUMES_2D} boxes).");
+                            return Task::none();
+                        }
+                        if process::integrate_2d(&d.spectrum, x_ppm, y_ppm).is_none() {
+                            self.status = "Drag a larger box inside the 2D plane.".into();
+                            return Task::none();
+                        }
+                        self.checkpoint("2D volume integration");
+                        if let Some(idx) = self.docs[self.active].add_volume_2d(x_ppm, y_ppm) {
+                            let box2d = &self.docs[self.active].volumes_2d[idx];
+                            let (cx, cy) = box2d.center();
+                            self.selected = Some(cx);
+                            self.indirect_selected = Some(cy);
+                            self.selected_volume_2d = Some(idx);
+                            self.sheet = Sheet::Integrals;
+                            self.sheet_hidden = false;
+                            self.status = if box2d.mixed_sign {
+                                "Added 2D volume box · mixed positive/negative signals inside box"
+                                    .into()
+                            } else if box2d.border_sensitive {
+                                "Added 2D volume box · perimeter offset detected (check bounds)"
+                                    .into()
+                            } else {
+                                format!(
+                                    "Added 2D volume box ({} total)",
+                                    self.docs[self.active].volumes_2d.len()
+                                )
+                            };
+                        }
+                    }
+                    plot::Action::SelectVolume2D(idx) => {
+                        if let Some(box2d) = self.docs[self.active].volumes_2d.get(idx) {
+                            let (cx, cy) = box2d.center();
+                            self.selected = Some(cx);
+                            self.indirect_selected = Some(cy);
+                            self.selected_volume_2d = Some(idx);
+                        }
                     }
                     plot::Action::Integrate(..)
                     | plot::Action::Resize(..)
@@ -4759,6 +5160,11 @@ impl Workspace {
                         d.signal_tags = old.signal_tags.clone();
                         d.multiplet_overrides = old.multiplet_overrides.clone();
                         d.manual_assignments = old.manual_assignments.clone();
+                        d.f2_trace = old.f2_trace.clone();
+                        d.f1_trace = old.f1_trace.clone();
+                        d.volumes_2d = old.volumes_2d.clone();
+                        d.volume_reference = old.volume_reference;
+                        d.volume_units = old.volume_units;
                         let indirect_offset = if d.spectrum.axes.len() == 2
                             && old.spectrum.axes.len() == 2
                         {
@@ -4766,12 +5172,20 @@ impl Workspace {
                         } else {
                             None
                         };
+                        let dropped_volumes = indirect_offset
+                            .map_or(0, |y_off| d.recompute_volumes_2d(offset, y_off));
                         let mut annotation_notes = d.reanchor_annotations(
                             offset,
                             indirect_offset,
                             &old.groups,
                             &old.peaks,
                         );
+                        if dropped_volumes > 0 {
+                            annotation_notes.push(format!(
+                                "{dropped_volumes} 2D volume box{} outside sweep dropped",
+                                if dropped_volumes == 1 { "" } else { "es" }
+                            ));
+                        }
                         if old.adjusted_signals {
                             annotation_notes.push("manual grouping reset".to_owned());
                         }
@@ -5142,8 +5556,227 @@ impl Workspace {
                     return Task::perform(platform::save(name, bytes), Msg::Saved);
                 }
             }
+            Msg::CycleTrace2D(dim) => {
+                if self
+                    .docs
+                    .get(self.active)
+                    .is_none_or(|d| d.spectrum.axes.len() != 2 || dim > 1)
+                {
+                    return Task::none();
+                }
+                let next_source = self.next_2d_trace_source(self.active, dim);
+                let d = &mut self.docs[self.active];
+                if dim == 0 {
+                    d.f2_trace = next_source;
+                } else {
+                    d.f1_trace = next_source;
+                }
+                let axis_label = ["F2", "F1"][dim];
+                let resolved_name = self
+                    .resolved_2d_trace(&self.docs[self.active], dim)
+                    .map(|(idx, _)| self.docs[idx].name.clone());
+                self.status = match resolved_name {
+                    Some(name) => format!("{axis_label} marginal trace set to 1D {name}"),
+                    None => format!("{axis_label} marginal trace set to internal max projection"),
+                };
+                self.cache.clear();
+            }
+            Msg::SelectVolume2D(idx) => {
+                if let Some(box2d) = self.docs[self.active].volumes_2d.get(idx) {
+                    let (cx, cy) = box2d.center();
+                    self.selected = Some(cx);
+                    self.indirect_selected = Some(cy);
+                    self.selected_volume_2d = Some(idx);
+                    self.cache.clear();
+                }
+            }
+            Msg::RemoveVolume2D(idx) => {
+                if idx < self.docs[self.active].volumes_2d.len() {
+                    self.checkpoint("remove 2D volume");
+                    self.docs[self.active].remove_volume_2d(idx);
+                    self.selected_volume_2d = match self.selected_volume_2d {
+                        Some(s) if s == idx => None,
+                        Some(s) if s > idx => Some(s - 1),
+                        other => other,
+                    };
+                    self.status = "Removed 2D volume box.".into();
+                    self.cache.clear();
+                }
+            }
+            Msg::VolumeReference2D(idx) => {
+                let d = &mut self.docs[self.active];
+                if idx < d.volumes_2d.len() && d.volumes_2d[idx].volume.abs() > 0. {
+                    self.checkpoint("2D volume reference");
+                    let d = &mut self.docs[self.active];
+                    d.volume_reference = if d.volume_reference == Some(idx) {
+                        None
+                    } else {
+                        Some(idx)
+                    };
+                    self.cache.clear();
+                }
+            }
+            Msg::VolumeUnits2D(units) => {
+                let units = units.clamp(1, 99);
+                if self.docs[self.active].volume_units != units {
+                    self.checkpoint("2D volume units");
+                    self.docs[self.active].volume_units = units;
+                    self.cache.clear();
+                }
+            }
+            Msg::AutoVolumes2D => {
+                if self.docs[self.active].spectrum.axes.len() == 2 {
+                    if self.docs[self.active].cross.is_empty() {
+                        self.status = "No picked cross-peaks to box.".into();
+                        return Task::none();
+                    }
+                    let planned = self.docs[self.active].plan_auto_volumes_2d();
+                    if planned.is_empty() {
+                        self.status =
+                            "All primary cross-peaks already have non-overlapping volume boxes."
+                                .into();
+                        return Task::none();
+                    }
+                    self.checkpoint("auto-box 2D volumes");
+                    let added = self.docs[self.active].auto_volumes_2d();
+                    self.sheet = Sheet::Integrals;
+                    self.sheet_hidden = false;
+                    self.status = format!(
+                        "Added {added} 2D volume box{}",
+                        if added == 1 { "" } else { "es" }
+                    );
+                    self.cache.clear();
+                }
+            }
+            Msg::ClearVolumes2D => {
+                if !self.docs[self.active].volumes_2d.is_empty() {
+                    self.checkpoint("clear 2D volumes");
+                    let d = &mut self.docs[self.active];
+                    d.volumes_2d.clear();
+                    d.volume_reference = None;
+                    self.selected_volume_2d = None;
+                    self.status = "Cleared 2D volume boxes.".into();
+                    self.cache.clear();
+                }
+            }
         }
         Task::none()
+    }
+
+    /// Open 1D spectra matching the requested nucleus (`1H`, `13C`, etc.),
+    /// ordered with linked spectra first and standard 1D before DEPT/difference.
+    pub(crate) fn external_trace_candidates(&self, nucleus: &str) -> Vec<(usize, &Document)> {
+        let mut out: Vec<(usize, &Document)> = self
+            .docs
+            .iter()
+            .enumerate()
+            .filter(|(_, doc)| {
+                doc.spectrum.axes.len() == 1
+                    && doc.spectrum.axes[0].nucleus.eq_ignore_ascii_case(nucleus)
+            })
+            .collect();
+        out.sort_by_key(|&(i, doc)| {
+            let linked = self.is_linked(doc);
+            let regular =
+                doc.difference.is_none() && !renmr::process::phase_sensitive(&doc.spectrum);
+            (
+                !linked,
+                !regular,
+                std::cmp::Reverse(doc.spectrum.axes[0].points),
+                i,
+            )
+        });
+        out
+    }
+
+    /// Unique `(name, occurrence)` key for an open 1D document among same-nucleus 1D docs.
+    fn external_trace_key(&self, doc_idx: usize, nucleus: &str) -> (String, usize) {
+        let name = self.docs[doc_idx].name.clone();
+        let occ = self.docs[..doc_idx]
+            .iter()
+            .filter(|d| {
+                d.spectrum.axes.len() == 1
+                    && d.spectrum.axes[0].nucleus.eq_ignore_ascii_case(nucleus)
+                    && d.name == name
+            })
+            .count();
+        (name, occ)
+    }
+
+    /// Resolve the active external 1D spectrum for dimension `dim` (`0` = F2, `1` = F1) of `doc`.
+    pub(crate) fn resolved_2d_trace<'a>(
+        &'a self,
+        doc: &Document,
+        dim: usize,
+    ) -> Option<(usize, &'a Arc<Dataset>)> {
+        let axis = doc.spectrum.axes.get(dim)?;
+        let source = if dim == 0 {
+            &doc.f2_trace
+        } else {
+            &doc.f1_trace
+        };
+        match source {
+            TraceSource::Projection => None,
+            TraceSource::External { name, occurrence } => self
+                .docs
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| {
+                    d.spectrum.axes.len() == 1
+                        && d.spectrum.axes[0]
+                            .nucleus
+                            .eq_ignore_ascii_case(&axis.nucleus)
+                        && d.name == *name
+                })
+                .nth(*occurrence)
+                .map(|(i, d)| (i, &d.spectrum)),
+            TraceSource::Auto => {
+                let doc_linked = self.is_linked(doc);
+                let doc_folder = sample_folder(&doc.name);
+                self.external_trace_candidates(&axis.nucleus)
+                    .into_iter()
+                    .find(|(_, d)| {
+                        (doc_linked && self.is_linked(d))
+                            || (!doc_folder.is_empty() && sample_folder(&d.name) == doc_folder)
+                    })
+                    .map(|(i, d)| (i, &d.spectrum))
+            }
+        }
+    }
+
+    fn next_2d_trace_source(&self, doc_idx: usize, dim: usize) -> TraceSource {
+        let doc = &self.docs[doc_idx];
+        let Some(axis) = doc.spectrum.axes.get(dim) else {
+            return TraceSource::Projection;
+        };
+        let candidates = self.external_trace_candidates(&axis.nucleus);
+        if candidates.is_empty() {
+            return TraceSource::Projection;
+        }
+        let make_ext = |idx: usize| {
+            let (name, occurrence) = self.external_trace_key(idx, &axis.nucleus);
+            TraceSource::External { name, occurrence }
+        };
+        let current = if dim == 0 {
+            &doc.f2_trace
+        } else {
+            &doc.f1_trace
+        };
+        match current {
+            TraceSource::Projection => make_ext(candidates[0].0),
+            TraceSource::Auto | TraceSource::External { .. } => {
+                if let Some((shown_idx, _)) = self.resolved_2d_trace(doc, dim) {
+                    if let Some(pos) = candidates.iter().position(|&(i, _)| i == shown_idx)
+                        && pos + 1 < candidates.len()
+                    {
+                        return make_ext(candidates[pos + 1].0);
+                    }
+                    TraceSource::Projection
+                } else {
+                    make_ext(candidates[0].0)
+                }
+            }
+        }
     }
 
     fn sync_figure_dim_drafts(&mut self) {
@@ -5249,6 +5882,19 @@ impl Workspace {
             cp.y_ppm.to_bits().hash(&mut h);
             cp.height.to_bits().hash(&mut h);
         }
+        d.f2_trace.hash(&mut h);
+        d.f1_trace.hash(&mut h);
+        for b in &d.volumes_2d {
+            b.x_ppm[0].to_bits().hash(&mut h);
+            b.x_ppm[1].to_bits().hash(&mut h);
+            b.y_ppm[0].to_bits().hash(&mut h);
+            b.y_ppm[1].to_bits().hash(&mut h);
+            b.volume.to_bits().hash(&mut h);
+            b.border_sensitive.hash(&mut h);
+            b.mixed_sign.hash(&mut h);
+        }
+        d.volume_reference.hash(&mut h);
+        d.volume_units.hash(&mut h);
         for (ppm, tag) in &d.signal_tags {
             ppm.to_bits().hash(&mut h);
             tag.label().hash(&mut h);
@@ -5284,6 +5930,18 @@ impl Workspace {
     ) -> Option<(iced::widget::svg::Handle, crate::figure::FigureSummary)> {
         let d = self.docs.get(self.active)?;
         let fp = self.figure_fingerprint()?;
+        let cur_f2 = (d.spectrum.axes.len() == 2)
+            .then(|| self.resolved_2d_trace(d, 0).map(|(_, ds)| ds))
+            .flatten();
+        let cur_f1 = (d.spectrum.axes.len() == 2)
+            .then(|| self.resolved_2d_trace(d, 1).map(|(_, ds)| ds))
+            .flatten();
+        let same_weak =
+            |w: &Option<std::sync::Weak<Dataset>>, cur: Option<&Arc<Dataset>>| match (w, cur) {
+                (None, None) => true,
+                (Some(weak), Some(arc)) => weak.upgrade().is_some_and(|u| Arc::ptr_eq(&u, arc)),
+                _ => false,
+            };
         let mut cache = self.figure_preview_cache.borrow_mut();
         if let Some(hit) = cache.as_ref()
             && hit.fingerprint == fp
@@ -5291,6 +5949,8 @@ impl Workspace {
                 .spectrum
                 .upgrade()
                 .is_some_and(|s| Arc::ptr_eq(&s, &d.spectrum))
+            && same_weak(&hit.f2_trace, cur_f2)
+            && same_weak(&hit.f1_trace, cur_f1)
             && match (&hit.analysis, &d.analysis) {
                 (None, None) => true,
                 (Some(w), Some(a)) => w.upgrade().is_some_and(|u| Arc::ptr_eq(&u, a)),
@@ -5312,6 +5972,8 @@ impl Workspace {
         *cache = Some(FigurePreviewCache {
             fingerprint: fp,
             spectrum: Arc::downgrade(&d.spectrum),
+            f2_trace: cur_f2.map(Arc::downgrade),
+            f1_trace: cur_f1.map(Arc::downgrade),
             analysis: d.analysis.as_ref().map(Arc::downgrade),
             handle: handle.clone(),
             summary: summary.clone(),
@@ -5999,5 +6661,228 @@ mod tests {
         let stale_report = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
         assert!(!stale_report.contains("Karplus review · vicinal"));
         assert!(stale_report.contains("Karplus review unavailable"));
+    }
+
+    #[test]
+    fn external_2d_traces_and_volumes_round_trip_and_export() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        // Switch to HSQC (index 2)
+        let _ = w.update(Msg::Switch(2));
+        assert_eq!(w.docs[2].spectrum.axes.len(), 2);
+
+        // Auto resolves linked 1H on F2 and 13C on F1
+        assert_eq!(w.resolved_2d_trace(&w.docs[2], 0).map(|(i, _)| i), Some(0));
+        assert_eq!(w.resolved_2d_trace(&w.docs[2], 1).map(|(i, _)| i), Some(1));
+
+        // Cycle F2 -> Projection -> External(1H)
+        let _ = w.update(Msg::CycleTrace2D(0));
+        assert_eq!(w.docs[2].f2_trace, TraceSource::Projection);
+        assert!(w.resolved_2d_trace(&w.docs[2], 0).is_none());
+        let _ = w.update(Msg::CycleTrace2D(0));
+        assert!(matches!(w.docs[2].f2_trace, TraceSource::External { .. }));
+        assert_eq!(w.resolved_2d_trace(&w.docs[2], 0).map(|(i, _)| i), Some(0));
+
+        // Auto-box primary 2D cross-peaks (strictly non-overlapping)
+        let _ = w.update(Msg::AutoVolumes2D);
+        let count = w.docs[2].volumes_2d.len();
+        assert!(
+            count >= 4,
+            "expected at least 4 HSQC volume boxes, got {count}"
+        );
+        for i in 0..count {
+            for j in i + 1..count {
+                let other = &w.docs[2].volumes_2d[j];
+                assert!(
+                    !w.docs[2].volumes_2d[i].overlaps(other.x_ppm, other.y_ppm),
+                    "auto volume boxes {i} and {j} must not overlap"
+                );
+            }
+        }
+        assert!(w.docs[2].volume_scale().is_some());
+
+        // Keyboard stepping works on 2D Volumes sheet and clears on CrossPeak
+        let _ = w.update(Msg::Sheet(Sheet::Integrals));
+        let _ = w.update(Msg::SelectVolume2D(0));
+        assert_eq!(w.selected_volume_2d, Some(0));
+        let _ = w.update(Msg::Step(1));
+        assert_eq!(w.selected_volume_2d, Some(1));
+        let _ = w.update(Msg::Plot(plot::Action::CrossPeak(2.0, 30.0)));
+        assert_eq!(w.selected_volume_2d, None);
+
+        // Set volume reference & units, test undo/redo
+        let _ = w.update(Msg::VolumeReference2D(1));
+        assert_eq!(w.docs[2].volume_reference, Some(1));
+        let _ = w.update(Msg::VolumeUnits2D(3));
+        assert_eq!(w.docs[2].volume_units, 3);
+        let _ = w.update(Msg::RemoveVolume2D(0));
+        assert_eq!(w.docs[2].volumes_2d.len(), count - 1);
+        assert_eq!(w.docs[2].volume_reference, Some(0));
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[2].volumes_2d.len(), count);
+        assert_eq!(w.docs[2].volume_reference, Some(1));
+
+        // Failed 2D drag outside sweep does not pollute undo history
+        let undo_before = w.snapshots.len();
+        let _ = w.update(Msg::Plot(plot::Action::Integrate2D(
+            [999.0, 998.0],
+            [999.0, 998.0],
+        )));
+        assert_eq!(w.snapshots.len(), undo_before);
+        assert_eq!(w.docs[2].volumes_2d.len(), count);
+
+        // Analysis report and 2D publication figure include external traces and volumes
+        let report = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
+        assert!(report.contains("Cross-peak volumes"));
+        assert!(report.contains("Volume (intensity × ppm²)"));
+        let fig_input = crate::figure::FigureInput::from_workspace(&w).unwrap();
+        assert!(fig_input.f2_trace.is_some());
+        assert!(fig_input.f1_trace.is_some());
+        let fig_scene =
+            crate::figure::build_scene(&fig_input, &crate::figure::FigureOptions::default());
+        let fig_svg = crate::figure::render_svg(&fig_scene, false);
+        assert!(fig_svg.contains("id=\"volumes-2d\""));
+
+        // .renmr study archive round-trip preserves 2D trace modes & volume boxes
+        let (_, archive) = crate::project::save(&w).expect("save study");
+        let restored = crate::project::load(&archive).expect("load study");
+        let r_hsqc = &restored.docs[2];
+        assert_eq!(r_hsqc.f2_trace, w.docs[2].f2_trace);
+        assert_eq!(r_hsqc.f1_trace, w.docs[2].f1_trace);
+        assert_eq!(r_hsqc.volumes_2d.len(), w.docs[2].volumes_2d.len());
+        assert_eq!(r_hsqc.volume_reference, Some(1));
+        assert_eq!(r_hsqc.volume_units, 3);
+    }
+
+    #[test]
+    fn external_2d_trace_duplicate_names_unlinked_auto_and_sweep_bounds() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        // Duplicate the 1H document with the exact same name (like Bruker "1" or "Difference")
+        let mut dup = w.docs[0].clone();
+        dup.name = w.docs[0].name.clone();
+        w.docs.push(dup);
+        let dup_idx = w.docs.len() - 1;
+        let _ = w.update(Msg::Switch(2));
+
+        // Auto starts on first 1H (0). Cycling F2 must visit duplicate 1H (dup_idx) -> Projection -> first 1H (0).
+        assert_eq!(w.resolved_2d_trace(&w.docs[2], 0).map(|(i, _)| i), Some(0));
+        let _ = w.update(Msg::CycleTrace2D(0));
+        assert_eq!(
+            w.resolved_2d_trace(&w.docs[2], 0).map(|(i, _)| i),
+            Some(dup_idx)
+        );
+        let _ = w.update(Msg::CycleTrace2D(0));
+        assert_eq!(w.docs[2].f2_trace, TraceSource::Projection);
+        assert!(w.resolved_2d_trace(&w.docs[2], 0).is_none());
+        let _ = w.update(Msg::CycleTrace2D(0));
+        assert_eq!(w.resolved_2d_trace(&w.docs[2], 0).map(|(i, _)| i), Some(0));
+
+        // Unlinked 2D in a different sample folder must NOT auto-attach another sample's 1D
+        w.demo = false;
+        let mut foreign_2d = w.docs[2].clone();
+        foreign_2d.name = "other-sample/hsqc".into();
+        foreign_2d.include = false;
+        foreign_2d.linked = false;
+        foreign_2d.f2_trace = TraceSource::Auto;
+        foreign_2d.f1_trace = TraceSource::Auto;
+        w.docs.push(foreign_2d);
+        let f_idx = w.docs.len() - 1;
+        let _ = w.update(Msg::Switch(f_idx));
+        assert!(
+            w.resolved_2d_trace(&w.docs[f_idx], 0).is_none(),
+            "foreign unlinked 2D must not auto-attach another sample's 1D"
+        );
+        // Explicit cycling still lets the user attach it manually if desired
+        let _ = w.update(Msg::CycleTrace2D(0));
+        assert!(w.resolved_2d_trace(&w.docs[f_idx], 0).is_some());
+
+        // External 1D whose sweep does not overlap the 2D axis range returns false
+        let off_range_1d = renmr::Dataset {
+            axes: vec![renmr::Axis {
+                nucleus: "1H".into(),
+                points: 128,
+                frequency_mhz: 500.0,
+                width_hz: 500.0,
+                center_ppm: 50.0,
+                ..Default::default()
+            }],
+            data: vec![renmr::C::new(1.0, 0.0); 128],
+            processed: true,
+            ..Default::default()
+        };
+        assert!(!crate::plot::external_trace_covers(
+            &off_range_1d,
+            &w.docs[2].spectrum.axes[0],
+            [0.0, 1.0],
+        ));
+    }
+
+    #[test]
+    fn mixed_sign_and_crowded_2d_volumes_and_recompute_drop_outside_sweep() {
+        let nx = 64;
+        let ny = 48;
+        let f2 = renmr::Axis {
+            nucleus: "1H".into(),
+            points: nx,
+            frequency_mhz: 500.0,
+            width_hz: 5000.0,
+            center_ppm: 5.0,
+            ..Default::default()
+        };
+        let f1 = renmr::Axis {
+            nucleus: "13C".into(),
+            points: ny,
+            frequency_mhz: 125.7,
+            width_hz: 15000.0,
+            center_ppm: 60.0,
+            ..Default::default()
+        };
+        let mut data = vec![renmr::C::new(0.0, 0.0); nx * ny];
+        // Two closely spaced peaks of opposite sign (tests mixed-sign caution & crowded auto-box)
+        for j in 0..ny {
+            for i in 0..nx {
+                let d1 = ((i as f64 - 28.0) / 1.5).powi(2) + ((j as f64 - 20.0) / 1.5).powi(2);
+                let d2 = ((i as f64 - 33.0) / 1.5).powi(2) + ((j as f64 - 22.0) / 1.5).powi(2);
+                data[j * nx + i].re = 120.0 * (-d1).exp() - 100.0 * (-d2).exp();
+            }
+        }
+        let ds = Arc::new(renmr::Dataset {
+            axes: vec![f2.clone(), f1.clone()],
+            data,
+            processed: true,
+            experiment: "hsqc".into(),
+            ..Default::default()
+        });
+        let mut doc = Document::new("mixed-2d".into(), ds, Options::default()).unwrap();
+        // Auto-box closely spaced peaks -> strictly non-overlapping
+        let added = doc.auto_volumes_2d();
+        assert!(added >= 2);
+        for i in 0..doc.volumes_2d.len() {
+            for j in i + 1..doc.volumes_2d.len() {
+                let other = &doc.volumes_2d[j];
+                assert!(!doc.volumes_2d[i].overlaps(other.x_ppm, other.y_ppm));
+            }
+        }
+        // Single box spanning both opposite-sign peaks -> mixed_sign caution
+        doc.volumes_2d.clear();
+        let x_hi = f2.ppm(24);
+        let x_lo = f2.ppm(38);
+        let y_hi = f1.ppm(16);
+        let y_lo = f1.ppm(26);
+        let idx = doc.add_volume_2d([x_hi, x_lo], [y_hi, y_lo]).unwrap();
+        assert!(doc.volumes_2d[idx].mixed_sign);
+        assert!(doc.volumes_2d[idx].caution());
+
+        let mut w = Workspace::default();
+        w.docs.push(doc);
+        let report = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
+        assert!(report.contains("Mixed sign"));
+        assert!(report.contains("≈"));
+
+        // Shifting the plane far away drops the out-of-sweep box and reports count
+        let dropped = w.docs[0].recompute_volumes_2d(200.0, 0.0);
+        assert_eq!(dropped, 1);
+        assert!(w.docs[0].volumes_2d.is_empty());
     }
 }

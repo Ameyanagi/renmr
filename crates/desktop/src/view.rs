@@ -574,34 +574,82 @@ impl Workspace {
                 work = work.push(container(layers).padding([2, 20]));
             }
             let s = &d.spectrum;
+            let f2_ext = (s.axes.len() == 2)
+                .then(|| self.resolved_2d_trace(d, 0))
+                .flatten();
+            let f1_ext = (s.axes.len() == 2)
+                .then(|| self.resolved_2d_trace(d, 1))
+                .flatten();
+            let f2_in_range =
+                f2_ext.is_some_and(|(_, ds)| plot::external_trace_covers(ds, &s.axes[0], d.view.x));
+            let f1_in_range =
+                f1_ext.is_some_and(|(_, ds)| plot::external_trace_covers(ds, &s.axes[1], d.view.y));
             if s.axes.len() == 2 {
-                let mut banner = row![].spacing(8).align_y(Center);
+                let mut banner = row![].spacing(6).align_y(Center);
                 if !d.raw.processed && !d.settings.signed_2d {
                     banner = banner.push(txt("Magnitude · signs unavailable", 12., WARN).font(MED));
-                    if w > 690. {
+                    if w > 760. {
                         banner = banner.push(ghost("Check phase…", Msg::Tab(Tab::Process)))
                     }
                 } else {
                     banner = banner
                         .push(txt("Positive", 12., BLUE).font(MED))
                         .push(txt("Negative", 12., RED).font(MED))
-                        .push(sep())
-                        .push(sub(if d.raw.processed {
+                        .push(sep());
+                    if w > 880. {
+                        banner = banner.push(sub(if d.raw.processed {
                             "Imported plane · verify phase"
                         } else if s.experiment.eq_ignore_ascii_case("hsqcetgp") {
-                            "hsqcetgp · signed, no multiplicity inferred"
+                            "hsqcetgp · signed"
                         } else {
                             "Signed · verify phase"
-                        }))
-                        .push(ghost("Check phase…", Msg::Tab(Tab::Process)));
+                        }));
+                    }
+                    banner = banner.push(ghost("Check phase…", Msg::Tab(Tab::Process)));
                 }
-                if w > 680. {
-                    banner = banner.push(gap()).push(sub(format!(
-                        "{} F2   ×   {} F1",
-                        d.label().split(" / ").next().unwrap(),
-                        d.label().split(" / ").nth(1).unwrap_or("")
-                    )));
-                }
+                banner = banner.push(gap());
+                let trace_chip = |dim: usize,
+                                  axis_tag: &str,
+                                  nuc: &str,
+                                  resolved: Option<(usize, &std::sync::Arc<renmr::Dataset>)>,
+                                  in_range: bool|
+                 -> El<'_> {
+                    let has_candidates = !self.external_trace_candidates(nuc).is_empty();
+                    let active = resolved.is_some() && in_range;
+                    let label = match resolved {
+                        Some((idx, _)) if in_range => {
+                            format!("{axis_tag}: 1D {}", shorten(&sample(&self.docs[idx]), 14))
+                        }
+                        Some(_) => format!("{axis_tag}: Max proj (off-range)"),
+                        None => format!("{axis_tag}: Max proj"),
+                    };
+                    let tip = match resolved {
+                        Some((idx, _)) if !in_range => format!(
+                            "Selected 1D {} does not overlap this zoomed {axis_tag} range; showing internal max projection. Click to switch.",
+                            sample(&self.docs[idx])
+                        ),
+                        _ if has_candidates => format!(
+                            "Click to switch {axis_tag} margin between matching open 1D {nuc} spectra and internal max projection"
+                        ),
+                        _ => format!(
+                            "Open a 1D {nuc} spectrum to attach an external {axis_tag} marginal trace"
+                        ),
+                    };
+                    let btn = button(txt(label, 12., if active { TEAL } else { MUTED }).font(MED))
+                        .padding([3, 7])
+                        .style(flat(active));
+                    hint(
+                        if has_candidates {
+                            btn.on_press(Msg::CycleTrace2D(dim))
+                        } else {
+                            btn
+                        },
+                        tip,
+                    )
+                };
+                banner = banner
+                    .push(trace_chip(0, "F2", &s.axes[0].nucleus, f2_ext, f2_in_range))
+                    .push(trace_chip(1, "F1", &s.axes[1].nucleus, f1_ext, f1_in_range));
                 work = work.push(container(banner).padding([0, 20]).center_y(30).width(Fill));
             }
             let plot = plot::Plot {
@@ -609,6 +657,11 @@ impl Workspace {
                 preview,
                 true_scale: d.difference.is_some(),
                 overlay: self.overlay.map(|i| self.docs[i].spectrum.as_ref()),
+                f2_trace: f2_ext.filter(|_| f2_in_range).map(|(_, ds)| ds.as_ref()),
+                f1_trace: f1_ext.filter(|_| f1_in_range).map(|(_, ds)| ds.as_ref()),
+                volumes_2d: &d.volumes_2d,
+                volume_scale: d.volume_scale(),
+                selected_volume_2d: self.selected_volume_2d,
                 fit_offset: self.fit_offset,
                 component: part.and_then(|(m, i)| m.fit.components[i].trace.as_deref()),
                 simulation: traces
@@ -770,7 +823,11 @@ impl Workspace {
             } else if self.tool == Tool::Split {
                 "Click inside an integral to divide its area   ·   Esc to cancel"
             } else if self.tool == Tool::Integrate {
-                "Drag a range or its edge   ·   Shift-click to split   ·   Delete removes   ·   Esc to finish"
+                if d.spectrum.axes.len() == 2 {
+                    "Drag a box to integrate 2D cross-peak volume   ·   Click to select   ·   Delete removes   ·   Esc to finish"
+                } else {
+                    "Drag a range or its edge   ·   Shift-click to split   ·   Delete removes   ·   Esc to finish"
+                }
             } else if self.tool == Tool::Pan {
                 "Drag to pan   ·   Esc to zoom"
             } else if phase_mode {
@@ -1016,15 +1073,23 @@ impl Workspace {
                 "Click an apex or drag a threshold across peaks   P or K",
             ));
         }
-        if one && (d.spectrum.axes[0].nucleus != "13C" || self.sheet == Sheet::Integrals) {
+        if !one || d.spectrum.axes[0].nucleus != "13C" || self.sheet == Sheet::Integrals {
             r = r.push(hint(
                 tool(
                     Icon::Integral,
-                    if short { "" } else { "Integrate" },
+                    if short {
+                        ""
+                    } else if !one {
+                        "Volume"
+                    } else {
+                        "Integrate"
+                    },
                     Msg::Integration,
                     self.tool == Tool::Integrate,
                 ),
-                if d.spectrum.axes[0].nucleus == "13C" {
+                if !one {
+                    "Drag a box to integrate 2D cross-peak volume   I"
+                } else if d.spectrum.axes[0].nucleus == "13C" {
                     "Integrate · routine ¹³C areas may be nonquantitative   I"
                 } else {
                     "Drag to integrate   I"

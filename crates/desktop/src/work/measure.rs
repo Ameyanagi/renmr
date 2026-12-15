@@ -1003,7 +1003,8 @@ impl Workspace {
     }
 
     pub(super) fn measuring(&mut self, tool: Tool) {
-        if self.docs[self.active].spectrum.axes.len() != 1 {
+        let dims = self.docs[self.active].spectrum.axes.len();
+        if dims != 1 && !(dims == 2 && tool == Tool::Integrate) {
             return;
         }
         let enabled = self.tool != tool;
@@ -1018,7 +1019,10 @@ impl Workspace {
             if matches!(self.tab, Tab::Process | Tab::Mixture) {
                 self.tab = Tab::Structure;
             }
-            self.sheet = if tool == Tool::Pick {
+            self.sheet = if dims == 2 {
+                self.atom = None;
+                Sheet::Integrals
+            } else if tool == Tool::Pick {
                 self.hide_labels = false;
                 self.selected = self
                     .selected

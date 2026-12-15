@@ -3,7 +3,7 @@ use crate::{
     export, plot,
     work::{
         AreaBasis, Document, ManualAssignment, MultipletOverride, ReferenceMarker,
-        SavedMeasurements, SignalTag, Workspace,
+        SavedMeasurements, SignalTag, TraceSource, VolumeBox2D, Workspace,
     },
 };
 use renmr::{
@@ -114,12 +114,26 @@ struct SavedDoc {
     multiplet_overrides: Vec<MultipletOverride>,
     #[serde(default)]
     manual_assignments: Vec<ManualAssignment>,
+    #[serde(default)]
+    f2_trace: TraceSource,
+    #[serde(default)]
+    f1_trace: TraceSource,
+    #[serde(default)]
+    volumes_2d: Vec<VolumeBox2D>,
+    #[serde(default)]
+    volume_reference: Option<usize>,
+    #[serde(default = "default_volume_units")]
+    volume_units: usize,
     integral_units: Option<usize>,
     integral_basis: SavedAreaBasis,
     region_reference: Option<usize>,
     regions: Vec<(f64, f64, f64)>,
     view: SavedView,
     difference: Option<String>,
+}
+
+fn default_volume_units() -> usize {
+    1
 }
 
 #[derive(Deserialize)]
@@ -256,6 +270,11 @@ pub(crate) fn prepare_save(w: &Workspace) -> Result<PendingSave> {
             signal_tags: d.signal_tags.clone(),
             multiplet_overrides: d.multiplet_overrides.clone(),
             manual_assignments: d.manual_assignments.clone(),
+            f2_trace: d.f2_trace.clone(),
+            f1_trace: d.f1_trace.clone(),
+            volumes_2d: d.volumes_2d.clone(),
+            volume_reference: d.volume_reference,
+            volume_units: d.volume_units,
             integral_units: d.integral_units,
             integral_basis: d.integral_basis.into(),
             region_reference: d.region_reference,
@@ -405,6 +424,30 @@ pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
                 ));
             }
         }
+        if saved.volumes_2d.len() > 512 {
+            return Err(format!("Too many 2D volume boxes in experiment {label}."));
+        }
+        for vb in &saved.volumes_2d {
+            if !vb.x_ppm.iter().all(|v| v.is_finite())
+                || !vb.y_ppm.iter().all(|v| v.is_finite())
+                || !vb.volume.is_finite()
+                || vb.x_ppm[0] <= vb.x_ppm[1]
+                || vb.y_ppm[0] <= vb.y_ppm[1]
+            {
+                return Err(format!("Invalid 2D volume box in experiment {label}."));
+            }
+        }
+        if saved
+            .volume_reference
+            .is_some_and(|r| r >= saved.volumes_2d.len())
+        {
+            return Err(format!(
+                "Invalid 2D volume reference in experiment {label}."
+            ));
+        }
+        if saved.volume_units == 0 || saved.volume_units > 999 {
+            return Err(format!("Invalid 2D volume units in experiment {label}."));
+        }
     }
 
     let datasets = read_datasets(bytes, manifest.docs.len())?;
@@ -457,6 +500,11 @@ pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
         }
 
         let is_2d = doc.spectrum.axes.len() == 2;
+        if !is_2d && !saved.volumes_2d.is_empty() {
+            return Err(format!(
+                "2D volume boxes cannot belong to 1D experiment {label}."
+            ));
+        }
         for ma in &saved.manual_assignments {
             if ma.indirect_ppm.is_some() != is_2d {
                 return Err(format!(
@@ -483,6 +531,14 @@ pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
             region_reference: saved.region_reference,
         }) {
             notes.push(format!("{}: {note}", doc.name));
+        }
+        if is_2d {
+            doc.f2_trace = saved.f2_trace;
+            doc.f1_trace = saved.f1_trace;
+            doc.volume_units = saved.volume_units;
+            doc.volumes_2d = saved.volumes_2d;
+            doc.volume_reference = saved.volume_reference;
+            doc.recompute_volumes_2d(0.0, 0.0);
         }
 
         if saved.view.x[0].is_finite()

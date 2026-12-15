@@ -872,6 +872,58 @@ fn text_report(
             .unwrap();
         }
     }
+    if !d.volumes_2d.is_empty() {
+        let scale = d.volume_scale();
+        let ref_note = match d.volume_reference {
+            Some(i) => format!("reference = box #{} ({}×)", i + 1, d.volume_units),
+            None => format!("reference = automatic largest box ({}×)", d.volume_units),
+        };
+        writeln!(
+            out,
+            "\nCross-peak volumes ({} boxes, {ref_note})",
+            d.volumes_2d.len()
+        )
+        .unwrap();
+        if !d.raw.processed && !d.settings.signed_2d {
+            out.push_str("Magnitude mode · volumes ignore phase sign and are not quantitative.\n");
+        }
+        out.push_str(
+            "F2 hi (ppm)\tF2 lo (ppm)\tF1 hi (ppm)\tF1 lo (ppm)\tVolume (intensity × ppm²)\tRelative\tStatus\n",
+        );
+        for (idx, b) in d.volumes_2d.iter().enumerate() {
+            let rel = scale.map_or_else(
+                || "—".into(),
+                |s| {
+                    if b.caution() {
+                        format!("≈{:.3}", b.volume * s)
+                    } else {
+                        format!("{:.3}", b.volume * s)
+                    }
+                },
+            );
+            let mut flags = Vec::new();
+            if d.volume_reference == Some(idx) {
+                flags.push("Reference");
+            }
+            if b.mixed_sign {
+                flags.push("Mixed sign");
+            }
+            if b.border_sensitive {
+                flags.push("Perimeter offset");
+            }
+            let status = if flags.is_empty() {
+                "OK".to_owned()
+            } else {
+                flags.join(" · ")
+            };
+            writeln!(
+                out,
+                "{:.4}\t{:.4}\t{:.3}\t{:.3}\t{:.6e}\t{rel}\t{status}",
+                b.x_ppm[0], b.x_ppm[1], b.y_ppm[0], b.y_ppm[1], b.volume
+            )
+            .unwrap();
+        }
+    }
     let groups = &d.groups;
     let reference = d.area_group();
     if let Some(g) = reference {
@@ -1897,6 +1949,11 @@ mod tests {
             signal_tags: vec![],
             multiplet_overrides: vec![],
             manual_assignments: vec![],
+            f2_trace: Default::default(),
+            f1_trace: Default::default(),
+            volumes_2d: vec![],
+            volume_reference: None,
+            volume_units: 1,
         };
         let (name, bytes) = encode(&d, false, "", None);
         assert_eq!(name, "HSQC-spectrum.csv");
