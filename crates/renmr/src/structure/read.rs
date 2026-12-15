@@ -7,7 +7,20 @@ struct Drawing {
     atoms: Vec<Vertex>,
     bonds: Vec<Edge>,
     #[serde(default)]
+    abbreviations: Vec<Abbrev>,
+    #[serde(default)]
     models: Vec<Model>,
+}
+
+#[derive(Deserialize)]
+struct Abbrev {
+    label: String,
+    #[serde(default)]
+    reverse_label: String,
+    anchor: u64,
+    exit: Option<u64>,
+    #[serde(default)]
+    members: Vec<u64>,
 }
 
 #[derive(Deserialize)]
@@ -15,6 +28,9 @@ struct Vertex {
     id: u64,
     element: String,
     position: Option<Position>,
+    #[serde(default)]
+    centroid: Vec<u64>,
+    attachment: Option<String>,
     charge: Option<i8>,
     isotope: Option<u32>,
     explicit_h: Option<usize>,
@@ -44,6 +60,8 @@ struct Edge {
     stereo: Option<String>,
     stereo_atoms: Option<Vec<u64>>,
     display: Option<String>,
+    #[serde(default)]
+    projection: bool,
 }
 
 #[derive(Deserialize)]
@@ -75,14 +93,27 @@ pub(super) fn reshiki(text: &str) -> Result<Molecule> {
         serde_json::from_str(text).map_err(|e| format!("Invalid ReShiki drawing: {e}"))?;
     let mut m = Molecule::default();
     let mut indices = BTreeMap::new();
+    let mut multi_centers: BTreeMap<u64, (Vec<u64>, [f64; 2])> = BTreeMap::new();
     let mut fixed = vec![];
     for a in drawing.atoms {
-        if indices.insert(a.id, m.atoms.len()).is_some() {
+        if indices.contains_key(&a.id) || multi_centers.contains_key(&a.id) {
             return Err("Duplicate ReShiki atom ID".into());
+        }
+        if a.attachment.as_deref() == Some("variable") {
+            return Err("Variable attachment points have ambiguous connectivity".into());
+        }
+        if a.element == "*" {
+            if a.attachment.as_deref() == Some("multi_center") && !a.centroid.is_empty() {
+                let xy = a.position.map_or([0.; 2], |p| [p.x, p.y]);
+                multi_centers.insert(a.id, (a.centroid, xy));
+                continue;
+            }
+            return Err("Unsupported atom *".into());
         }
         if a.radical_electrons.unwrap_or(0) != 0 {
             return Err("Radicals are outside the prediction model".into());
         }
+        indices.insert(a.id, m.atoms.len());
         let explicit = a.explicit_h.unwrap_or_default();
         fixed.push(a.no_implicit.unwrap_or(false) || explicit > 0);
         let (stereo, stereo_neighbors) = a
@@ -102,10 +133,50 @@ pub(super) fn reshiki(text: &str) -> Result<Molecule> {
             stereo_neighbors,
         });
     }
+    let mut bonded_mc = HashSet::new();
     for edge in drawing.bonds {
         if edge.order == 0 {
             continue;
         } // noncovalent interaction
+        let a_mc = multi_centers.get(&edge.a);
+        let b_mc = multi_centers.get(&edge.b);
+        if a_mc.is_some() || b_mc.is_some() {
+            if a_mc.is_some() && b_mc.is_some() {
+                return Err("Cannot connect two multi-center attachment points directly".into());
+            }
+            let (anchor, (member_ids, xy), other_id, from_anchor) = match (a_mc, b_mc) {
+                (Some(mc), None) => (edge.a, mc, edge.b, true),
+                (None, Some(mc)) => (edge.b, mc, edge.a, false),
+                _ => unreachable!(),
+            };
+            let endpoint = *indices
+                .get(&other_id)
+                .ok_or("Missing ReShiki bond endpoint")?;
+            let members = member_ids
+                .iter()
+                .map(|id| {
+                    indices
+                        .get(id)
+                        .copied()
+                        .ok_or_else(|| "Missing ReShiki multi-center member".to_string())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if members.is_empty() {
+                return Err("Empty ReShiki multi-center attachment".into());
+            }
+            bonded_mc.insert(anchor);
+            m.attachments.push(Attachment {
+                anchor,
+                endpoint: Some(endpoint),
+                members,
+                order: edge.order,
+                display: edge.display.filter(|s| s != "plain").unwrap_or_default(),
+                projection: edge.projection,
+                from_anchor,
+                xy: *xy,
+            });
+            continue;
+        }
         m.bonds.push(Bond {
             a: *indices
                 .get(&edge.a)
@@ -117,11 +188,64 @@ pub(super) fn reshiki(text: &str) -> Result<Molecule> {
             stereo: edge.stereo.unwrap_or_default(),
             stereo_atoms: edge.stereo_atoms.unwrap_or_default(),
             display: edge.display.filter(|s| s != "plain").unwrap_or_default(),
+            projection: edge.projection,
         });
+    }
+    // Retain unbonded multi-center anchors (e.g. an isolated contracted Cp*).
+    for (&anchor, (member_ids, xy)) in &multi_centers {
+        if bonded_mc.contains(&anchor) {
+            continue;
+        }
+        let members = member_ids
+            .iter()
+            .map(|id| {
+                indices
+                    .get(id)
+                    .copied()
+                    .ok_or_else(|| "Missing ReShiki multi-center member".to_string())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if !members.is_empty() {
+            m.attachments.push(Attachment {
+                anchor,
+                endpoint: None,
+                members,
+                order: 0,
+                display: String::new(),
+                projection: false,
+                from_anchor: false,
+                xy: *xy,
+            });
+        }
+    }
+    for abbrev in drawing.abbreviations {
+        if !abbrev.members.is_empty()
+            && (indices.contains_key(&abbrev.anchor) || multi_centers.contains_key(&abbrev.anchor))
+            && abbrev
+                .exit
+                .is_none_or(|id| indices.contains_key(&id) || multi_centers.contains_key(&id))
+            && abbrev
+                .members
+                .iter()
+                .all(|id| indices.contains_key(id) || multi_centers.contains_key(id))
+        {
+            let reverse_label = if abbrev.reverse_label.is_empty() {
+                abbrev.label.clone()
+            } else {
+                abbrev.reverse_label
+            };
+            m.abbreviations.push(Abbreviation {
+                label: abbrev.label,
+                reverse_label,
+                anchor: abbrev.anchor,
+                exit: abbrev.exit,
+                members: abbrev.members,
+            });
+        }
     }
     let mut m = m.finish(fixed)?;
     for model in drawing.models {
-        match model.conformer(&m,&indices) {
+        match model.conformer(&m, &indices, &multi_centers) {
             Some(c) => m.conformers.push(c),
             None => m.warnings.push("Skipped incomplete or inconsistent ReShiki geometry. Update the model after edits.".into()),
         }
@@ -138,7 +262,12 @@ pub(super) fn reshiki(text: &str) -> Result<Molecule> {
 impl Model {
     /// Generated geometry uses local indices, imported geometry uses live IDs.
     /// A deleted source must never alias a different live atom.
-    fn conformer(self, m: &Molecule, indices: &BTreeMap<u64, usize>) -> Option<Conformer> {
+    fn conformer(
+        self,
+        m: &Molecule,
+        indices: &BTreeMap<u64, usize>,
+        multi_centers: &BTreeMap<u64, (Vec<u64>, [f64; 2])>,
+    ) -> Option<Conformer> {
         let source = |id: u64| match &self.generated {
             Some(g) => *g.sources.get(usize::try_from(id).ok()?)?,
             None => Some(id),
@@ -146,6 +275,9 @@ impl Model {
         let mut xyz = BTreeMap::new();
         for a in self.atoms {
             let id = source(a.id)?;
+            if multi_centers.contains_key(&id) {
+                continue;
+            }
             let index = *indices.get(&id)?;
             if let Some(g) = &self.generated
                 && g.elements.get(a.id as usize)? != &m.atoms[index].element
@@ -283,6 +415,11 @@ pub(super) fn mol(text: &str) -> Result<Molecule> {
     for _ in 0..e {
         let line = lines.next().ok_or("Missing V2000 bond")?;
         let stereo = field(line, 9).unwrap_or(0);
+        let order = u8::try_from(field(line, 6)?).map_err(|_| "Invalid V2000 bond order")?;
+        // V2000 codes 5..=8 are query bonds ("single or double", etc.), not concrete orders.
+        if !(1..=4).contains(&order) {
+            return Err("Unsupported V2000 bond order".into());
+        }
         m.bonds.push(Bond {
             a: field(line, 0)?
                 .checked_sub(1)
@@ -290,7 +427,7 @@ pub(super) fn mol(text: &str) -> Result<Molecule> {
             b: field(line, 3)?
                 .checked_sub(1)
                 .ok_or("Invalid V2000 atom index")?,
-            order: u8::try_from(field(line, 6)?).map_err(|_| "Invalid V2000 bond order")?,
+            order,
             stereo: if stereo > 0 {
                 stereo.to_string()
             } else {

@@ -105,10 +105,27 @@ pub fn model_window(
     let mut fragment = vec![root];
     let mut next = 0;
     while next < fragment.len() {
-        for &(i, _) in &graph[fragment[next]] {
+        let cur = fragment[next];
+        for &(i, _) in &graph[cur] {
             if !member[i] {
                 fragment.push(i);
                 member[i] = true;
+            }
+        }
+        for att in &molecule.attachments {
+            if att.endpoint == Some(cur) {
+                for &m in &att.members {
+                    if !member[m] {
+                        fragment.push(m);
+                        member[m] = true;
+                    }
+                }
+            } else if att.members.contains(&cur)
+                && let Some(ep) = att.endpoint
+                && !member[ep]
+            {
+                fragment.push(ep);
+                member[ep] = true;
             }
         }
         next += 1;
@@ -143,7 +160,7 @@ pub fn model_window(
     let p = phosphorus.ok_or(
         "A phosphorus center in the same fragment is required. Check the P–F or P–metal bond.",
     )?;
-    let bound = metal.filter(|&m| graph[p].contains(&(m, 1)));
+    let bound = metal.filter(|&m| graph[p].iter().any(|&(j, o)| j == m && matches!(o, 1 | 5)));
     if metal != bound {
         return Err("Only a single directly coordinated P–metal bond is supported.".into());
     }
@@ -221,9 +238,11 @@ pub fn model_window(
         && (fragment.iter().any(|&i| !atoms[i].stereo.is_empty())
             || molecule.bonds.iter().any(|b| {
                 member[b.a]
-                    && b.order == 1
-                    && (matches!(b.display.as_str(), "wedge" | "hash" | "wavy")
-                        || matches!(b.stereo.as_str(), "1" | "6" | "4"))
+                    && matches!(b.order, 1 | 5)
+                    && (matches!(
+                        b.display.as_str(),
+                        "wedge" | "hash" | "wavy" | "wedge_end" | "hash_end"
+                    ) || matches!(b.stereo.as_str(), "1" | "6" | "4"))
             }))
     {
         return Err(

@@ -37,6 +37,12 @@ pub struct State {
     layout: RefCell<Layout>,
 }
 
+struct Anchor {
+    bounds: Rectangle,
+    members: Vec<u64>,
+    representative: u64,
+}
+
 #[derive(Default)]
 struct Layout {
     revision: String,
@@ -44,6 +50,7 @@ struct Layout {
     size: Size,
     labels: Vec<(u64, String, Option<String>)>,
     sites: Vec<Site>,
+    anchors: Vec<Anchor>,
 }
 
 #[derive(Default)]
@@ -51,6 +58,7 @@ struct Site {
     point: Point,
     parent: Option<usize>,
     excluded: bool,
+    abbreviated: bool,
     has_shift: bool,
     neighbors: Vector,
     carbon: bool,
@@ -66,8 +74,12 @@ struct Label {
 }
 
 impl Site {
-    fn visible(&self) -> bool {
+    fn in_doc(&self) -> bool {
         !self.excluded && self.parent.is_none()
+    }
+
+    fn visible(&self) -> bool {
+        self.in_doc() && !self.abbreviated
     }
 
     fn leader(&self, r: Rectangle) -> Option<(Point, Point)> {
@@ -111,15 +123,21 @@ fn crosses(rect: Rectangle, a: Point, b: Point) -> bool {
 // Ordinary C–H vertices are implicit in the drawing. Their original IDs
 // remain available to the fit, and stereochemical bonds stay visible.
 fn vertices(m: &Molecule) -> Vec<Site> {
+    let interior = crate::depiction::abbreviated_interior(m);
     let mut sites: Vec<_> = m
         .atoms
         .iter()
-        .map(|atom| Site {
+        .zip(interior)
+        .map(|(atom, abbreviated)| Site {
             point: Point::new(atom.xy[0] as f32, atom.xy[1] as f32),
+            abbreviated,
             ..Site::default()
         })
         .collect();
     for b in &m.bonds {
+        if sites[b.a].abbreviated || sites[b.b].abbreviated {
+            continue;
+        }
         for (i, j) in [(b.a, b.b), (b.b, b.a)] {
             let a = &m.atoms[i];
             if a.element == "H"
@@ -135,13 +153,27 @@ fn vertices(m: &Molecule) -> Vec<Site> {
     sites
 }
 
-/// Connected parts in drawing order. Include collapsed hydrogens to
-/// keep every original bond and its two endpoints together.
+/// Connected parts in drawing order. Include collapsed hydrogens and
+/// multi-center haptic ligands so every original bond stays together.
 pub(crate) fn parts(m: &Molecule) -> Vec<Vec<usize>> {
     let mut adjacent = vec![vec![]; m.atoms.len()];
     for b in &m.bonds {
         adjacent[b.a].push(b.b);
         adjacent[b.b].push(b.a);
+    }
+    for att in &m.attachments {
+        if let Some((&first, rest)) = att.members.split_first() {
+            for &other in rest {
+                adjacent[first].push(other);
+                adjacent[other].push(first);
+            }
+        }
+        if let Some(ep) = att.endpoint {
+            for &member in &att.members {
+                adjacent[ep].push(member);
+                adjacent[member].push(ep);
+            }
+        }
     }
     let mut seen = vec![false; m.atoms.len()];
     let mut groups = vec![];
@@ -173,7 +205,7 @@ pub(crate) fn prepare(m: &mut Molecule) {
             .iter()
             .all(|a| model.xyz.get(&a.id).is_some_and(|p| a.xy == [p[0], -p[1]]))
     });
-    if !m.auto_layout && !projected {
+    if (!m.auto_layout && !projected) || !m.attachments.is_empty() || !m.abbreviations.is_empty() {
         return;
     }
     let vertices = vertices(m);
@@ -254,23 +286,48 @@ pub(crate) fn prepare(m: &mut Molecule) {
 }
 
 impl Drawing<'_> {
-    fn layout<'s>(&self, state: &'s State, size: Size) -> Ref<'s, [Site]> {
+    fn layout_full<'s>(&self, state: &'s State, size: Size) -> Ref<'s, Layout> {
         let mut layout = state.layout.borrow_mut();
         if layout.revision != self.molecule.revision
             || layout.focus != self.focus
             || layout.size != size
             || layout.labels != self.labels
         {
+            let (sites, anchors) = self.compute_layout(size);
             *layout = Layout {
                 revision: self.molecule.revision.clone(),
                 focus: self.focus,
                 size,
                 labels: self.labels.clone(),
-                sites: self.sites(size),
+                sites,
+                anchors,
             };
         }
         drop(layout);
-        Ref::map(state.layout.borrow(), |layout| layout.sites.as_slice())
+        state.layout.borrow()
+    }
+
+    #[cfg(test)]
+    fn layout<'s>(&self, state: &'s State, size: Size) -> Ref<'s, [Site]> {
+        Ref::map(self.layout_full(state, size), |layout| {
+            layout.sites.as_slice()
+        })
+    }
+
+    #[cfg(test)]
+    fn sites(&self, size: Size) -> Vec<Site> {
+        self.compute_layout(size).0
+    }
+
+    fn attachment_point(&self, sites: &[Site], members: &[usize]) -> Option<Point> {
+        if members.is_empty() || members.iter().any(|&i| !sites[i].in_doc()) {
+            return None;
+        }
+        let n = members.len() as f32;
+        let (x, y) = members.iter().fold((0., 0.), |(x, y), &i| {
+            (x + sites[i].point.x, y + sites[i].point.y)
+        });
+        Some(Point::new(x / n, y / n))
     }
 
     fn viewport(&self) -> (Vec<Site>, Point, Vector, f32) {
@@ -290,11 +347,21 @@ impl Drawing<'_> {
         }
         let mut min = Point::new(f32::INFINITY, f32::INFINITY);
         let mut max = Point::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut include = |p: Point| {
+            min.x = min.x.min(p.x);
+            min.y = min.y.min(p.y);
+            max.x = max.x.max(p.x);
+            max.y = max.y.max(p.y);
+        };
         for site in sites.iter().filter(|s| s.visible()) {
-            min.x = min.x.min(site.point.x);
-            min.y = min.y.min(site.point.y);
-            max.x = max.x.max(site.point.x);
-            max.y = max.y.max(site.point.y);
+            include(site.point);
+        }
+        for att in &m.attachments {
+            if att.endpoint.is_none_or(|ep| sites[ep].visible())
+                && let Some(center) = self.attachment_point(&sites, &att.members)
+            {
+                include(center);
+            }
         }
         let extent = max - min;
         let mut length = 0.;
@@ -313,6 +380,23 @@ impl Drawing<'_> {
                 count += 1;
             }
         }
+        for att in &m.attachments {
+            let Some(ep) = att.endpoint else {
+                continue;
+            };
+            if !sites[ep].visible() {
+                continue;
+            }
+            if let Some(center) = self.attachment_point(&sites, &att.members) {
+                let v = center - sites[ep].point;
+                let len = v.x.hypot(v.y);
+                if len > 0. {
+                    sites[ep].neighbors += v / len;
+                    length += len;
+                    count += 1;
+                }
+            }
+        }
         let nominal = if count > 0 { length / count as f32 } else { 1. };
         (sites, min, extent, nominal)
     }
@@ -327,14 +411,17 @@ impl Drawing<'_> {
         )
     }
 
-    fn sites(&self, size: Size) -> Vec<Site> {
+    fn compute_layout(&self, size: Size) -> (Vec<Site>, Vec<Anchor>) {
         let m = self.molecule;
         let (mut sites, min, extent, nominal) = self.viewport();
         // Leave space for two lines of annotation. Short molecules should
         // retain ordinary bond lengths even on a wide canvas.
-        let margin_x = if m.atoms.iter().zip(&sites).any(|(a, s)| {
-            s.visible() && a.hydrogens > 0 && (a.element != "C" || a.isotope != 0 || a.charge != 0)
-        }) {
+        let margin_x = if !m.abbreviations.is_empty()
+            || m.atoms.iter().zip(&sites).any(|(a, s)| {
+                s.visible()
+                    && a.hydrogens > 0
+                    && (a.element != "C" || a.isotope != 0 || a.charge != 0)
+            }) {
             58_f32.min(size.width * 0.21)
         } else if self.labels.is_empty() {
             20.
@@ -355,14 +442,20 @@ impl Drawing<'_> {
             .iter_mut()
             .map(|site| {
                 site.point = center + (site.point - min - extent * 0.5) * scale;
-                site.visible().then_some(site.point)
+                site.in_doc().then_some(site.point)
             })
             .collect::<Vec<_>>();
         let (doc, zoom) = crate::depiction::to_world(m, &positions, self.focus.is_some());
-        for (site, atom) in sites.iter_mut().filter(|s| s.visible()).zip(&doc.atoms) {
+        let drawn = doc.abbreviation_render_copy();
+        for (site, atom) in sites.iter_mut().filter(|s| s.in_doc()).zip(&doc.atoms) {
+            if !site.visible() {
+                continue;
+            }
             // ReShiki determines the side of attached H and the positions of
             // isotopes, subscripts and charge marks. Use its actual glyphs.
-            if let Some((lo, hi)) = reshiki_model::scene::atom_label_ink_bounds(atom, &doc) {
+            if let Some((lo, hi)) =
+                reshiki_model::scene::atom_label_ink_bounds(atom, drawn.as_ref())
+            {
                 site.symbol = Rectangle {
                     x: lo.x * zoom,
                     y: lo.y * zoom,
@@ -375,15 +468,72 @@ impl Drawing<'_> {
                 site.symbol = Rectangle::with_radius(8.) + Vector::new(site.point.x, site.point.y);
             }
         }
+        let mut anchors: Vec<Anchor> = Vec::new();
+        for att in &m.attachments {
+            if anchors.iter().any(|a| a.members.contains(&att.anchor)) {
+                continue;
+            }
+            if let Some(atom) = drawn.as_ref().atom(att.anchor)
+                && let Some((lo, hi)) =
+                    reshiki_model::scene::atom_label_ink_bounds(atom, drawn.as_ref())
+            {
+                let bounds = Rectangle {
+                    x: lo.x * zoom,
+                    y: lo.y * zoom,
+                    width: (hi.x - lo.x) * zoom,
+                    height: (hi.y - lo.y) * zoom,
+                }
+                .expand(3.);
+                let members: Vec<u64> = m
+                    .abbreviations
+                    .iter()
+                    .find(|g| g.anchor == att.anchor)
+                    .map(|g| g.members.clone())
+                    .unwrap_or_else(|| {
+                        let mut v = vec![att.anchor];
+                        v.extend(att.members.iter().map(|&i| m.atoms[i].id));
+                        v
+                    });
+                let representative = members
+                    .iter()
+                    .copied()
+                    .find(|id| self.labels.iter().any(|l| l.0 == *id))
+                    .or_else(|| {
+                        members
+                            .iter()
+                            .copied()
+                            .find(|&id| m.atoms.iter().any(|a| a.id == id))
+                    })
+                    .unwrap_or(att.anchor);
+                anchors.push(Anchor {
+                    bounds,
+                    members,
+                    representative,
+                });
+            }
+        }
 
         let canvas = Rectangle::with_size(size).shrink(2.);
         let bond_spacing = reshiki_model::style::DEFAULT.bond_spacing_ratio * nominal * scale;
         for (id, name, ppm) in &self.labels {
-            let Some(i) = m.atoms.iter().position(|a| a.id == *id) else {
+            let Some(mut i) = m.atoms.iter().position(|a| a.id == *id) else {
                 continue;
             };
             if !sites[i].visible() {
-                continue;
+                if sites[i].in_doc()
+                    && sites[i].abbreviated
+                    && let Some(abbrev) = m.abbreviations.iter().find(|g| g.members.contains(id))
+                    && let Some(ai) = m.atoms.iter().position(|a| a.id == abbrev.anchor)
+                    && sites[ai].visible()
+                    && sites[ai].label.is_none()
+                {
+                    i = ai;
+                } else {
+                    if sites[i].in_doc() && sites[i].abbreviated {
+                        sites[i].has_shift = ppm.is_some();
+                    }
+                    continue;
+                }
             }
             sites[i].has_shift = ppm.is_some();
             let site = &sites[i];
@@ -461,7 +611,7 @@ impl Drawing<'_> {
                         height,
                     }
                 })
-                .find(|&r| self.clear(&sites, r, Some(i), bond_spacing));
+                .find(|&r| self.clear(&sites, &anchors, r, Some(i), bond_spacing));
                 if let Some(bounds) = placement {
                     sites[i].label = Some(Label {
                         name: short,
@@ -484,6 +634,7 @@ impl Drawing<'_> {
                 s.label.as_ref().map_or(area, |l| area.union(&l.bounds))
             },
         );
+        let ink = anchors.iter().fold(ink, |area, a| area.union(&a.bounds));
         let delta = center - ink.center();
         for site in &mut sites {
             site.point += delta;
@@ -492,7 +643,10 @@ impl Drawing<'_> {
                 label.bounds = label.bounds + delta;
             }
         }
-        sites
+        for anchor in &mut anchors {
+            anchor.bounds = anchor.bounds + delta;
+        }
+        (sites, anchors)
     }
 
     // A distant annotation needs a clear route back to the atom. Reserve its
@@ -500,6 +654,7 @@ impl Drawing<'_> {
     fn clear(
         &self,
         sites: &[Site],
+        anchors: &[Anchor],
         r: Rectangle,
         anchor: Option<usize>,
         bond_spacing: f32,
@@ -510,6 +665,12 @@ impl Drawing<'_> {
                 .union(&Rectangle::new(q, Size::ZERO))
                 .expand(1.)
         });
+        for a in anchors {
+            let box_r = &a.bounds;
+            if r.intersects(box_r) || leader.is_some_and(|(a, b)| crosses(*box_r, a, b)) {
+                return false;
+            }
+        }
         for (j, s) in sites.iter().enumerate().filter(|(_, s)| s.visible()) {
             if r.intersects(&s.symbol)
                 || (Some(j) != anchor && leader.is_some_and(|(a, b)| crosses(s.symbol, a, b)))
@@ -525,6 +686,23 @@ impl Drawing<'_> {
             {
                 return false;
             }
+        }
+        if self.molecule.attachments.iter().any(|att| {
+            att.endpoint.is_some_and(|ep| {
+                sites[ep].visible()
+                    && self
+                        .attachment_point(sites, &att.members)
+                        .is_some_and(|center| {
+                            let a = sites[ep].point;
+                            crosses(r.expand(2.), a, center)
+                                || route.is_some_and(|l| {
+                                    let l = if anchor == Some(ep) { l } else { l.expand(1.) };
+                                    crosses(l, a, center)
+                                })
+                        })
+            })
+        }) {
+            return false;
         }
         !self.molecule.bonds.iter().any(|b| {
             let (a, z) = (&sites[b.a], &sites[b.b]);
@@ -542,10 +720,11 @@ impl Drawing<'_> {
 
     // Focus follows hover. Never reflow the skeleton or its hit targets under
     // the pointer. Show a missing value as a separate, noninteractive readout.
-    fn note(
+    fn note_with_anchors(
         &self,
         size: Size,
         sites: &[Site],
+        anchors: &[Anchor],
         selected: Option<usize>,
     ) -> Option<(String, Rectangle, bool)> {
         let hidden = sites
@@ -581,6 +760,7 @@ impl Drawing<'_> {
                 if r.is_within(&canvas)
                     && self.clear(
                         sites,
+                        anchors,
                         r,
                         None,
                         MAX_BOND * reshiki_model::style::DEFAULT.bond_spacing_ratio,
@@ -593,9 +773,20 @@ impl Drawing<'_> {
         None
     }
 
+    #[cfg(test)]
+    fn note(
+        &self,
+        size: Size,
+        sites: &[Site],
+        selected: Option<usize>,
+    ) -> Option<(String, Rectangle, bool)> {
+        self.note_with_anchors(size, sites, &[], selected)
+    }
+
     fn hit(&self, state: &State, bounds: Rectangle, cursor: mouse::Cursor) -> Option<u64> {
         let point = cursor.position_in(bounds)?;
-        let sites = self.layout(state, bounds.size());
+        let layout = self.layout_full(state, bounds.size());
+        let sites = &layout.sites;
         for (site, atom) in sites.iter().zip(&self.molecule.atoms) {
             if site
                 .label
@@ -605,7 +796,7 @@ impl Drawing<'_> {
                 return Some(atom.id);
             }
         }
-        sites
+        if let Some(hit) = sites
             .iter()
             .zip(&self.molecule.atoms)
             .filter(|(site, _)| {
@@ -614,6 +805,14 @@ impl Drawing<'_> {
             .map(|(site, atom)| (point.distance(site.point), atom.id))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, id)| id)
+        {
+            return Some(hit);
+        }
+        layout
+            .anchors
+            .iter()
+            .find(|a| a.bounds.contains(point))
+            .map(|a| a.representative)
     }
 }
 
@@ -670,14 +869,15 @@ impl canvas::Program<Action> for Drawing<'_> {
         _: mouse::Cursor,
     ) -> Vec<Geometry> {
         let m = self.molecule;
-        let sites = self.layout(state, bounds.size());
+        let layout = self.layout_full(state, bounds.size());
+        let sites = &layout.sites;
         let mut layers = crate::depiction::draw(
             renderer,
             bounds.size(),
             m,
             &sites
                 .iter()
-                .map(|s| s.visible().then_some(s.point))
+                .map(|s| s.in_doc().then_some(s.point))
                 .collect::<Vec<_>>(),
             self.focus.is_some(),
         );
@@ -768,7 +968,31 @@ impl canvas::Program<Action> for Drawing<'_> {
                 );
             }
         }
-        if let Some((content, r, active)) = self.note(bounds.size(), &sites, selected) {
+        for anchor in &layout.anchors {
+            let active = self.selected.is_some_and(|id| anchor.members.contains(&id));
+            let hot = state.hover.is_some_and(|id| anchor.members.contains(&id));
+            if active || hot {
+                let halo = Path::rounded_rectangle(
+                    anchor.bounds.position(),
+                    anchor.bounds.size(),
+                    6.into(),
+                );
+                frame.fill(&halo, ACCENT.scale_alpha(if active { 0.15 } else { 0.08 }));
+                frame.stroke(
+                    &halo,
+                    Stroke::default()
+                        .with_width(if active { 1.4 } else { 1. })
+                        .with_color(if active {
+                            ACTIVE
+                        } else {
+                            ACCENT.scale_alpha(0.65)
+                        }),
+                );
+            }
+        }
+        if let Some((content, r, active)) =
+            self.note_with_anchors(bounds.size(), sites, &layout.anchors, selected)
+        {
             if active {
                 frame.fill(
                     &Path::rounded_rectangle(r.position(), r.size(), 5.into()),
@@ -1166,5 +1390,76 @@ mod tests {
         assert_eq!(doc.atom(4).unwrap().charge, -1);
         assert_eq!(sites[0].parent, Some(1));
         assert!(sites[4].excluded);
+    }
+
+    #[test]
+    fn haptic_cp_and_ethylene_stay_one_part_with_hidden_ring_atoms() {
+        let mut src = reshiki_model::document::Document::default();
+        let ru = src.add_atom("Ru", reshiki_model::document::Point::new(0., 0.));
+        src.atom_mut(ru).unwrap().no_implicit = true;
+        let cp_anchor = src.add_atom("C", reshiki_model::document::Point::new(-28., -20.));
+        src.add_bond(ru, cp_anchor, 1, "hash");
+        let mut src = reshiki_model::ligands::replace(&src, cp_anchor, "Cp*").unwrap();
+        let c1 = src.add_atom("C", reshiki_model::document::Point::new(28., -10.));
+        let c2 = src.add_atom("C", reshiki_model::document::Point::new(28., 12.));
+        src.add_bond(c1, c2, 2, "plain");
+        let mc = reshiki_model::attachments::add(
+            &mut src,
+            &[c1, c2],
+            reshiki_model::attachments::Kind::MultiCenter,
+        )
+        .unwrap();
+        src.add_bond(ru, mc, 1, "plain");
+        let json = serde_json::to_string(&src).unwrap();
+
+        let molecule = renmr::structure::parse(&json).unwrap();
+        // Ru, Cp* ring+methyls (10 C), and η²-C2H4 (2 C) form one connected complex.
+        assert_eq!(parts(&molecule).len(), 1);
+        let drawing = Drawing {
+            molecule: &molecule,
+            focus: None,
+            selected: None,
+            labels: vec![],
+        };
+        let (sites, anchors) = drawing.compute_layout(Size::new(320., 180.));
+        // Only Ru and the two ethylene carbons are visible real atoms; the 10 Cp* carbons stay hidden inside the abbreviation.
+        assert_eq!(sites.iter().filter(|s| s.visible()).count(), 3);
+        assert_eq!(sites.iter().filter(|s| s.in_doc()).count(), 13);
+        // The Cp* abbreviation anchor produces visible ink bounds inside the canvas and is clickable.
+        assert_eq!(anchors.len(), 1);
+        let canvas = Rectangle::with_size(Size::new(320., 180.));
+        assert!(anchors[0].bounds.is_within(&canvas));
+        let cursor = mouse::Cursor::Available(anchors[0].bounds.center());
+        assert_eq!(
+            drawing.hit(&State::default(), canvas, cursor),
+            Some(anchors[0].representative)
+        );
+    }
+
+    #[test]
+    fn unbonded_contracted_cp_renders_with_finite_coordinates() {
+        let mut src = reshiki_model::document::Document::default();
+        let cp = src.add_atom("C", reshiki_model::document::Point::new(0., 0.));
+        let src = reshiki_model::ligands::replace(&src, cp, "Cp*").unwrap();
+        let json = serde_json::to_string(&src).unwrap();
+
+        let molecule = renmr::structure::parse(&json).unwrap();
+        assert_eq!(parts(&molecule).len(), 1);
+        assert_eq!(molecule.attachments.len(), 1);
+        assert!(molecule.attachments[0].endpoint.is_none());
+        let drawing = Drawing {
+            molecule: &molecule,
+            focus: None,
+            selected: None,
+            labels: vec![],
+        };
+        let (sites, anchors) = drawing.compute_layout(Size::new(260., 160.));
+        assert!(
+            sites
+                .iter()
+                .all(|s| s.point.x.is_finite() && s.point.y.is_finite())
+        );
+        assert_eq!(anchors.len(), 1);
+        assert!(anchors[0].bounds.x.is_finite() && anchors[0].bounds.y.is_finite());
     }
 }

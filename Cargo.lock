@@ -1434,9 +1434,9 @@ checksum = "14269ee362009550495e20650ff3c2bca14a8147fe251e216760381ffed90b6f"
 
 [[package]]
 name = "i_overlay"
-version = "9.1.0"
+version = "9.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "913fd692c02408adc76cead636f8e7e07c705f8b995a8b54b454b995e8e197d5"
+checksum = "a30d80d539888b17422f35c3a7d9ab85d535975860c91cca17d01d24616bc363"
 dependencies = [
  "i_float",
  "i_key_sort",
@@ -3135,7 +3135,7 @@ dependencies = [
 [[package]]
 name = "reshiki-chemistry"
 version = "0.1.0"
-source = "git+https://github.com/Ameyanagi/ReShiki?rev=590f0618d4bee968e4e95df8c7cc3dadf1500bff#590f0618d4bee968e4e95df8c7cc3dadf1500bff"
+source = "git+https://github.com/Ameyanagi/ReShiki?rev=f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9#f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9"
 dependencies = [
  "cosmolkit-inchi",
  "miniz_oxide 0.8.9",
@@ -3152,17 +3152,17 @@ dependencies = [
 [[package]]
 name = "reshiki-depict-math"
 version = "0.1.0"
-source = "git+https://github.com/Ameyanagi/ReShiki?rev=590f0618d4bee968e4e95df8c7cc3dadf1500bff#590f0618d4bee968e4e95df8c7cc3dadf1500bff"
+source = "git+https://github.com/Ameyanagi/ReShiki?rev=f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9#f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9"
 
 [[package]]
 name = "reshiki-metafile"
 version = "0.1.0"
-source = "git+https://github.com/Ameyanagi/ReShiki?rev=590f0618d4bee968e4e95df8c7cc3dadf1500bff#590f0618d4bee968e4e95df8c7cc3dadf1500bff"
+source = "git+https://github.com/Ameyanagi/ReShiki?rev=f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9#f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9"
 
 [[package]]
 name = "reshiki-model"
 version = "0.1.0"
-source = "git+https://github.com/Ameyanagi/ReShiki?rev=590f0618d4bee968e4e95df8c7cc3dadf1500bff#590f0618d4bee968e4e95df8c7cc3dadf1500bff"
+source = "git+https://github.com/Ameyanagi/ReShiki?rev=f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9#f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9"
 dependencies = [
  "base64",
  "i_overlay",
@@ -3192,12 +3192,12 @@ dependencies = [
 [[package]]
 name = "reshiki-process-heap"
 version = "0.1.0"
-source = "git+https://github.com/Ameyanagi/ReShiki?rev=590f0618d4bee968e4e95df8c7cc3dadf1500bff#590f0618d4bee968e4e95df8c7cc3dadf1500bff"
+source = "git+https://github.com/Ameyanagi/ReShiki?rev=f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9#f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9"
 
 [[package]]
 name = "reshiki-qcdata"
 version = "0.1.0"
-source = "git+https://github.com/Ameyanagi/ReShiki?rev=590f0618d4bee968e4e95df8c7cc3dadf1500bff#590f0618d4bee968e4e95df8c7cc3dadf1500bff"
+source = "git+https://github.com/Ameyanagi/ReShiki?rev=f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9#f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9"
 dependencies = [
  "base64",
  "glam",
@@ -4115,7 +4115,7 @@ checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 [[package]]
 name = "usvg"
 version = "0.45.1"
-source = "git+https://github.com/Ameyanagi/ReShiki?rev=590f0618d4bee968e4e95df8c7cc3dadf1500bff#590f0618d4bee968e4e95df8c7cc3dadf1500bff"
+source = "git+https://github.com/Ameyanagi/ReShiki?rev=f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9#f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9"
 dependencies = [
  "base64",
  "data-url",

@@ -218,15 +218,30 @@ fn describe_structure(out: &mut String, m: &structure::Molecule) {
             }
         }
     }
-    writeln!(out, "   Net charge {charge}").unwrap();
-    out.push_str("Bonds by drawing ID (– single, = double, ≡ triple, ~ aromatic)\n");
+    let unentered_metal = !m.attachments.is_empty()
+        && m.atoms
+            .iter()
+            .any(|a| structure::is_metal(&a.element) && a.charge == 0);
+    if unentered_metal && charge != 0 {
+        writeln!(
+            out,
+            "   Atom-charge sum {charge} (metal oxidation states unentered)"
+        )
+        .unwrap();
+    } else {
+        writeln!(out, "   Net charge {charge}").unwrap();
+    }
+    out.push_str(
+        "Bonds by drawing ID (– single, = double, ≡ triple, ~ aromatic/partial, → dative)\n",
+    );
     for row in m.bonds.chunks(8) {
         for b in row {
             let bond = match b.order {
                 1 => "–",
                 2 => "=",
                 3 => "≡",
-                4 => "~",
+                4 | 7 => "~",
+                5 => "→",
                 _ => "?",
             };
             let a = &m.atoms[b.a];
@@ -234,6 +249,31 @@ fn describe_structure(out: &mut String, m: &structure::Molecule) {
             write!(out, "  {}{}{bond}{}{}", a.element, a.id, z.element, z.id).unwrap();
         }
         out.push('\n');
+    }
+    let haptic: Vec<_> = m
+        .attachments
+        .iter()
+        .filter_map(|att| Some((att.endpoint?, att)))
+        .collect();
+    if !haptic.is_empty() {
+        out.push_str("Haptic / multi-center attachments\n");
+        for (ep, att) in haptic {
+            let a = &m.atoms[ep];
+            let list = att
+                .members
+                .iter()
+                .map(|&i| format!("{}{}", m.atoms[i].element, m.atoms[i].id))
+                .collect::<Vec<_>>()
+                .join(",");
+            writeln!(
+                out,
+                "  {}{}⋯η{}({list})",
+                a.element,
+                a.id,
+                att.members.len()
+            )
+            .unwrap();
+        }
     }
 }
 
