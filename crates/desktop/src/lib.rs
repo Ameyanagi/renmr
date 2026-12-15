@@ -5,6 +5,7 @@ mod export;
 mod molecule;
 pub mod platform;
 pub mod plot;
+mod project;
 mod view;
 mod work;
 pub use work::{Msg, Workspace};

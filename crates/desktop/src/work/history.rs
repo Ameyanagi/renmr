@@ -121,7 +121,7 @@ impl Workspace {
             return Task::none();
         };
         self.cancel();
-        let current = self.capture(s.action, s.target);
+        let current = self.capture(s.action, s.target.min(self.docs.len().saturating_sub(1)));
         if redo {
             self.snapshots.push(current);
         } else {

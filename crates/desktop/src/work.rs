@@ -4,7 +4,7 @@ pub use coupled::{Coupled, Splitting};
 mod history;
 use history::Snapshot;
 mod measure;
-pub(crate) use measure::Picks;
+pub(crate) use measure::{Picks, SavedMeasurements};
 use plot::Tool;
 
 use super::{platform, plot};
@@ -21,13 +21,13 @@ use std::sync::{
 
 /// Evidence on the original axis. Retain it when the user applies this
 /// exact offset so the study can distinguish a choice from a live suggestion.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ReferenceMarker {
-    pub standard: &'static str,
+    pub standard: std::borrow::Cow<'static, str>,
     pub observed: f64,
     pub target: f64,
     pub evidence: String,
-    pub reason: &'static str,
+    pub reason: std::borrow::Cow<'static, str>,
 }
 
 impl ReferenceMarker {
@@ -46,7 +46,7 @@ impl ReferenceMarker {
                 "Si pair and solvent"
             };
             return Some(Self {
-                standard: m.standard,
+                standard: std::borrow::Cow::Borrowed(m.standard),
                 observed: m.observed_ppm,
                 target: m.target_ppm,
                 evidence: format!(
@@ -54,7 +54,7 @@ impl ReferenceMarker {
                     positions(observed),
                     positions(expected)
                 ),
-                reason: m.reason,
+                reason: std::borrow::Cow::Borrowed(m.reason),
             });
         }
         let m = process::carbon_reference(spectrum)?;
@@ -70,11 +70,11 @@ impl ReferenceMarker {
             None => "One isolated line within 4 ppm of zero.".into(),
         };
         Some(Self {
-            standard: m.standard,
+            standard: std::borrow::Cow::Borrowed(m.standard),
             observed: m.observed_ppm,
             target: m.target_ppm,
             evidence,
-            reason: m.reason,
+            reason: std::borrow::Cow::Borrowed(m.reason),
         })
     }
 }
@@ -124,6 +124,7 @@ pub struct Document {
     pub view: plot::View,
     pub analysis: Option<Arc<Analysis>>,
     pub include: bool,
+    pub(crate) linked: bool,
 }
 impl Document {
     fn defaults(raw: &Dataset) -> Options {
@@ -133,7 +134,7 @@ impl Document {
             ..Default::default()
         }
     }
-    fn new(name: String, raw: Arc<Dataset>, settings: Options) -> Result<Self> {
+    pub(crate) fn new(name: String, raw: Arc<Dataset>, settings: Options) -> Result<Self> {
         let (mut spectrum, estimated) = process::process_with_estimates(&raw, &settings)?;
         let picks = Picks::new(&raw, &spectrum);
         // Refine the tail warning before quality assessment. The inspector
@@ -196,6 +197,7 @@ impl Document {
             view: Default::default(),
             analysis: None,
             include: false,
+            linked: false,
         };
         doc.regroup();
         doc.repick();
@@ -203,7 +205,7 @@ impl Document {
     }
     // Keep all picks, including likely artifacts. Partition once per threshold
     // change so keyboard navigation, table rows and ring membership agree.
-    fn repick(&mut self) {
+    pub(crate) fn repick(&mut self) {
         self.cross = process::peaks_2d(&self.spectrum, f64::from(self.pick_percent) / 100.)
             .into_iter()
             .take(500)
@@ -1023,6 +1025,7 @@ impl Rankings {
 #[derive(Clone, Debug)]
 pub enum Work {
     Load(Vec<Document>, Vec<String>),
+    RestoreStudy(Box<crate::project::RestoredStudy>),
     Process(Box<Document>, bool),
     Difference(Box<Document>),
     Coupled(Arc<Splitting>),
@@ -1184,6 +1187,7 @@ pub enum Msg {
     Cancel,
     Finished(u64, Result<Work>),
     Export(bool),
+    SaveStudy,
     SaveTutorial,
     Saved(Result<String>),
 }
@@ -1363,7 +1367,53 @@ fn example_set() -> Result<Vec<Document>> {
         )?,
     ])
 }
+#[cfg(not(target_arch = "wasm32"))]
+fn is_desktop_study_file(path: &std::path::Path) -> bool {
+    use std::io::{Read, Seek};
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > renmr::LIMIT {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0_u8; 4];
+    if file.read_exact(&mut magic).is_err() || &magic != b"PK\x03\x04" {
+        return false;
+    }
+    file.rewind().is_ok() && renmr::project::is_study_archive_reader(file)
+}
+
 fn prepare(files: Files) -> Result<Work> {
+    if files.len() > 1
+        && files.iter().any(|(path, data)| {
+            path.to_ascii_lowercase().ends_with(".renmr")
+                || (!data.is_empty() && renmr::project::is_study_archive(data))
+        })
+    {
+        return Err("Open a .renmr study on its own.".into());
+    }
+    if let [(path, data)] = files.as_slice() {
+        let is_ext = path.to_ascii_lowercase().ends_with(".renmr");
+        if !data.is_empty() {
+            if is_ext || renmr::project::is_study_archive(data) {
+                return Ok(Work::RestoreStudy(Box::new(crate::project::load(data)?)));
+            }
+        } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let p = std::path::Path::new(path);
+                let is_study = is_ext || is_desktop_study_file(p);
+                if is_study {
+                    let bytes =
+                        std::fs::read(p).map_err(|e| format!("Could not read {path}: {e}"))?;
+                    return Ok(Work::RestoreStudy(Box::new(crate::project::load(&bytes)?)));
+                }
+            }
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let imported = if files.iter().all(|(_, b)| b.is_empty()) {
         files
@@ -1474,6 +1524,55 @@ impl Workspace {
     pub fn can_back(&self) -> bool {
         !self.zooms.is_empty()
     }
+    pub(crate) fn is_linked(&self, d: &Document) -> bool {
+        self.demo || d.include || d.linked
+    }
+    pub(crate) fn apply_study(&mut self, study: crate::project::RestoredStudy) {
+        let count = study.docs.len();
+        self.cancel();
+        if !self.demo && !self.docs.is_empty() {
+            self.checkpoint("open study");
+        } else {
+            self.snapshots.clear();
+            self.redos.clear();
+        }
+        self.simulation = Default::default();
+        self.docs = study.docs;
+        self.active = 0;
+        self.demo = false;
+        self.zooms.clear();
+        self.errors.clear();
+        self.results = None;
+        self.closed = false;
+        self.formula = study.formula;
+        self.status.clear();
+        self.set_structure(study.source);
+        let structure_note = std::mem::take(&mut self.status);
+        self.select(study.active);
+        self.overlay = study.overlay;
+        self.tab = if self.molecule.is_some() {
+            Tab::Structure
+        } else if count > 1 {
+            Tab::Experiments
+        } else {
+            Tab::Structure
+        };
+        let noun = if count == 1 {
+            "experiment"
+        } else {
+            "experiments"
+        };
+        let mut status = format!("Opened study · {count} {noun}");
+        if !structure_note.is_empty() {
+            status.push_str(" · ");
+            status.push_str(&structure_note);
+        }
+        for note in study.notes {
+            status.push_str(" · ");
+            status.push_str(&note);
+        }
+        self.status = status;
+    }
     pub fn replace_structure(&mut self, source: String) {
         if source != self.source {
             self.checkpoint("structure change");
@@ -1556,7 +1655,7 @@ impl Workspace {
             .docs
             .iter()
             .enumerate()
-            .filter(|(_, doc)| (self.demo || doc.include) && doc.hsqc())
+            .filter(|(_, doc)| self.is_linked(doc) && doc.hsqc())
             .flat_map(|(i, doc)| {
                 doc.cross
                     .iter()
@@ -1600,7 +1699,7 @@ impl Workspace {
         }
         self.docs
             .iter()
-            .filter(|doc| (doc.include || self.demo) && doc.spectrum.axes[0].nucleus == "1H")
+            .filter(|doc| self.is_linked(doc) && doc.spectrum.axes[0].nucleus == "1H")
             .filter_map(|doc| doc.analysis.as_ref())
             .flat_map(|a| a.fit.unexplained_ppm.iter().copied())
             .filter(|&p| (x - p).abs() < 0.015)
@@ -1613,7 +1712,7 @@ impl Workspace {
         self.docs
             .iter()
             .enumerate()
-            .filter(|(_, s)| (s.include || self.demo) && s.spectrum.axes.len() == 1)
+            .filter(|(_, s)| self.is_linked(s) && s.spectrum.axes.len() == 1)
             .flat_map(|(i, s)| {
                 let axis = &s.spectrum.axes[0];
                 if axis.nucleus == "13C" {
@@ -1652,7 +1751,7 @@ impl Workspace {
         if d.analysis.is_some() {
             return d.site(x);
         }
-        let selected = |s: &&Document| self.demo || s.include;
+        let selected = |s: &&Document| self.is_linked(s);
         let h = if let Some(y) = y
             && d.hsqc()
         {
@@ -2555,7 +2654,7 @@ impl Workspace {
                 let site = self.atom;
                 self.select(i);
                 if let Some(id) = site
-                    && (self.demo || self.docs[i].include)
+                    && self.is_linked(&self.docs[i])
                 {
                     let d = &self.docs[i];
                     if let Some((x, y)) = self.linked_pair(id) {
@@ -3166,6 +3265,7 @@ impl Workspace {
                 }
                 self.checkpoint("experiment selection");
                 self.docs[i].include = !self.docs[i].include;
+                self.docs[i].linked = false;
                 self.simulation = Default::default();
                 self.sheet = Sheet::Signals;
                 self.atom = None;
@@ -3525,6 +3625,9 @@ impl Workspace {
                         );
                         self.library_hits = Some(search);
                     }
+                    Ok(Work::RestoreStudy(study)) => {
+                        self.apply_study(*study);
+                    }
                     Ok(Work::Load(docs, errors)) => {
                         if self.demo {
                             self.docs.clear();
@@ -3737,6 +3840,26 @@ impl Workspace {
                     return self.update(Msg::Picked(Ok(pending)));
                 }
             }
+            Msg::SaveStudy => match crate::project::prepare_save(self) {
+                Ok(pending) => {
+                    let unsaved_fits = pending.has_unsaved_fits;
+                    return Task::perform(
+                        async move {
+                            let (name, bytes) = pending.encode()?;
+                            let saved = platform::save(name, bytes).await?;
+                            Ok(if unsaved_fits {
+                                format!(
+                                    "{saved} · spin fits and search results are not saved (export report to archive them)"
+                                )
+                            } else {
+                                saved
+                            })
+                        },
+                        Msg::Saved,
+                    );
+                }
+                Err(e) => self.status = e,
+            },
             Msg::SaveTutorial => {
                 let tutorial = include_bytes!("../../../docs/ReNMR-DE.html");
                 return Task::perform(

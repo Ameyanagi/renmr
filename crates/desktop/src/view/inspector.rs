@@ -1344,7 +1344,7 @@ impl Workspace {
                                 ));
                             }
                             if self.docs.iter().any(|s| {
-                                (self.demo || s.include)
+                                self.is_linked(s)
                                     && s.spectrum.axes.len() == 1
                                     && s.shared_carbon_window(y, d)
                             }) {

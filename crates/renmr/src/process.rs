@@ -4,7 +4,7 @@ use rustfft::FftPlanner;
 use std::f64::consts::{PI, TAU};
 
 /// Smoothing model for one-dimensional real channels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BaselineMethod {
     #[default]
     Robust,
@@ -12,7 +12,8 @@ pub enum BaselineMethod {
     Arpls,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Options {
     /// Allow automatic phase and baseline correction on an imported 1D spectrum.
     /// Default off so opening a previously processed file preserves the data.
@@ -71,7 +72,7 @@ impl Default for Options {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Peak {
     pub ppm: f64,
     pub height: f64,

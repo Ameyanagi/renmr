@@ -1,0 +1,560 @@
+//! Save and reopen multi-experiment `.renmr` study archives.
+use crate::{
+    export, plot,
+    work::{AreaBasis, Document, ReferenceMarker, SavedMeasurements, Workspace},
+};
+use renmr::{
+    Dataset, Result,
+    process::{Options, Peak},
+    project::{FORMAT, VERSION, read_datasets, read_manifest, write_archive},
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::Arc};
+
+const MAX_HISTORY_ENTRIES: usize = 4096;
+
+#[derive(Clone, Debug)]
+pub struct RestoredStudy {
+    pub docs: Vec<Document>,
+    pub active: usize,
+    pub overlay: Option<usize>,
+    pub source: String,
+    pub formula: String,
+    pub notes: Vec<String>,
+}
+
+/// Lightweight snapshot created synchronously in `update()` so DEFLATE
+/// compression runs off the UI event handler.
+pub(crate) struct PendingSave {
+    filename: String,
+    manifest: Manifest,
+    datasets: Vec<Arc<Dataset>>,
+    pub has_unsaved_fits: bool,
+}
+
+impl PendingSave {
+    pub(crate) fn encode(self) -> Result<(String, Vec<u8>)> {
+        let manifest_bytes = serde_json::to_vec_pretty(&self.manifest)
+            .map_err(|e| format!("Could not encode study manifest: {e}"))?;
+        let refs: Vec<&Dataset> = self.datasets.iter().map(Arc::as_ref).collect();
+        let archive = write_archive(&manifest_bytes, &refs)?;
+        Ok((self.filename, archive))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", content = "anchor", rename_all = "snake_case")]
+enum SavedAreaBasis {
+    Ratio,
+    Manual(f64),
+    Example(f64),
+    Model(f64),
+}
+
+impl From<AreaBasis> for SavedAreaBasis {
+    fn from(basis: AreaBasis) -> Self {
+        match basis {
+            AreaBasis::Ratio => Self::Ratio,
+            AreaBasis::Manual(a) => Self::Manual(a),
+            AreaBasis::Example(a) => Self::Example(a),
+            AreaBasis::Model(a) => Self::Model(a),
+        }
+    }
+}
+
+impl From<SavedAreaBasis> for AreaBasis {
+    fn from(basis: SavedAreaBasis) -> Self {
+        match basis {
+            SavedAreaBasis::Ratio => Self::Ratio,
+            SavedAreaBasis::Manual(a) => Self::Manual(a),
+            SavedAreaBasis::Example(a) => Self::Example(a),
+            SavedAreaBasis::Model(a) => Self::Model(a),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedView {
+    x: [f64; 2],
+    y: [f64; 2],
+    gain: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedDoc {
+    name: String,
+    include: bool,
+    #[serde(default)]
+    linked: bool,
+    settings: Options,
+    #[serde(default)]
+    history: Vec<Options>,
+    #[serde(default)]
+    marker: Option<ReferenceMarker>,
+    #[serde(default)]
+    coupled_excluded: Vec<String>,
+    pick_percent: u8,
+    #[serde(default)]
+    pick_edits: BTreeMap<usize, Option<Peak>>,
+    area_units: usize,
+    area_basis: SavedAreaBasis,
+    area_reference: Option<f64>,
+    custom_ranges: bool,
+    adjusted_signals: bool,
+    #[serde(default)]
+    adjusted_groups: Vec<(f64, f64, f64, f64)>,
+    integral_units: Option<usize>,
+    integral_basis: SavedAreaBasis,
+    region_reference: Option<usize>,
+    regions: Vec<(f64, f64, f64)>,
+    view: SavedView,
+    difference: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ManifestHeader {
+    format: String,
+    version: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    format: String,
+    version: u32,
+    active: usize,
+    overlay: Option<usize>,
+    source: String,
+    #[serde(default)]
+    formula: String,
+    docs: Vec<SavedDoc>,
+}
+
+fn canonical_passive_nucleus(label: &str) -> Result<&'static str> {
+    match label {
+        "1H" => Ok("1H"),
+        "13C" => Ok("13C"),
+        "15N" => Ok("15N"),
+        "19F" => Ok("19F"),
+        "31P" => Ok("31P"),
+        "11B" => Ok("11B"),
+        "29Si" => Ok("29Si"),
+        other => Err(format!("Unsupported excluded coupling nucleus '{other}'.")),
+    }
+}
+
+fn validate_options(opts: &Options, label: usize) -> Result<()> {
+    if !matches!(opts.zero_fill, 1 | 2 | 4 | 8) {
+        return Err(format!(
+            "Unsupported zero-fill factor {} in experiment {label}.",
+            opts.zero_fill
+        ));
+    }
+    if !(4..=2048).contains(&opts.baseline_anchors) {
+        return Err(format!(
+            "Invalid baseline anchor count in experiment {label}."
+        ));
+    }
+    if opts.lb_hz.is_some_and(|v| !v.is_finite() || v < 0.0) {
+        return Err(format!("Invalid line broadening in experiment {label}."));
+    }
+    if ![
+        opts.phase0,
+        opts.phase1,
+        opts.indirect_phase0,
+        opts.indirect_phase1,
+        opts.shift_ppm,
+        opts.indirect_shift_ppm,
+    ]
+    .into_iter()
+    .all(f64::is_finite)
+    {
+        return Err(format!(
+            "Non-finite processing parameter in experiment {label}."
+        ));
+    }
+    Ok(())
+}
+
+fn validate_marker(marker: &ReferenceMarker, label: usize) -> Result<()> {
+    if !marker.observed.is_finite() || !marker.target.is_finite() {
+        return Err(format!(
+            "Invalid reference marker coordinates in experiment {label}."
+        ));
+    }
+    Ok(())
+}
+
+fn validate_basis(basis: &SavedAreaBasis, label: usize) -> Result<()> {
+    let ok = match *basis {
+        SavedAreaBasis::Ratio => true,
+        SavedAreaBasis::Manual(a) | SavedAreaBasis::Example(a) | SavedAreaBasis::Model(a) => {
+            a.is_finite()
+        }
+    };
+    if !ok {
+        return Err(format!("Invalid integral basis in experiment {label}."));
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_save(w: &Workspace) -> Result<PendingSave> {
+    if w.docs.is_empty() {
+        return Err("Open at least one spectrum before saving a study.".into());
+    }
+    let has_unsaved_fits = w.results.is_some()
+        || !w.simulation.edits.is_empty()
+        || w.simulation.model.is_some()
+        || w.docs.iter().any(|d| {
+            d.analysis.is_some()
+                || d.mixture.is_some()
+                || d.coupled.result.is_some()
+                || !d.parked.edits.is_empty()
+                || d.parked.model.is_some()
+        });
+    let docs: Vec<SavedDoc> = w
+        .docs
+        .iter()
+        .map(|d| SavedDoc {
+            name: d.name.clone(),
+            include: d.include,
+            linked: d.linked || w.demo,
+            settings: d.settings.clone(),
+            history: d.history.clone(),
+            marker: d.marker.clone(),
+            coupled_excluded: d.coupled.excluded.iter().map(|&n| n.to_owned()).collect(),
+            pick_percent: d.pick_percent,
+            pick_edits: d.picks.raw_edits().clone(),
+            area_units: d.area_units,
+            area_basis: d.area_basis.into(),
+            area_reference: d.area_reference,
+            custom_ranges: d.custom_ranges,
+            adjusted_signals: d.adjusted_signals,
+            adjusted_groups: if d.adjusted_signals {
+                d.groups
+                    .iter()
+                    .map(|g| (g.ppm, g.interval_ppm[0], g.interval_ppm[1], g.area))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            integral_units: d.integral_units,
+            integral_basis: d.integral_basis.into(),
+            region_reference: d.region_reference,
+            regions: d.regions.clone(),
+            view: SavedView {
+                x: d.view.x,
+                y: d.view.y,
+                gain: d.view.gain,
+            },
+            difference: d.difference.clone(),
+        })
+        .collect();
+    let active = w.active.min(docs.len() - 1);
+    let manifest = Manifest {
+        format: FORMAT.to_owned(),
+        version: VERSION,
+        active,
+        overlay: w.overlay.filter(|&i| i < docs.len()),
+        source: w.source.clone(),
+        formula: w.formula.clone(),
+        docs,
+    };
+    let datasets = w.docs.iter().map(|d| d.raw.clone()).collect();
+    let filename = export::filename(&w.docs[active], "study.renmr");
+    Ok(PendingSave {
+        filename,
+        manifest,
+        datasets,
+        has_unsaved_fits,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn save(w: &Workspace) -> Result<(String, Vec<u8>)> {
+    prepare_save(w)?.encode()
+}
+
+pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
+    let manifest_bytes = read_manifest(bytes)?;
+    let header: ManifestHeader = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("Invalid study manifest header: {e}"))?;
+    if header.format != FORMAT {
+        return Err("Not a ReNMR study archive.".into());
+    }
+    if header.version != VERSION {
+        return Err(format!(
+            "Unsupported .renmr study version {} (this build reads version {VERSION}).",
+            header.version
+        ));
+    }
+    let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("Invalid study manifest: {e}"))?;
+    if manifest.docs.is_empty() {
+        return Err("Study archive has no experiments.".into());
+    }
+    for (i, saved) in manifest.docs.iter().enumerate() {
+        let label = i + 1;
+        validate_options(&saved.settings, label)?;
+        if saved.history.len() > MAX_HISTORY_ENTRIES {
+            return Err(format!(
+                "Processing history in experiment {label} exceeds limit."
+            ));
+        }
+        for prev in &saved.history {
+            validate_options(prev, label)?;
+        }
+        if let Some(m) = &saved.marker {
+            validate_marker(m, label)?;
+        }
+        validate_basis(&saved.area_basis, label)?;
+        validate_basis(&saved.integral_basis, label)?;
+        if saved.area_reference.is_some_and(|v| !v.is_finite()) {
+            return Err(format!("Invalid area reference in experiment {label}."));
+        }
+        for &(hi, lo, area) in &saved.regions {
+            if !hi.is_finite() || !lo.is_finite() || !area.is_finite() || hi <= lo {
+                return Err(format!("Invalid integral region in experiment {label}."));
+            }
+        }
+        for &(ppm, lo, hi, area) in &saved.adjusted_groups {
+            if !ppm.is_finite()
+                || !lo.is_finite()
+                || !hi.is_finite()
+                || !area.is_finite()
+                || hi <= lo
+            {
+                return Err(format!(
+                    "Invalid edited signal window in experiment {label}."
+                ));
+            }
+        }
+    }
+
+    let datasets = read_datasets(bytes, manifest.docs.len())?;
+    let mut docs = Vec::with_capacity(manifest.docs.len());
+    let mut notes = Vec::new();
+    for (i, (saved, raw)) in manifest.docs.into_iter().zip(datasets).enumerate() {
+        let label = i + 1;
+        let mut doc = Document::new(saved.name, Arc::new(raw), saved.settings)?;
+        doc.include = saved.include;
+        doc.linked = saved.linked;
+        if !saved.history.is_empty() {
+            doc.history = saved.history;
+        }
+        if saved.marker.is_some() {
+            doc.marker = saved.marker;
+        }
+        for nuc in &saved.coupled_excluded {
+            let canonical = canonical_passive_nucleus(nuc)?;
+            if !doc.coupled.excluded.contains(&canonical) {
+                doc.coupled.excluded.push(canonical);
+            }
+        }
+        let pick_percent = saved.pick_percent.clamp(1, 100);
+        if doc.pick_percent != pick_percent {
+            doc.pick_percent = pick_percent;
+            doc.repick();
+        }
+        doc.difference = saved.difference;
+
+        let max_index = doc.spectrum.data.len();
+        let axis = &doc.spectrum.axes[0];
+        let step = axis.step_ppm().max(1e-6);
+        for (&key, peak) in &saved.pick_edits {
+            if key >= max_index {
+                return Err(format!(
+                    "Peak edit index out of bounds in experiment {label}."
+                ));
+            }
+            if let Some(p) = peak {
+                if p.index != key || !p.ppm.is_finite() || !p.height.is_finite() {
+                    return Err(format!("Malformed manual peak edit in experiment {label}."));
+                }
+                let expected_ppm = axis.ppm(p.index);
+                if (p.ppm - expected_ppm).abs() > step * 1.5 {
+                    return Err(format!(
+                        "Manual peak shift does not match its index in experiment {label}."
+                    ));
+                }
+            }
+        }
+
+        if let Some(note) = doc.restore_measurements(SavedMeasurements {
+            edits: saved.pick_edits,
+            custom_ranges: saved.custom_ranges,
+            adjusted_signals: saved.adjusted_signals,
+            adjusted_groups: saved.adjusted_groups,
+            regions: saved.regions,
+            area_units: saved.area_units,
+            area_basis: saved.area_basis.into(),
+            area_reference: saved.area_reference,
+            integral_units: saved.integral_units,
+            integral_basis: saved.integral_basis.into(),
+            region_reference: saved.region_reference,
+        }) {
+            notes.push(format!("{}: {note}", doc.name));
+        }
+
+        if saved.view.x[0].is_finite()
+            && saved.view.x[1].is_finite()
+            && (0.0..=1.0).contains(&saved.view.x[0])
+            && (0.0..=1.0).contains(&saved.view.x[1])
+            && saved.view.x[0] < saved.view.x[1]
+            && saved.view.y[0].is_finite()
+            && saved.view.y[1].is_finite()
+            && (0.0..=1.0).contains(&saved.view.y[0])
+            && (0.0..=1.0).contains(&saved.view.y[1])
+            && saved.view.y[0] < saved.view.y[1]
+            && saved.view.gain.is_finite()
+            && (0.05..=200.0).contains(&saved.view.gain)
+        {
+            doc.view = plot::View {
+                x: saved.view.x,
+                y: saved.view.y,
+                gain: saved.view.gain,
+            };
+        }
+        docs.push(doc);
+    }
+    let active = manifest.active.min(docs.len() - 1);
+    let overlay = manifest.overlay.filter(|&i| {
+        i < docs.len()
+            && i != active
+            && docs[active].spectrum.axes.len() == 1
+            && docs[i].spectrum.axes.len() == 1
+    });
+    Ok(RestoredStudy {
+        docs,
+        active,
+        overlay,
+        source: manifest.source,
+        formula: manifest.formula,
+        notes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Msg, plot::Action};
+
+    #[test]
+    fn study_archive_round_trips_applied_signal_bounds_and_report() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        assert!(w.docs.len() >= 3);
+        let had_hsqc = w.correlation(&w.docs[0], w.docs[0].groups[0].ppm).is_some();
+
+        // Drive real user edits through Msg: enter Integrate, resize the first
+        // signal range, calibrate it to 3 H, and apply back to Signals.
+        let _ = w.update(Msg::Integration);
+        assert!(!w.docs[0].regions.is_empty());
+        let (hi, lo, _) = w.docs[0].regions[0];
+        let _ = w.update(Msg::Plot(Action::Resize(0, hi + 0.03, lo)));
+        assert!(w.docs[0].custom_ranges);
+        assert!((w.docs[0].regions[0].0 - (hi + 0.03)).abs() < 1e-6);
+        assert!(lo < hi);
+        let _ = w.update(Msg::Units(3));
+        let _ = w.update(Msg::ApplySignalRanges);
+        assert!(w.docs[0].adjusted_signals);
+        assert!(!w.docs[0].custom_ranges);
+        let expected_interval = w.docs[0].groups[0].interval_ppm;
+        let expected_area = w.docs[0].groups[0].area;
+        let expected_rel = w.docs[0].relative_integral(0);
+
+        // Also record an excluded heteronuclear coupling partner.
+        w.docs[0].coupled.excluded.push("31P");
+
+        let (filename, bytes) = save(&w).expect("save study");
+        assert!(filename.ends_with(".renmr"));
+        assert!(renmr::project::is_study_archive(&bytes));
+
+        let mut fresh = Workspace::default();
+        let study = load(&bytes).expect("reopen study");
+        assert!(study.notes.is_empty(), "{:?}", study.notes);
+        fresh.apply_study(study);
+
+        assert_eq!(fresh.docs.len(), w.docs.len());
+        assert!(fresh.docs[0].adjusted_signals);
+        assert_eq!(fresh.docs[0].groups[0].interval_ppm, expected_interval);
+        assert!((fresh.docs[0].groups[0].area - expected_area).abs() < 1e-12);
+        assert_eq!(fresh.docs[0].relative_integral(0), expected_rel);
+        assert_eq!(fresh.docs[0].coupled.excluded, vec!["31P"]);
+
+        // Demo proximity links survive reopen without silently adding spectra to fit evidence.
+        assert_eq!(
+            fresh
+                .correlation(&fresh.docs[0], fresh.docs[0].groups[0].ppm)
+                .is_some(),
+            had_hsqc
+        );
+        assert!(!fresh.docs[1].include);
+        assert!(!fresh.docs[2].include);
+    }
+
+    #[test]
+    fn study_archive_preserves_cleared_integrals_and_is_undoable() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let _ = w.update(Msg::Integration);
+        let _ = w.update(Msg::Clear);
+        assert!(w.docs[0].custom_ranges && w.docs[0].regions.is_empty());
+
+        let (_, bytes) = save(&w).expect("save cleared study");
+
+        // Open over a non-demo workspace with a different structure so Undo is tested.
+        let mut existing = Workspace::default();
+        let _ = existing.update(Msg::Demo);
+        existing.demo = false;
+        existing.replace_structure("CCO".into());
+        existing.apply_study(load(&bytes).expect("reopen"));
+        assert!(existing.docs[0].custom_ranges && existing.docs[0].regions.is_empty());
+        assert_ne!(existing.source, "CCO");
+        assert!(existing.can_restore());
+        assert_eq!(existing.undo_name(), Some("open study"));
+
+        let _ = existing.update(Msg::Restore);
+        assert_eq!(existing.source, "CCO");
+    }
+
+    #[test]
+    fn study_archive_rejects_future_version_without_v1_fields() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let future_manifest = br#"{"format":"renmr-study","version":99,"future_only":true}"#;
+        let bytes = write_archive(future_manifest, &[w.docs[0].raw.as_ref()]).unwrap();
+        let err = load(&bytes).unwrap_err();
+        assert!(err.contains("Unsupported .renmr study version 99"), "{err}");
+    }
+
+    #[test]
+    fn study_archive_restores_2d_pick_threshold_and_clears_prior_simulation() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let two_d = w
+            .docs
+            .iter()
+            .position(|d| d.spectrum.axes.len() == 2)
+            .expect("demo includes 2D HSQC");
+        w.docs[two_d].pick_percent = 75;
+        w.docs[two_d].repick();
+        let expected_cross = w.docs[two_d].cross.len();
+
+        let (_, bytes) = save(&w).expect("save study");
+        let mut target = Workspace::default();
+        let _ = target.update(Msg::Demo);
+        target
+            .simulation
+            .edits
+            .insert(crate::SimulationField::Shift(0), "1.23".into());
+        let mut study = load(&bytes).expect("reopen study");
+        study.active = two_d;
+        target.apply_study(study);
+
+        assert_eq!(target.active, two_d);
+        assert_eq!(target.docs[two_d].pick_percent, 75);
+        assert_eq!(target.docs[two_d].cross.len(), expected_cross);
+        assert!(target.docs[0].parked.edits.is_empty());
+        assert!(target.simulation.edits.is_empty());
+    }
+}
