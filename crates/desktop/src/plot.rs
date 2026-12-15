@@ -82,6 +82,7 @@ pub struct Plot<'a> {
     pub secondary_start: usize,
     pub cross: &'a [Peak2D],
     pub groups: &'a [Multiplet],
+    pub signal_tags: Vec<([f64; 2], &'static str)>,
     pub assignments: Vec<(f64, String)>,
     pub integral_scale: Option<f64>,
     pub checks: &'a [Option<process::IntegralDiagnostics>],
@@ -1613,9 +1614,21 @@ impl<'a> Plot<'a> {
         });
         let mut requests = Vec::new();
         let mut values = Vec::new();
+        let mut used_tags = vec![false; self.signal_tags.len()];
         for (_, intensity, ppm, px, site) in &peaks {
             let (ppm, px) = (*ppm, *px);
-            let (tag, color) = if let Some(site) = site.as_deref() {
+            let user_tag = self
+                .signal_tags
+                .iter()
+                .enumerate()
+                .find(|(idx, ([lo, hi], _))| !used_tags[*idx] && (*lo..=*hi).contains(&ppm))
+                .map(|(idx, (_, label))| {
+                    used_tags[idx] = true;
+                    *label
+                });
+            let (tag, color) = if let Some(tag) = user_tag {
+                (tag, PREVIEW)
+            } else if let Some(site) = site.as_deref() {
                 (site, if site.ends_with('?') { MUTED } else { BLUE })
             } else if carbon_solvent.is_some_and(|center| (ppm - center).abs() < 0.02) {
                 ("CDCl₃?", MUTED)
@@ -1911,6 +1924,7 @@ mod tests {
             true_scale: false,
             overlay: None,
             groups: &[],
+            signal_tags: vec![],
             assignments: vec![],
             simulation: None,
             component: None,

@@ -1,7 +1,10 @@
 //! Save and reopen multi-experiment `.renmr` study archives.
 use crate::{
     export, plot,
-    work::{AreaBasis, Document, ReferenceMarker, SavedMeasurements, Workspace},
+    work::{
+        AreaBasis, Document, MultipletOverride, ReferenceMarker, SavedMeasurements, SignalTag,
+        Workspace,
+    },
 };
 use renmr::{
     Dataset, Result,
@@ -103,6 +106,12 @@ struct SavedDoc {
     adjusted_signals: bool,
     #[serde(default)]
     adjusted_groups: Vec<(f64, f64, f64, f64)>,
+    #[serde(default)]
+    custom_groups: Vec<renmr::spin::Multiplet>,
+    #[serde(default)]
+    signal_tags: Vec<(f64, SignalTag)>,
+    #[serde(default)]
+    multiplet_overrides: Vec<MultipletOverride>,
     integral_units: Option<usize>,
     integral_basis: SavedAreaBasis,
     region_reference: Option<usize>,
@@ -237,6 +246,13 @@ pub(crate) fn prepare_save(w: &Workspace) -> Result<PendingSave> {
             } else {
                 Vec::new()
             },
+            custom_groups: if d.adjusted_signals {
+                d.groups.clone()
+            } else {
+                Vec::new()
+            },
+            signal_tags: d.signal_tags.clone(),
+            multiplet_overrides: d.multiplet_overrides.clone(),
             integral_units: d.integral_units,
             integral_basis: d.integral_basis.into(),
             region_reference: d.region_reference,
@@ -328,6 +344,52 @@ pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
                 ));
             }
         }
+        for (idx, g) in saved.custom_groups.iter().enumerate() {
+            if g.label.is_empty()
+                || g.label.len() > 16
+                || !g.ppm.is_finite()
+                || !g.area.is_finite()
+                || !g.interval_ppm[0].is_finite()
+                || !g.interval_ppm[1].is_finite()
+                || g.interval_ppm[1] <= g.interval_ppm[0]
+                || !(g.interval_ppm[0]..=g.interval_ppm[1]).contains(&g.ppm)
+                || g.j_hz.is_some_and(|j| !j.is_finite() || j <= 0.0)
+            {
+                return Err(format!(
+                    "Invalid custom multiplet entry in experiment {label}."
+                ));
+            }
+            if idx > 0 {
+                let prev = &saved.custom_groups[idx - 1];
+                if g.ppm >= prev.ppm || g.interval_ppm[1] > prev.interval_ppm[0] {
+                    return Err(format!(
+                        "Custom multiplets must be strictly descending and non-overlapping in experiment {label}."
+                    ));
+                }
+            }
+        }
+        for &(ppm, _) in &saved.signal_tags {
+            if !ppm.is_finite() {
+                return Err(format!(
+                    "Invalid signal tag position in experiment {label}."
+                ));
+            }
+        }
+        for ov in &saved.multiplet_overrides {
+            if !ov.ppm.is_finite()
+                || ov
+                    .label
+                    .as_ref()
+                    .is_some_and(|l| l.is_empty() || l.len() > 16)
+                || ov.j_hz.len() > 4
+                || ov
+                    .j_hz
+                    .iter()
+                    .any(|&j| !j.is_finite() || !(0.1..=500.0).contains(&j))
+            {
+                return Err(format!("Invalid multiplet override in experiment {label}."));
+            }
+        }
     }
 
     let datasets = read_datasets(bytes, manifest.docs.len())?;
@@ -384,6 +446,9 @@ pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
             custom_ranges: saved.custom_ranges,
             adjusted_signals: saved.adjusted_signals,
             adjusted_groups: saved.adjusted_groups,
+            custom_groups: saved.custom_groups,
+            signal_tags: saved.signal_tags,
+            multiplet_overrides: saved.multiplet_overrides,
             regions: saved.regions,
             area_units: saved.area_units,
             area_basis: saved.area_basis.into(),

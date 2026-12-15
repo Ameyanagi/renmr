@@ -936,15 +936,21 @@ fn text_report(
         .unwrap();
         for m in groups {
             let missing = d.picks.omission(m.interval_ppm);
-            let pattern = if missing.is_some() {
+            let ov = d.multiplet_override(m.ppm);
+            let pattern = if let Some(lbl) = ov.and_then(|o| o.label.as_deref()) {
+                lbl
+            } else if missing.is_some() {
                 "Incomplete"
             } else {
                 &m.label
             };
-            let j = m
-                .j_hz
-                .filter(|_| missing.is_none())
-                .map_or_else(|| "—".into(), |v| format!("{v:.3}"));
+            let j = if ov.is_some_and(|o| !o.j_hz.is_empty() || o.label.is_some()) {
+                d.display_j_text(m, 3).unwrap_or_else(|| "—".into())
+            } else {
+                m.j_hz
+                    .filter(|_| missing.is_none())
+                    .map_or_else(|| "—".into(), |v| format!("{v:.3}"))
+            };
             let reading = d.area_reading(m, reference);
             let value = reading
                 .value
@@ -953,13 +959,18 @@ fn text_report(
             if let Some(missing) = missing {
                 notes.push(missing.note());
             }
-            if reading.origin != "Unexplained" {
+            if let Some(tag) = d.signal_tag(m.ppm) {
+                notes.push(format!("{} (tagged)", tag.label()));
+            } else if reading.origin != "Unexplained" {
                 notes.push(reading.origin.to_owned());
             } else if reading.discrepancy {
                 notes.push(match reading.expected_ratio {
                 Some(ratio) => format!("Area ratio differs by >15% from model ratio {ratio:.2} · check reference, overlap or relaxation"),
                 None => "Differs by >15% from model H · check normalization, overlap or relaxation".into()
             });
+            }
+            if ov.is_some() {
+                notes.push("Manual multiplet override".into());
             }
             if m.additional_lines > 0 {
                 notes.push(format!(
@@ -1836,6 +1847,8 @@ mod tests {
             analysis: None,
             include: false,
             linked: false,
+            signal_tags: vec![],
+            multiplet_overrides: vec![],
         };
         let (name, bytes) = encode(&d, false, "", None);
         assert_eq!(name, "HSQC-spectrum.csv");

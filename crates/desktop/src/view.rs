@@ -609,6 +609,7 @@ impl Workspace {
                     .filter(|_| !self.hide_residual && preview.is_none())
                     .map(|(_, r)| r.as_slice()),
                 groups: &d.groups,
+                signal_tags: d.tagged_intervals(),
                 cross: &d.cross,
                 secondary_start: d.secondary_start,
                 assignments: d

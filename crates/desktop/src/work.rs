@@ -19,6 +19,78 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+/// User-assigned non-analyte classification for a 1D signal or peak.
+/// Excluded from automatic H-count reference selection and marked in reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalTag {
+    Solvent,
+    Water,
+    Grease,
+    Impurity,
+}
+
+impl SignalTag {
+    pub const ALL: [Self; 4] = [Self::Solvent, Self::Water, Self::Grease, Self::Impurity];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Solvent => "Solvent",
+            Self::Water => "Water",
+            Self::Grease => "Grease",
+            Self::Impurity => "Impurity",
+        }
+    }
+}
+
+/// Manual multiplicity label and/or J-coupling override anchored to a 1D signal center.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MultipletOverride {
+    pub ppm: f64,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub j_hz: Vec<f64>,
+}
+
+impl MultipletOverride {
+    pub const LABELS: [&'static str; 9] = ["s", "d", "t", "q", "dd", "dt", "td", "m", "br s"];
+
+    pub fn parse_j_list(input: &str) -> Result<Vec<f64>> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for part in trimmed
+            .split([',', ';', '/'])
+            .flat_map(|s| s.split_whitespace())
+        {
+            if part.is_empty() {
+                continue;
+            }
+            let v: f64 = part.parse().map_err(|_| {
+                format!("Invalid J value '{part}'. Enter Hz values separated by commas.")
+            })?;
+            if !v.is_finite() || !(0.1..=500.0).contains(&v) {
+                return Err(format!(
+                    "J value {v} Hz is out of range (expected 0.1–500 Hz)."
+                ));
+            }
+            out.push(v);
+        }
+        if out.len() > 4 {
+            return Err("Enter at most 4 J coupling values.".into());
+        }
+        out.sort_by(|a, b| b.total_cmp(a));
+        Ok(out)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.label.is_none() && self.j_hz.is_empty()
+    }
+}
+
 /// Evidence on the original axis. Retain it when the user applies this
 /// exact offset so the study can distinguish a choice from a live suggestion.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -125,6 +197,8 @@ pub struct Document {
     pub analysis: Option<Arc<Analysis>>,
     pub include: bool,
     pub(crate) linked: bool,
+    pub(crate) signal_tags: Vec<(f64, SignalTag)>,
+    pub(crate) multiplet_overrides: Vec<MultipletOverride>,
 }
 impl Document {
     fn defaults(raw: &Dataset) -> Options {
@@ -198,6 +272,8 @@ impl Document {
             analysis: None,
             include: false,
             linked: false,
+            signal_tags: Vec::new(),
+            multiplet_overrides: Vec::new(),
         };
         doc.regroup();
         doc.repick();
@@ -401,7 +477,84 @@ impl Analysis {
     }
 }
 impl Document {
+    pub(crate) fn annotation_tol(&self) -> f64 {
+        self.spectrum
+            .axes
+            .first()
+            .map_or(1e-4, |a| (a.step_ppm() * 2.0).max(1e-4))
+    }
+    pub fn signal_tag(&self, ppm: f64) -> Option<SignalTag> {
+        let tol = self.annotation_tol();
+        if let Some((_, tag)) = self
+            .signal_tags
+            .iter()
+            .filter(|(p, _)| (*p - ppm).abs() <= tol)
+            .min_by(|a, b| (a.0 - ppm).abs().total_cmp(&(b.0 - ppm).abs()))
+        {
+            return Some(*tag);
+        }
+        // Match any peak or shift inside a tagged multiplet group's full integration window.
+        let g = self
+            .groups
+            .iter()
+            .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&ppm))?;
+        self.signal_tags
+            .iter()
+            .find(|(p, _)| (*p - g.ppm).abs() <= tol)
+            .map(|(_, tag)| *tag)
+    }
+    pub fn multiplet_override(&self, ppm: f64) -> Option<&MultipletOverride> {
+        let tol = self.annotation_tol();
+        self.multiplet_overrides
+            .iter()
+            .filter(|o| (o.ppm - ppm).abs() <= tol)
+            .min_by(|a, b| (a.ppm - ppm).abs().total_cmp(&(b.ppm - ppm).abs()))
+    }
+    pub fn display_multiplet_code<'a>(&'a self, g: &'a spin::Multiplet) -> &'a str {
+        self.multiplet_override(g.ppm)
+            .and_then(|o| o.label.as_deref())
+            .unwrap_or(&g.label)
+    }
+    pub fn display_j_values(&self, g: &spin::Multiplet) -> Vec<f64> {
+        if let Some(o) = self.multiplet_override(g.ppm) {
+            if !o.j_hz.is_empty() {
+                return o.j_hz.clone();
+            }
+            // If the user overrode the multiplicity label without setting manual J,
+            // do not contradict the new label with an automatic J from the old pattern.
+            if o.label.is_some() {
+                return Vec::new();
+            }
+        }
+        g.j_hz.into_iter().collect()
+    }
+    pub fn display_j_text(&self, g: &spin::Multiplet, decimals: usize) -> Option<String> {
+        let vals = self.display_j_values(g);
+        (!vals.is_empty()).then(|| {
+            vals.into_iter()
+                .map(|j| format!("{j:.decimals$}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+    }
+    pub fn tagged_intervals(&self) -> Vec<([f64; 2], &'static str)> {
+        let tol = self.annotation_tol();
+        self.signal_tags
+            .iter()
+            .map(|&(p, tag)| {
+                let interval = self
+                    .groups
+                    .iter()
+                    .find(|g| (g.ppm - p).abs() <= tol)
+                    .map_or([p - tol, p + tol], |g| g.interval_ppm);
+                (interval, tag.label())
+            })
+            .collect()
+    }
     pub fn origin(&self, ppm: f64) -> &'static str {
+        if let Some(tag) = self.signal_tag(ppm) {
+            return tag.label();
+        }
         if self
             .carbon_solvent()
             .is_some_and(|c| (ppm - c).abs() * self.spectrum.axes[0].frequency_mhz < 37.)
@@ -1113,6 +1266,14 @@ pub enum Msg {
     RestoreOmitted(f64),
     AutoIntegrals,
     ApplySignalRanges,
+    TagSignal(f64, Option<SignalTag>),
+    ToggleMultipletEditor,
+    SetMultipletLabel(f64, Option<String>),
+    EditMultipletJ(f64, String),
+    ApplyMultipletJ(f64),
+    SplitSignal(f64),
+    MergeNextSignal(f64),
+    ResetSignalGrouping,
     RemoveRegion(usize),
     RegionReference(usize),
     Units(usize),
@@ -1254,6 +1415,8 @@ pub struct Workspace {
     pub tab: Tab,
     pub selected: Option<f64>,
     pub indirect_selected: Option<f64>,
+    pub(crate) j_draft: Option<(f64, String)>,
+    pub(crate) edit_multiplet: bool,
     pub atom: Option<u64>,
     pub molecule: Option<structure::Molecule>,
     pub source: String,
@@ -1922,6 +2085,7 @@ impl Workspace {
             .selected
             .and_then(|p| self.linked_site(d, p, self.indirect_selected));
         self.tool = Tool::Zoom;
+        self.j_draft = None;
         self.cache.clear();
     }
     fn cancel(&mut self) {
@@ -2599,6 +2763,11 @@ impl Workspace {
                 if d.area_reference == Some(p) {
                     return self.update(Msg::AutoArea);
                 }
+                if d.signal_tag(p).is_some() {
+                    self.status =
+                        "Clear the signal tag before using it as the H-count reference.".into();
+                    return Task::none();
+                }
                 let Some(i) = d.groups.iter().position(|g| g.ppm == p && g.area > 0.) else {
                     return Task::none();
                 };
@@ -2763,6 +2932,14 @@ impl Workspace {
             | Msg::Clear
             | Msg::ApplySignalRanges
             | Msg::AutoIntegrals => return self.edit_regions(msg),
+            Msg::TagSignal(..)
+            | Msg::ToggleMultipletEditor
+            | Msg::SetMultipletLabel(..)
+            | Msg::EditMultipletJ(..)
+            | Msg::ApplyMultipletJ(_)
+            | Msg::SplitSignal(_)
+            | Msg::MergeNextSignal(_)
+            | Msg::ResetSignalGrouping => return self.edit_signals(msg),
             Msg::Plot(a) => {
                 match a {
                     plot::Action::View(v) => self.change_view(v),
@@ -3823,6 +4000,14 @@ impl Workspace {
                             d.history.push(old.settings.clone())
                         }
                         d.include = old.include;
+                        d.linked = old.linked;
+                        d.signal_tags = old.signal_tags.clone();
+                        d.multiplet_overrides = old.multiplet_overrides.clone();
+                        let mut annotation_notes =
+                            d.reanchor_annotations(offset, &old.groups, &old.peaks);
+                        if old.adjusted_signals {
+                            annotation_notes.push("manual grouping reset");
+                        }
                         d.reset_area();
                         // Partner decoupling is specific to the acquisition, not to phase or baseline.
                         d.coupled.excluded = std::mem::take(&mut old.coupled.excluded);
@@ -3895,8 +4080,13 @@ impl Workspace {
                         if self.docs[self.active].spectrum.axes.len() == 1 {
                             self.selected = selection;
                         }
+                        let extra_notes = if annotation_notes.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", annotation_notes.join(" · "))
+                        };
                         self.status = format!(
-                            "Spectrum updated{}{normalization}",
+                            "Spectrum updated{}{normalization}{extra_notes}",
                             phase_change.unwrap_or_default()
                         );
                         // Return keyboard shortcuts to the spectrum after Enter.

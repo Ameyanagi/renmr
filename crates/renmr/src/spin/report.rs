@@ -2,7 +2,7 @@
 
 use crate::{Dataset, process};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Multiplet {
     pub ppm: f64,
     /// s, d, t, q, or m when the dominant lines do not fit a simple pattern.
