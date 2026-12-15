@@ -200,16 +200,20 @@ fn status_text<'a>(s: &str) -> El<'a> {
     let c = if s.starts_with("Assigning ") || s.starts_with("Assigned ") || s.starts_with("Copied ")
     {
         TEAL
-    } else if s.starts_with("Opened")
-        || s.starts_with("Fit complete")
-        || s.starts_with("Example")
-        || s.ends_with("restored")
-        || s.starts_with("Screened")
-        || s.starts_with("Spectrum updated")
-        || s.starts_with("Unassigned")
-        || s.starts_with("Reassigned")
-        || s.starts_with("Cleared manual")
-        || s.starts_with("SI check")
+    } else if !s.contains("failed")
+        && (s.starts_with("Opened")
+            || s.starts_with("Fit complete")
+            || s.starts_with("Example")
+            || s.ends_with("restored")
+            || s.starts_with("Screened")
+            || s.starts_with("Spectrum updated")
+            || s.starts_with("Applied processing")
+            || s.starts_with("Comparing ")
+            || s.starts_with("Cleared spectrum")
+            || s.starts_with("Unassigned")
+            || s.starts_with("Reassigned")
+            || s.starts_with("Cleared manual")
+            || s.starts_with("SI check"))
     {
         MUTED
     } else {
@@ -428,9 +432,10 @@ impl Workspace {
             };
             // Reserve the legend while phasing so the first preview does not
             // move or recreate the canvas under an active drag.
+            let has_overlays = !self.overlays.is_empty() && d.spectrum.axes.len() == 1;
             if phase_mode
                 || d.difference.is_some()
-                || self.overlay.is_some()
+                || has_overlays
                 || traces.is_some()
                 || preview.is_some()
             {
@@ -441,11 +446,13 @@ impl Workspace {
                         .style(surface(INK)),
                     txt(
                         if preview.is_some() {
-                            "Applied"
+                            "Applied".into()
                         } else if d.difference.is_some() {
-                            "Difference"
+                            "Difference".into()
+                        } else if has_overlays {
+                            shorten(&self.trace_label_for(self.active), 16)
                         } else {
-                            "Measured"
+                            "Measured".into()
                         },
                         12.,
                         INK
@@ -506,21 +513,23 @@ impl Workspace {
                             .font(MED),
                         );
                 }
-                if let Some(i) = self.overlay {
-                    layers = layers.push(check(
-                        &format!(
-                            "{} · {}",
-                            shorten(&sample(&self.docs[i]), 22),
-                            if d.difference.is_some() {
-                                "same scale"
-                            } else {
-                                "normalized"
-                            }
-                        ),
-                        true,
-                        Msg::Overlay(i),
-                        VIOLET,
-                    ));
+                if has_overlays {
+                    let max_chips = if w < 780. { 2 } else { 3 };
+                    for &i in self.overlays.iter().take(max_chips) {
+                        if self.docs.get(i).is_some() {
+                            layers = layers.push(check(
+                                &shorten(&self.trace_label_for(i), 15),
+                                true,
+                                Msg::Overlay(i),
+                                plot::stack_color(self.overlay_color_slot(i)),
+                            ));
+                        }
+                    }
+                    if self.overlays.len() > max_chips {
+                        layers =
+                            layers.push(sub(format!("+{} more", self.overlays.len() - max_chips)));
+                    }
+                    layers = layers.push(ghost("Clear", Msg::ClearOverlays));
                 }
                 if traces.is_some() && !self.hide_simulation && preview.is_none() {
                     let offset = self.fit_offset;
@@ -549,10 +558,7 @@ impl Workspace {
                                     .width(40),
                             );
                     }
-                    if w < 740.
-                        || (part.is_some() && w < 860.)
-                        || self.overlay.is_some()
-                        || preview.is_some()
+                    if w < 740. || (part.is_some() && w < 860.) || has_overlays || preview.is_some()
                     {
                         work = work.push(container(layers).padding([2, 20]));
                         layers = compare;
@@ -565,13 +571,89 @@ impl Workspace {
                     && traces.is_none()
                     && preview.is_none()
                     && w > 585.
-                    && self.overlay.is_none()
+                    && !has_overlays
                 {
                     layers = layers.push(gap()).push(sub(
                         "Shift-click to set pivot    ·    Drag vertically to phase",
                     ));
                 }
-                work = work.push(container(layers).padding([2, 20]));
+                work = work.push(container(layers.wrap()).padding([2, 20]));
+                if has_overlays {
+                    use crate::work::{StackMode, StackScale};
+                    let mode_btn = |m: StackMode| {
+                        let on = self.stack.mode == m;
+                        button(txt(m.label(), 12., if on { BLUE } else { INK }).font(MED))
+                            .padding([3, 7])
+                            .style(flat(on))
+                            .on_press(Msg::StackMode(m))
+                    };
+                    let is_diff = d.difference.is_some();
+                    let same_scale = is_diff || self.stack.scale == StackScale::TrueScale;
+                    let norm_btn = button(
+                        txt(
+                            "Normalized",
+                            12.,
+                            if !same_scale {
+                                TEAL
+                            } else if is_diff {
+                                LINE
+                            } else {
+                                MUTED
+                            },
+                        )
+                        .font(MED),
+                    )
+                    .padding([3, 7])
+                    .style(flat(!same_scale))
+                    .on_press_maybe((!is_diff).then_some(Msg::StackScale(StackScale::Normalized)));
+                    let same_btn = button(
+                        txt("Same scale", 12., if same_scale { TEAL } else { MUTED }).font(MED),
+                    )
+                    .padding([3, 7])
+                    .style(flat(same_scale))
+                    .on_press(Msg::StackScale(StackScale::TrueScale));
+                    let mut bar = row![
+                        mode_btn(StackMode::Overlay),
+                        mode_btn(StackMode::Vertical),
+                        mode_btn(StackMode::Staggered),
+                        sep(),
+                        hint(
+                            norm_btn,
+                            if is_diff {
+                                "Difference spectra always share one scale"
+                            } else {
+                                "Scale each trace to the same peak height for shape comparison"
+                            }
+                        ),
+                        hint(
+                            same_btn,
+                            "Share one amplitude scale (compare concentrations only when scans, receiver gain and processing match)"
+                        ),
+                    ]
+                    .align_y(Center)
+                    .spacing(4);
+                    if same_scale && self.stack_acquisition_mismatch() && w > 880. {
+                        bar = bar.push(hint(
+                            txt("Scans/gain differ", 11., WARN).font(MED),
+                            "Compared acquisitions have different scan counts or receiver gains; raw amplitudes are not calibrated concentrations.",
+                        ));
+                    }
+                    if self.stack.mode != StackMode::Overlay && w > 640. {
+                        bar = bar.push(sep()).push(sub("Spacing")).push(
+                            iced::widget::slider(20..=120, self.stack.spacing, Msg::StackSpacing)
+                                .step(5_u8)
+                                .width(72),
+                        );
+                    }
+                    if self.stack.mode == StackMode::Staggered && w > 760. {
+                        bar = bar.push(sub("Skew")).push(
+                            iced::widget::slider(0..=35, self.stack.stagger, Msg::StackStagger)
+                                .step(2_u8)
+                                .width(60),
+                        );
+                    }
+                    work = work.push(container(bar.wrap()).padding([2, 20]));
+                }
             }
             let s = &d.spectrum;
             let f2_ext = (s.axes.len() == 2)
@@ -656,7 +738,19 @@ impl Workspace {
                 data: s,
                 preview,
                 true_scale: d.difference.is_some(),
-                overlay: self.overlay.map(|i| self.docs[i].spectrum.as_ref()),
+                active_label: self.trace_label_for(self.active),
+                overlays: self
+                    .overlays
+                    .iter()
+                    .filter_map(|&i| {
+                        self.docs.get(i).map(|doc| plot::OverlayTrace {
+                            data: doc.spectrum.as_ref(),
+                            label: self.trace_label_for(i),
+                            color: plot::stack_color(self.overlay_color_slot(i)),
+                        })
+                    })
+                    .collect(),
+                stack: self.stack,
                 f2_trace: f2_ext.filter(|_| f2_in_range).map(|(_, ds)| ds.as_ref()),
                 f1_trace: f1_ext.filter(|_| f1_in_range).map(|(_, ds)| ds.as_ref()),
                 volumes_2d: &d.volumes_2d,

@@ -57,7 +57,7 @@ Use **Simulation → Fit mixture…** to fit multiple quantum reference profiles
 | NMRPipe | Uniform 1D and 2D quadrature data | Fully transformed 1D and 2D with real indirect axis. No partial transforms |
 | UCSF / Sparky | — | Tiled real 1D and 2D. Synthetic tests |
 
-For a Varian 1D array of one delay or decoupler offset, open **Experiments** to select individual traces in acquisition order. Each step keeps the recorded setting, including repeats.
+For a Varian 1D array of one delay or decoupler offset (or any set of matching-nucleus 1D spectra), open **Experiments** to select individual traces, switch by nucleus group, or choose **Stack all** to compare traces in **Overlay**, **Vertical Stack**, or **Staggered** array view with **Normalized** or **Same scale** amplitude scaling. Use **Process → Apply to compared / all spectra** to propagate compatible phase, baseline, line broadening and edited shift settings across matching 1D spectra in one undoable batch (preserving individual shifts unless edited and adapting safely between raw and vendor-processed data). Each step keeps the recorded setting, including repeats.
 
 Support is specific to these layouts. No 3D or higher-dimensional analysis, NUS reconstruction, or universal vendor compatibility is claimed. The file import budget is 512 MiB per selected native path or unpacked ZIP. A browser selection shares one 512 MiB budget. Processing and zero filling require additional RAM.
 

@@ -123,6 +123,92 @@ pub enum TraceSource {
 
 pub const MAX_VOLUMES_2D: usize = 512;
 
+/// Layout mode when comparing multiple 1D spectra of the same nucleus.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum StackMode {
+    /// Draw all compared 1D spectra on a single shared baseline.
+    #[default]
+    Overlay,
+    /// Stack each spectrum on its own vertically separated baseline.
+    Vertical,
+    /// Oblique staggered array (vertical + horizontal offset per trace).
+    Staggered,
+}
+
+impl StackMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overlay => "Overlay",
+            Self::Vertical => "Stack",
+            Self::Staggered => "Staggered",
+        }
+    }
+}
+
+/// Intensity scaling mode across overlaid or stacked 1D spectra.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum StackScale {
+    /// Normalize each spectrum independently to match the active spectrum's peak height.
+    #[default]
+    Normalized,
+    /// Share one absolute intensity scale across all displayed spectra.
+    TrueScale,
+}
+
+pub const DEFAULT_STACK_SPACING: u8 = 65;
+pub const DEFAULT_STACK_STAGGER: u8 = 12;
+
+const fn default_stack_spacing() -> u8 {
+    DEFAULT_STACK_SPACING
+}
+
+const fn default_stack_stagger() -> u8 {
+    DEFAULT_STACK_STAGGER
+}
+
+/// Display settings for multi-spectrum 1D overlay, vertical stack, and staggered views.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct StackSettings {
+    #[serde(default)]
+    pub mode: StackMode,
+    #[serde(default)]
+    pub scale: StackScale,
+    /// Vertical separation between adjacent stacked baselines in percent (20..=120).
+    #[serde(default = "default_stack_spacing")]
+    pub spacing: u8,
+    /// Total horizontal skew across a staggered array in percent of plot width (0..=35).
+    #[serde(default = "default_stack_stagger")]
+    pub stagger: u8,
+}
+
+impl Default for StackSettings {
+    fn default() -> Self {
+        Self {
+            mode: StackMode::Overlay,
+            scale: StackScale::Normalized,
+            spacing: DEFAULT_STACK_SPACING,
+            stagger: DEFAULT_STACK_STAGGER,
+        }
+    }
+}
+
+impl StackSettings {
+    pub fn clamped(self) -> Self {
+        Self {
+            mode: self.mode,
+            scale: self.scale,
+            spacing: self.spacing.clamp(20, 120),
+            stagger: self.stagger.clamp(0, 35),
+        }
+    }
+}
+
 /// User-defined rectangular 2D cross-peak volume integration box.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct VolumeBox2D {
@@ -1671,6 +1757,7 @@ pub enum Work {
     Load(Vec<Document>, Vec<String>),
     RestoreStudy(Box<crate::project::RestoredStudy>),
     Process(Box<Document>, bool),
+    BatchProcess(Vec<(usize, Document)>, usize, Vec<String>),
     Difference(Box<Document>),
     Coupled(Arc<Splitting>),
     Fit(Arc<Analysis>),
@@ -1754,6 +1841,13 @@ pub enum Msg {
     Choice(usize, String),
     AddChoice,
     Overlay(usize),
+    StackAllSameNucleus,
+    ClearOverlays,
+    StackMode(StackMode),
+    StackScale(StackScale),
+    StackSpacing(u8),
+    StackStagger(u8),
+    BatchApplyProcessing,
     Step(i32),
     Escape,
     Shortcut(iced::keyboard::Key, iced::keyboard::Modifiers),
@@ -1870,6 +1964,7 @@ pub enum Msg {
     ToggleFigureInsets,
     ToggleFigureFit,
     ToggleFigureStructure,
+    ToggleFigureOverlays,
     ToggleFigureOutlineText,
     SaveFigure,
     CopyFigureSvg,
@@ -1927,6 +2022,7 @@ struct SiteTrace {
 struct FigurePreviewCache {
     fingerprint: u64,
     spectrum: std::sync::Weak<Dataset>,
+    overlays: Vec<std::sync::Weak<Dataset>>,
     f2_trace: Option<std::sync::Weak<Dataset>>,
     f1_trace: Option<std::sync::Weak<Dataset>>,
     analysis: Option<std::sync::Weak<Analysis>>,
@@ -1966,7 +2062,9 @@ pub struct Workspace {
     pub library_hits: Option<Arc<renmr::shiftdb::Search>>,
     pub compare: bool,
     pub choices: Vec<String>,
-    pub overlay: Option<usize>,
+    pub overlays: Vec<usize>,
+    pub stack_order: Vec<usize>,
+    pub stack: StackSettings,
     snapshots: Vec<Snapshot>,
     redos: Vec<Snapshot>,
     zooms: Vec<plot::View>,
@@ -2010,6 +2108,227 @@ pub struct Workspace {
     pending: Files,
     stop: Arc<AtomicBool>,
 }
+/// Map batch processing options from the active 1D document onto `target` without
+/// damaging phase/baseline/window across raw vs. vendor-processed mismatches, without
+/// sending phase angles to real-only processed spectra, and preserving each target's
+/// individual `shift_ppm` unless the user explicitly edited the shift field.
+pub(crate) fn options_for_target(
+    base: &Options,
+    active_applied: &Options,
+    active_raw: bool,
+    target: &Document,
+) -> Options {
+    let shift_edited = (base.shift_ppm - active_applied.shift_ppm).abs() > 1e-9;
+    let baseline_edited = base.baseline != active_applied.baseline
+        || base.baseline_method != active_applied.baseline_method
+        || base.baseline_anchors != active_applied.baseline_anchors;
+    let mut out = target.settings.clone();
+    match (active_raw, !target.raw.processed) {
+        // Both raw FIDs: propagate full 1D processing settings, preserving individual shift unless edited.
+        (true, true) => {
+            out.baseline = base.baseline;
+            out.baseline_method = base.baseline_method;
+            out.baseline_anchors = base.baseline_anchors;
+            out.mixed_sign = base.mixed_sign;
+            out.zero_fill = base.zero_fill;
+            out.lb_hz = base.lb_hz;
+            out.auto_reference = base.auto_reference;
+            out.auto_phase = base.auto_phase;
+            out.phase0 = base.phase0;
+            out.phase1 = base.phase1;
+            out.reprocess_1d = false;
+            if shift_edited {
+                out.shift_ppm = base.shift_ppm;
+            }
+        }
+        // Both vendor-processed 1D: propagate baseline & signs; only copy phase if target supports 1D phasing.
+        (false, false) => {
+            out.baseline = base.baseline;
+            out.baseline_method = base.baseline_method;
+            out.baseline_anchors = base.baseline_anchors;
+            out.mixed_sign = base.mixed_sign;
+            if target.can_phase_1d {
+                out.auto_phase = base.auto_phase;
+                out.phase0 = base.phase0;
+                out.phase1 = base.phase1;
+            } else {
+                out.auto_phase = false;
+                out.phase0 = 0.0;
+                out.phase1 = 0.0;
+            }
+            out.zero_fill = 1;
+            out.lb_hz = None;
+            out.auto_reference = false;
+            out.reprocess_1d = out.baseline || out.auto_phase;
+            if shift_edited {
+                out.shift_ppm = base.shift_ppm;
+            }
+        }
+        // Mixed raw active -> processed target: keep target phase/window/zero-fill; only apply edited baseline/shift.
+        (true, false) => {
+            if baseline_edited {
+                out.baseline = base.baseline;
+                out.baseline_method = base.baseline_method;
+                out.baseline_anchors = base.baseline_anchors;
+            }
+            if !target.can_phase_1d {
+                out.auto_phase = false;
+                out.phase0 = 0.0;
+                out.phase1 = 0.0;
+            }
+            out.zero_fill = 1;
+            out.lb_hz = None;
+            out.auto_reference = false;
+            out.reprocess_1d = out.baseline || out.auto_phase;
+            if shift_edited {
+                out.shift_ppm = base.shift_ppm;
+            }
+        }
+        // Mixed processed active -> raw target: keep target phase/window/zero-fill/auto_reference; only apply edited baseline/shift.
+        (false, true) => {
+            if baseline_edited {
+                out.baseline = base.baseline;
+                out.baseline_method = base.baseline_method;
+                out.baseline_anchors = base.baseline_anchors;
+            }
+            out.reprocess_1d = false;
+            if shift_edited {
+                out.shift_ppm = base.shift_ppm;
+            }
+        }
+    }
+    out
+}
+
+struct ReprocessOutcome {
+    offset: f64,
+    phase_change: Option<String>,
+    normalization: &'static str,
+    annotation_notes: Vec<String>,
+    shared: bool,
+}
+
+fn merge_reprocessed_doc(old: &mut Document, mut d: Document, undo: bool) -> ReprocessOutcome {
+    if d.spectrum
+        .axes
+        .iter()
+        .zip(&old.spectrum.axes)
+        .all(|(a, b)| a.center_ppm == b.center_ppm && a.width_hz == b.width_hz)
+    {
+        d.view = old.view;
+    }
+    let offset = d.spectrum.axes[0].center_ppm - old.spectrum.axes[0].center_ppm;
+    let phase_change = if old.estimated_phase.is_some() && d.estimated_phase.is_some() {
+        let [a, b] = old.applied_phase();
+        let [u, v] = d.applied_phase();
+        ((u - a).abs() > 0.1 || (v - b).abs() > 0.1)
+            .then(|| format!(" · phase change {:+.1}° / {:+.1}°", u - a, v - b))
+    } else {
+        None
+    };
+    if d.settings.shift_ppm != 0. && d.settings.shift_ppm == old.settings.shift_ppm {
+        d.marker = old.marker.clone();
+    }
+    d.difference = old.difference.clone();
+    d.history = std::mem::take(&mut old.history);
+    if undo {
+        d.history.pop();
+    } else {
+        d.history.push(old.settings.clone())
+    }
+    d.include = old.include;
+    d.linked = old.linked;
+    if old.pick_percent != d.pick_percent {
+        d.pick_percent = old.pick_percent;
+        d.repick();
+    }
+    d.signal_tags = old.signal_tags.clone();
+    d.multiplet_overrides = old.multiplet_overrides.clone();
+    d.manual_assignments = old.manual_assignments.clone();
+    d.f2_trace = old.f2_trace.clone();
+    d.f1_trace = old.f1_trace.clone();
+    d.volumes_2d = old.volumes_2d.clone();
+    d.volume_reference = old.volume_reference;
+    d.volume_units = old.volume_units;
+    let indirect_offset = if d.spectrum.axes.len() == 2 && old.spectrum.axes.len() == 2 {
+        Some(d.spectrum.axes[1].center_ppm - old.spectrum.axes[1].center_ppm)
+    } else {
+        None
+    };
+    let dropped_volumes = indirect_offset.map_or(0, |y_off| d.recompute_volumes_2d(offset, y_off));
+    let mut annotation_notes =
+        d.reanchor_annotations(offset, indirect_offset, &old.groups, &old.peaks);
+    if dropped_volumes > 0 {
+        annotation_notes.push(format!(
+            "{dropped_volumes} 2D volume box{} outside sweep dropped",
+            if dropped_volumes == 1 { "" } else { "es" }
+        ));
+    }
+    if old.adjusted_signals {
+        annotation_notes.push("manual grouping reset".to_owned());
+    }
+    d.reset_area();
+    // Partner decoupling is specific to the acquisition, not to phase or baseline.
+    d.coupled.excluded = std::mem::take(&mut old.coupled.excluded);
+    let mut normalization = "";
+    // The demo also has a known count on its initial automatic pick.
+    if (old.area_reference.is_some() || old.area_calibrated())
+        && let Some(prior) = old.area_group()
+    {
+        let axis = &d.spectrum.axes[0];
+        let tolerance = (1. / axis.frequency_mhz)
+            .max(1.5 * axis.step_ppm().max(old.spectrum.axes[0].step_ppm()));
+        let mut near = d
+            .groups
+            .iter()
+            .filter(|g| g.area > 0. && (g.ppm - prior.ppm - offset).abs() <= tolerance);
+        if let Some(g) = near.next()
+            && near.next().is_none()
+        {
+            d.area_reference = Some(g.ppm);
+            d.area_basis = match old.area_basis {
+                AreaBasis::Model(_) => {
+                    normalization = " · model count cleared, confirm the reference again";
+                    AreaBasis::Ratio
+                }
+                AreaBasis::Manual(anchor) | AreaBasis::Example(anchor) => {
+                    // Keep the original calibrated area across consecutive
+                    // edits. A surviving center can hide a lost limb.
+                    let [a, b] = prior.interval_ppm;
+                    let [x, y] = g.interval_ppm;
+                    let before = old.peaks.iter().filter(|p| (a..=b).contains(*p));
+                    let after = d.peaks.iter().filter(|p| (x..=y).contains(*p));
+                    let unchanged = before.clone().count() == after.clone().count()
+                        && before
+                            .zip(after)
+                            .all(|(p, q)| (q - p - offset).abs() <= tolerance);
+                    if unchanged && (g.area - anchor).abs() <= 0.15 * anchor.abs() {
+                        old.area_basis
+                    } else {
+                        normalization = " · reference lines or area changed, confirm the count";
+                        AreaBasis::Ratio
+                    }
+                }
+                AreaBasis::Ratio => AreaBasis::Ratio,
+            };
+            if d.area_calibrated() {
+                d.area_units = old.area_units;
+            }
+        } else {
+            normalization = " · integration reference lost, reset to area ratios";
+        }
+    }
+    let shared = d.include;
+    *old = d;
+    ReprocessOutcome {
+        offset,
+        phase_change,
+        normalization,
+        annotation_notes,
+        shared,
+    }
+}
+
 fn example() -> Result<Document> {
     let raw = renmr::read(&[
         (
@@ -2243,6 +2562,187 @@ impl Workspace {
     pub(crate) fn is_linked(&self, d: &Document) -> bool {
         self.demo || d.include || d.linked
     }
+    /// Indices of all other open 1D documents sharing the same canonical nucleus as `idx`.
+    pub(crate) fn same_nucleus_1d_peers(&self, idx: usize) -> Vec<usize> {
+        let Some(active) = self.docs.get(idx) else {
+            return Vec::new();
+        };
+        if active.spectrum.axes.len() != 1 {
+            return Vec::new();
+        }
+        let nuc = active.spectrum.axes[0].nucleus.trim_start_matches('^');
+        self.docs
+            .iter()
+            .enumerate()
+            .filter(|&(j, other)| {
+                j != idx
+                    && other.spectrum.axes.len() == 1
+                    && other.spectrum.axes[0]
+                        .nucleus
+                        .trim_start_matches('^')
+                        .eq_ignore_ascii_case(nuc)
+            })
+            .map(|(j, _)| j)
+            .collect()
+    }
+    /// Group open documents by experiment / nucleus label in order of first appearance.
+    pub(crate) fn nucleus_groups(&self) -> Vec<(String, Vec<usize>)> {
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        for (i, d) in self.docs.iter().enumerate() {
+            let key = d.label();
+            if let Some((_, list)) = groups.iter_mut().find(|(k, _)| *k == key) {
+                list.push(i);
+            } else {
+                groups.push((key, vec![i]));
+            }
+        }
+        groups
+    }
+    /// Compact Bruker-aware display label for a single document (before duplicate disambiguation).
+    fn short_doc_label(d: &Document) -> String {
+        if let Some(step) = &d.raw.array_step {
+            let unit = if step.unit.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", step.unit)
+            };
+            return format!("{} = {}{unit}", step.parameter, step.value);
+        }
+        let mut parts = d.name.rsplit('/');
+        let leaf = parts.next().unwrap_or_default();
+        if let Some("pdata") = parts.next() {
+            format!("{} · processed {leaf}", parts.next().unwrap_or("Bruker"))
+        } else if !leaf.is_empty() {
+            leaf.to_owned()
+        } else {
+            d.name.clone()
+        }
+    }
+    /// Disambiguated trace label for stacked/staggered views and figure legends,
+    /// reusing Bruker `pdata` formatting and prepending the parent folder on duplicate names.
+    pub(crate) fn trace_label_for(&self, idx: usize) -> String {
+        let Some(d) = self.docs.get(idx) else {
+            return String::new();
+        };
+        let base = Self::short_doc_label(d);
+        if d.raw.array_step.is_some() {
+            return base;
+        }
+        let duplicated = self
+            .docs
+            .iter()
+            .enumerate()
+            .any(|(j, other)| j != idx && Self::short_doc_label(other) == base);
+        if !duplicated {
+            return base;
+        }
+        let trimmed = d
+            .name
+            .rsplit_once("/pdata/")
+            .map_or(d.name.as_str(), |(a, _)| a);
+        let parent = trimmed.rsplit_once('/').and_then(|(dir, _)| {
+            dir.rsplit('/')
+                .find(|s| !s.is_empty() && !s.ends_with(".zip"))
+        });
+        match parent {
+            Some(folder) => format!("{folder} · {base}"),
+            None => base,
+        }
+    }
+    /// Stable palette slot for `doc_idx` derived from its fixed position in `self.stack_order`.
+    pub(crate) fn overlay_color_slot(&self, doc_idx: usize) -> usize {
+        self.stack_order
+            .iter()
+            .position(|&i| i == doc_idx)
+            .unwrap_or(0)
+    }
+    /// Synchronize `self.overlays` from `self.stack_order`, pruning invalid, duplicate, or cross-nucleus entries.
+    pub(crate) fn prune_overlays(&mut self) {
+        let Some(active) = self.docs.get(self.active) else {
+            self.stack_order.clear();
+            self.overlays.clear();
+            return;
+        };
+        if active.spectrum.axes.len() != 1 {
+            self.stack_order.clear();
+            self.overlays.clear();
+            return;
+        }
+        let nuc = active.spectrum.axes[0]
+            .nucleus
+            .trim_start_matches('^')
+            .to_owned();
+        let mut clean_order = Vec::with_capacity(self.stack_order.len());
+        for &idx in &self.stack_order {
+            if !clean_order.contains(&idx)
+                && let Some(other) = self.docs.get(idx)
+                && other.spectrum.axes.len() == 1
+                && other.spectrum.axes[0]
+                    .nucleus
+                    .trim_start_matches('^')
+                    .eq_ignore_ascii_case(&nuc)
+            {
+                clean_order.push(idx);
+            }
+        }
+        let others: Vec<usize> = clean_order
+            .iter()
+            .copied()
+            .filter(|&idx| idx != self.active)
+            .collect();
+        if others.is_empty() {
+            self.stack_order.clear();
+            self.overlays.clear();
+        } else {
+            self.stack_order = clean_order;
+            self.overlays = others;
+        }
+    }
+    /// Target 1D document indices for batch processing: active + compared overlays when comparing,
+    /// otherwise active + all non-difference same-nucleus 1D peers.
+    pub(crate) fn batch_processing_targets(&self) -> Vec<usize> {
+        let Some(active) = self.docs.get(self.active) else {
+            return Vec::new();
+        };
+        if active.spectrum.axes.len() != 1 {
+            return Vec::new();
+        }
+        let mut targets = vec![self.active];
+        if !self.overlays.is_empty() {
+            for &idx in &self.overlays {
+                if idx != self.active && !targets.contains(&idx) && idx < self.docs.len() {
+                    targets.push(idx);
+                }
+            }
+        } else {
+            for idx in self.same_nucleus_1d_peers(self.active) {
+                if self.docs[idx].difference.is_none() {
+                    targets.push(idx);
+                }
+            }
+        }
+        targets
+    }
+    /// Whether compared spectra in Same Scale mode have differing acquisition scan counts or receiver gains.
+    pub(crate) fn stack_acquisition_mismatch(&self) -> bool {
+        let Some(active) = self.docs.get(self.active) else {
+            return false;
+        };
+        self.overlays.iter().any(|&i| {
+            self.docs.get(i).is_some_and(|other| {
+                active
+                    .raw
+                    .scans
+                    .zip(other.raw.scans)
+                    .is_some_and(|(a, b)| a != b)
+                    || active
+                        .raw
+                        .receiver_gain
+                        .zip(other.raw.receiver_gain)
+                        .is_some_and(|(a, b)| (a - b).abs() > 1e-6)
+            })
+        })
+    }
     pub(crate) fn apply_study(&mut self, study: crate::project::RestoredStudy) {
         let count = study.docs.len();
         self.cancel();
@@ -2335,7 +2835,15 @@ impl Workspace {
             }
         }
         self.select(study.active);
-        self.overlay = study.overlay;
+        if !study.overlays.is_empty() {
+            self.stack_order = std::iter::once(study.active)
+                .chain(study.overlays)
+                .collect();
+        } else {
+            self.stack_order.clear();
+        }
+        self.stack = study.stack.clamped();
+        self.prune_overlays();
         self.tab = if self.molecule.is_some() {
             Tab::Structure
         } else if count > 1 {
@@ -2841,6 +3349,19 @@ impl Workspace {
             }
             self.results = None;
         }
+        let prev_active = self.active;
+        let same_1d_nucleus = self
+            .docs
+            .get(prev_active)
+            .zip(self.docs.get(i))
+            .is_some_and(|(a, b)| {
+                a.spectrum.axes.len() == 1
+                    && b.spectrum.axes.len() == 1
+                    && a.spectrum.axes[0]
+                        .nucleus
+                        .trim_start_matches('^')
+                        .eq_ignore_ascii_case(b.spectrum.axes[0].nucleus.trim_start_matches('^'))
+            });
         self.simulation = std::mem::take(&mut self.docs[i].parked);
         self.active = i;
         self.background = false;
@@ -2857,7 +3378,12 @@ impl Workspace {
         self.library_hits = None;
         self.zooms.clear();
         self.last_zoom = None;
-        self.overlay = None;
+        if same_1d_nucleus {
+            self.prune_overlays();
+        } else {
+            self.stack_order.clear();
+            self.overlays.clear();
+        }
         self.sheet = if self.docs[i].coupled.result.is_some()
             || (self.docs[i].coupling_channel() && self.molecule.is_some())
         {
@@ -3221,12 +3747,156 @@ impl Workspace {
                 self.cache.clear();
             }
             Msg::Overlay(i) => {
-                self.overlay = if self.overlay == Some(i) {
-                    None
+                if i == self.active || i >= self.docs.len() {
+                    return Task::none();
+                }
+                let active = &self.docs[self.active];
+                let other = &self.docs[i];
+                if active.spectrum.axes.len() != 1
+                    || other.spectrum.axes.len() != 1
+                    || !active.spectrum.axes[0]
+                        .nucleus
+                        .trim_start_matches('^')
+                        .eq_ignore_ascii_case(
+                            other.spectrum.axes[0].nucleus.trim_start_matches('^'),
+                        )
+                {
+                    return Task::none();
+                }
+                if self.stack_order.is_empty() {
+                    self.stack_order = vec![self.active, i];
+                } else if let Some(pos) = self.stack_order.iter().position(|&idx| idx == i) {
+                    self.stack_order.remove(pos);
                 } else {
-                    Some(i)
-                };
+                    if !self.stack_order.contains(&self.active) {
+                        self.stack_order.insert(0, self.active);
+                    }
+                    self.stack_order.push(i);
+                }
+                self.prune_overlays();
                 self.cache.clear();
+            }
+            Msg::StackAllSameNucleus => {
+                let peers = self.same_nucleus_1d_peers(self.active);
+                if peers.is_empty() {
+                    return Task::none();
+                }
+                let all_present = peers.iter().all(|p| self.overlays.contains(p));
+                if all_present {
+                    self.stack_order.clear();
+                    self.overlays.clear();
+                    self.status = "Cleared spectrum comparison".into();
+                } else {
+                    let mut ordered = Vec::with_capacity(1 + peers.len());
+                    ordered.push(self.active);
+                    ordered.extend(peers);
+                    ordered.sort_unstable();
+                    self.stack_order = ordered;
+                    self.prune_overlays();
+                    if self.stack.mode == StackMode::Overlay && self.overlays.len() >= 2 {
+                        self.stack.mode = StackMode::Vertical;
+                    }
+                    self.status = format!(
+                        "Comparing {} {} spectra ({})",
+                        1 + self.overlays.len(),
+                        self.docs[self.active].label(),
+                        self.stack.mode.label().to_ascii_lowercase()
+                    );
+                }
+                self.cache.clear();
+            }
+            Msg::ClearOverlays => {
+                if !self.overlays.is_empty() || !self.stack_order.is_empty() {
+                    self.stack_order.clear();
+                    self.overlays.clear();
+                    self.status.clear();
+                    self.cache.clear();
+                }
+            }
+            Msg::StackMode(mode) => {
+                self.stack.mode = mode;
+                self.cache.clear();
+            }
+            Msg::StackScale(scale) => {
+                if self
+                    .docs
+                    .get(self.active)
+                    .is_some_and(|d| d.difference.is_some())
+                    && scale != StackScale::TrueScale
+                {
+                    return Task::none();
+                }
+                self.stack.scale = scale;
+                self.cache.clear();
+            }
+            Msg::StackSpacing(spacing) => {
+                self.stack.spacing = spacing.clamp(20, 120);
+                self.cache.clear();
+            }
+            Msg::StackStagger(stagger) => {
+                self.stack.stagger = stagger.clamp(0, 35);
+                self.cache.clear();
+            }
+            Msg::BatchApplyProcessing => {
+                let d = &self.docs[self.active];
+                if d.spectrum.axes.len() != 1 {
+                    return Task::none();
+                }
+                let targets = self.batch_processing_targets();
+                if targets.len() <= 1 {
+                    self.status = "No other matching 1D spectra to process.".into();
+                    return Task::none();
+                }
+                let base_opts = match self.processing_options(d) {
+                    Ok(options) => options,
+                    Err(message) => {
+                        self.status = message.into();
+                        return Task::none();
+                    }
+                };
+                let active_applied = d.settings.clone();
+                let active_raw = !d.raw.processed;
+                let mut jobs: Vec<(usize, String, String, Arc<Dataset>, Options)> = Vec::new();
+                let mut unchanged = 0_usize;
+                for idx in targets {
+                    let target = &self.docs[idx];
+                    let opts = if idx == self.active {
+                        base_opts.clone()
+                    } else {
+                        options_for_target(&base_opts, &active_applied, active_raw, target)
+                    };
+                    if opts == target.settings {
+                        unchanged += 1;
+                    } else {
+                        jobs.push((
+                            idx,
+                            target.name.clone(),
+                            self.trace_label_for(idx),
+                            target.raw.clone(),
+                            opts,
+                        ));
+                    }
+                }
+                if jobs.is_empty() {
+                    self.phase_preview = None;
+                    self.cache.clear();
+                    self.status = "Settings already applied to all target spectra".into();
+                    return Task::none();
+                }
+                return self.run("Batch processing", move |stop| {
+                    let mut updated = Vec::with_capacity(jobs.len());
+                    let mut failed = Vec::new();
+                    for (idx, name, label, raw, opts) in jobs {
+                        if stop.load(Ordering::Relaxed) {
+                            return Err("Batch processing cancelled.".into());
+                        }
+                        match Document::new(name, raw, opts) {
+                            Ok(doc) => updated.push((idx, doc)),
+                            Err(_) => failed.push(label),
+                        }
+                    }
+                    Ok(Work::BatchProcess(updated, unchanged, failed))
+                });
             }
             Msg::Zoom | Msg::Pan => {
                 self.tool = if matches!(msg, Msg::Zoom) {
@@ -5035,7 +5705,8 @@ impl Workspace {
                         self.phase_preview = None;
                         self.hide_simulation = false;
                         self.hide_residual = false;
-                        self.overlay = None;
+                        self.stack_order.clear();
+                        self.overlays.clear();
                         self.cache.clear();
                     }
                     Ok(Work::Mixture(result, library)) => {
@@ -5086,6 +5757,9 @@ impl Workspace {
                         self.redos.clear();
                         let index = self.docs.len();
                         self.docs.extend(docs);
+                        self.stack_order.clear();
+                        self.overlays.clear();
+                        self.stack = StackSettings::default();
                         self.select(index);
                         self.tab = if self.docs.len() > 1 {
                             Tab::Experiments
@@ -5110,144 +5784,20 @@ impl Workspace {
                         self.docs.push(*d);
                         self.select(self.docs.len() - 1);
                         self.blank_scale = blank_scale;
-                        self.overlay = Some(original);
+                        self.stack_order = vec![self.active, original];
+                        self.overlays = vec![original];
+                        self.stack.mode = StackMode::Overlay;
+                        self.stack.scale = StackScale::TrueScale;
                         self.tab = Tab::Process;
                         self.status =
                             "Spectrum updated · difference in black, original overlaid".into();
                     }
-                    Ok(Work::Process(mut d, undo)) => {
+                    Ok(Work::Process(d, undo)) => {
                         self.checkpoint("processing change");
-                        let old = &mut self.docs[self.active];
-                        if d.spectrum
-                            .axes
-                            .iter()
-                            .zip(&old.spectrum.axes)
-                            .all(|(a, b)| a.center_ppm == b.center_ppm && a.width_hz == b.width_hz)
-                        {
-                            d.view = old.view;
-                        }
-                        let offset =
-                            d.spectrum.axes[0].center_ppm - old.spectrum.axes[0].center_ppm;
-                        let selection = self.selected.map(|p| p + offset);
-                        let phase_change = if old.estimated_phase.is_some()
-                            && d.estimated_phase.is_some()
-                        {
-                            let [a, b] = old.applied_phase();
-                            let [u, v] = d.applied_phase();
-                            ((u - a).abs() > 0.1 || (v - b).abs() > 0.1)
-                                .then(|| format!(" · phase change {:+.1}° / {:+.1}°", u - a, v - b))
-                        } else {
-                            None
-                        };
-                        if d.settings.shift_ppm != 0.
-                            && d.settings.shift_ppm == old.settings.shift_ppm
-                        {
-                            d.marker = old.marker.clone();
-                        }
-                        d.difference = old.difference.clone();
-                        d.history = std::mem::take(&mut old.history);
-                        if undo {
-                            d.history.pop();
-                        } else {
-                            d.history.push(old.settings.clone())
-                        }
-                        d.include = old.include;
-                        d.linked = old.linked;
-                        if old.pick_percent != d.pick_percent {
-                            d.pick_percent = old.pick_percent;
-                            d.repick();
-                        }
-                        d.signal_tags = old.signal_tags.clone();
-                        d.multiplet_overrides = old.multiplet_overrides.clone();
-                        d.manual_assignments = old.manual_assignments.clone();
-                        d.f2_trace = old.f2_trace.clone();
-                        d.f1_trace = old.f1_trace.clone();
-                        d.volumes_2d = old.volumes_2d.clone();
-                        d.volume_reference = old.volume_reference;
-                        d.volume_units = old.volume_units;
-                        let indirect_offset = if d.spectrum.axes.len() == 2
-                            && old.spectrum.axes.len() == 2
-                        {
-                            Some(d.spectrum.axes[1].center_ppm - old.spectrum.axes[1].center_ppm)
-                        } else {
-                            None
-                        };
-                        let dropped_volumes = indirect_offset
-                            .map_or(0, |y_off| d.recompute_volumes_2d(offset, y_off));
-                        let mut annotation_notes = d.reanchor_annotations(
-                            offset,
-                            indirect_offset,
-                            &old.groups,
-                            &old.peaks,
-                        );
-                        if dropped_volumes > 0 {
-                            annotation_notes.push(format!(
-                                "{dropped_volumes} 2D volume box{} outside sweep dropped",
-                                if dropped_volumes == 1 { "" } else { "es" }
-                            ));
-                        }
-                        if old.adjusted_signals {
-                            annotation_notes.push("manual grouping reset".to_owned());
-                        }
-                        d.reset_area();
-                        // Partner decoupling is specific to the acquisition, not to phase or baseline.
-                        d.coupled.excluded = std::mem::take(&mut old.coupled.excluded);
-                        let mut normalization = "";
-                        // The demo also has a known count on its initial automatic pick.
-                        if (old.area_reference.is_some() || old.area_calibrated())
-                            && let Some(prior) = old.area_group()
-                        {
-                            let axis = &d.spectrum.axes[0];
-                            let tolerance = (1. / axis.frequency_mhz)
-                                .max(1.5 * axis.step_ppm().max(old.spectrum.axes[0].step_ppm()));
-                            let mut near = d.groups.iter().filter(|g| {
-                                g.area > 0. && (g.ppm - prior.ppm - offset).abs() <= tolerance
-                            });
-                            if let Some(g) = near.next()
-                                && near.next().is_none()
-                            {
-                                d.area_reference = Some(g.ppm);
-                                d.area_basis = match old.area_basis {
-                                    AreaBasis::Model(_) => {
-                                        normalization =
-                                            " · model count cleared, confirm the reference again";
-                                        AreaBasis::Ratio
-                                    }
-                                    AreaBasis::Manual(anchor) | AreaBasis::Example(anchor) => {
-                                        // Keep the original calibrated area across consecutive
-                                        // edits. A surviving center can hide a lost limb.
-                                        let [a, b] = prior.interval_ppm;
-                                        let [x, y] = g.interval_ppm;
-                                        let before =
-                                            old.peaks.iter().filter(|p| (a..=b).contains(*p));
-                                        let after = d.peaks.iter().filter(|p| (x..=y).contains(*p));
-                                        let unchanged = before.clone().count()
-                                            == after.clone().count()
-                                            && before
-                                                .zip(after)
-                                                .all(|(p, q)| (q - p - offset).abs() <= tolerance);
-                                        if unchanged
-                                            && (g.area - anchor).abs() <= 0.15 * anchor.abs()
-                                        {
-                                            old.area_basis
-                                        } else {
-                                            normalization = " · reference lines or area changed, confirm the count";
-                                            AreaBasis::Ratio
-                                        }
-                                    }
-                                    AreaBasis::Ratio => AreaBasis::Ratio,
-                                };
-                                if d.area_calibrated() {
-                                    d.area_units = old.area_units;
-                                }
-                            } else {
-                                normalization =
-                                    " · integration reference lost, reset to area ratios";
-                            }
-                        }
-                        let shared = d.include;
-                        *old = *d;
-                        if shared {
+                        let old_selected = self.selected;
+                        let outcome = merge_reprocessed_doc(&mut self.docs[self.active], *d, undo);
+                        let selection = old_selected.map(|p| p + outcome.offset);
+                        if outcome.shared {
                             for doc in &mut self.docs {
                                 doc.replace_analysis(None);
                             }
@@ -5257,16 +5807,76 @@ impl Workspace {
                         if self.docs[self.active].spectrum.axes.len() == 1 {
                             self.selected = selection;
                         }
-                        let extra_notes = if annotation_notes.is_empty() {
+                        let extra_notes = if outcome.annotation_notes.is_empty() {
                             String::new()
                         } else {
-                            format!(" · {}", annotation_notes.join(" · "))
+                            format!(" · {}", outcome.annotation_notes.join(" · "))
                         };
                         self.status = format!(
-                            "Spectrum updated{}{normalization}{extra_notes}",
-                            phase_change.unwrap_or_default()
+                            "Spectrum updated{}{}{extra_notes}",
+                            outcome.phase_change.unwrap_or_default(),
+                            outcome.normalization
                         );
                         // Return keyboard shortcuts to the spectrum after Enter.
+                        return iced::widget::operation::focus("results-list");
+                    }
+                    Ok(Work::BatchProcess(updated, unchanged, failed)) => {
+                        let valid: Vec<(usize, Document)> = updated
+                            .into_iter()
+                            .filter(|(idx, new_doc)| {
+                                self.docs
+                                    .get(*idx)
+                                    .is_some_and(|old| Arc::ptr_eq(&old.raw, &new_doc.raw))
+                            })
+                            .collect();
+                        if valid.is_empty() {
+                            self.status = if !failed.is_empty() {
+                                format!("Batch processing failed for {}", failed.join(", "))
+                            } else {
+                                "No spectra were updated.".into()
+                            };
+                            return Task::none();
+                        }
+                        let updated_count = valid.len();
+                        self.checkpoint_batch("batch processing", updated_count);
+                        let old_selected = self.selected;
+                        let mut active_offset = 0.0_f64;
+                        let mut any_shared = false;
+                        for (idx, new_doc) in valid {
+                            let outcome =
+                                merge_reprocessed_doc(&mut self.docs[idx], new_doc, false);
+                            if idx == self.active {
+                                active_offset = outcome.offset;
+                            }
+                            if outcome.shared {
+                                any_shared = true;
+                            }
+                        }
+                        if any_shared {
+                            for doc in &mut self.docs {
+                                doc.replace_analysis(None);
+                            }
+                        }
+                        self.select(self.active);
+                        self.results = None;
+                        if self.docs[self.active].spectrum.axes.len() == 1 {
+                            self.selected = old_selected.map(|p| p + active_offset);
+                        }
+                        let mut parts = vec![format!(
+                            "Applied processing to {updated_count} {}",
+                            if updated_count == 1 {
+                                "spectrum"
+                            } else {
+                                "spectra"
+                            }
+                        )];
+                        if unchanged > 0 {
+                            parts.push(format!("{unchanged} unchanged"));
+                        }
+                        if !failed.is_empty() {
+                            parts.push(format!("failed: {}", failed.join(", ")));
+                        }
+                        self.status = parts.join(" · ");
                         return iced::widget::operation::focus("results-list");
                     }
                     Ok(Work::Fit(a)) => {
@@ -5495,6 +6105,9 @@ impl Workspace {
             }
             Msg::ToggleFigureStructure => {
                 self.figure_options.show_structure = !self.figure_options.show_structure;
+            }
+            Msg::ToggleFigureOverlays => {
+                self.figure_options.show_overlays = !self.figure_options.show_overlays;
             }
             Msg::ToggleFigureOutlineText => {
                 self.figure_options.outline_text_svg = !self.figure_options.outline_text_svg;
@@ -5895,6 +6508,13 @@ impl Workspace {
         }
         d.volume_reference.hash(&mut h);
         d.volume_units.hash(&mut h);
+        self.overlays.hash(&mut h);
+        self.stack.hash(&mut h);
+        for &oi in &self.overlays {
+            if let Some(od) = self.docs.get(oi) {
+                od.name.hash(&mut h);
+            }
+        }
         for (ppm, tag) in &d.signal_tags {
             ppm.to_bits().hash(&mut h);
             tag.label().hash(&mut h);
@@ -5922,6 +6542,7 @@ impl Workspace {
         o.show_insets.hash(&mut h);
         o.show_fit.hash(&mut h);
         o.show_structure.hash(&mut h);
+        o.show_overlays.hash(&mut h);
         Some(h.finish())
     }
 
@@ -5936,6 +6557,11 @@ impl Workspace {
         let cur_f1 = (d.spectrum.axes.len() == 2)
             .then(|| self.resolved_2d_trace(d, 1).map(|(_, ds)| ds))
             .flatten();
+        let cur_overlays: Vec<&Arc<Dataset>> = self
+            .overlays
+            .iter()
+            .filter_map(|&i| self.docs.get(i).map(|doc| &doc.spectrum))
+            .collect();
         let same_weak =
             |w: &Option<std::sync::Weak<Dataset>>, cur: Option<&Arc<Dataset>>| match (w, cur) {
                 (None, None) => true,
@@ -5949,6 +6575,12 @@ impl Workspace {
                 .spectrum
                 .upgrade()
                 .is_some_and(|s| Arc::ptr_eq(&s, &d.spectrum))
+            && hit.overlays.len() == cur_overlays.len()
+            && hit
+                .overlays
+                .iter()
+                .zip(&cur_overlays)
+                .all(|(w, arc)| w.upgrade().is_some_and(|u| Arc::ptr_eq(&u, arc)))
             && same_weak(&hit.f2_trace, cur_f2)
             && same_weak(&hit.f1_trace, cur_f1)
             && match (&hit.analysis, &d.analysis) {
@@ -5972,6 +6604,7 @@ impl Workspace {
         *cache = Some(FigurePreviewCache {
             fingerprint: fp,
             spectrum: Arc::downgrade(&d.spectrum),
+            overlays: cur_overlays.into_iter().map(Arc::downgrade).collect(),
             f2_trace: cur_f2.map(Arc::downgrade),
             f1_trace: cur_f1.map(Arc::downgrade),
             analysis: d.analysis.as_ref().map(Arc::downgrade),
@@ -6884,5 +7517,215 @@ mod tests {
         let dropped = w.docs[0].recompute_volumes_2d(200.0, 0.0);
         assert_eq!(dropped, 1);
         assert!(w.docs[0].volumes_2d.is_empty());
+    }
+
+    #[test]
+    fn multi_spectrum_stack_modes_nucleus_grouping_batch_processing_and_round_trip() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        // Add two more 1H experiments (simulating a kinetic / VT series)
+        for k in 2..=3 {
+            let mut copy = w.docs[0].clone();
+            copy.name = format!("Ethyl acetoacetate/Run {k}");
+            w.docs.push(copy);
+        }
+        let run2 = w.docs.len() - 2;
+        let run3 = w.docs.len() - 1;
+
+        // Nucleus grouping puts all 3 1H together, 13C separate, HSQC separate
+        let groups = w.nucleus_groups();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].1.len(), 3);
+
+        // Cross-nucleus overlay (13C on 1H) must be ignored
+        let _ = w.update(Msg::Overlay(1));
+        assert!(w.overlays.is_empty());
+
+        // StackAllSameNucleus adds both 1H peers and switches to Vertical stack
+        let _ = w.update(Msg::StackAllSameNucleus);
+        assert_eq!(w.overlays, vec![run2, run3]);
+        assert_eq!(w.stack.mode, StackMode::Vertical);
+
+        // Switching to a trace inside the stack preserves fixed series order & colors (I3)
+        let slot_run2 = w.overlay_color_slot(run2);
+        let slot_run3 = w.overlay_color_slot(run3);
+        let _ = w.update(Msg::Switch(run2));
+        assert_eq!(w.active, run2);
+        assert_eq!(w.overlays, vec![0, run3]);
+        assert_eq!(w.overlay_color_slot(run3), slot_run3);
+        let _ = w.update(Msg::Switch(run3));
+        assert_eq!(w.overlays, vec![0, run2]);
+        let _ = w.update(Msg::Switch(0));
+        assert_eq!(w.overlays, vec![run2, run3]);
+        assert_eq!(w.overlay_color_slot(run2), slot_run2);
+        let _ = w.update(Msg::Switch(run2));
+
+        // Switching to Staggered & SameScale updates settings and clamps bounds
+        let _ = w.update(Msg::StackMode(StackMode::Staggered));
+        let _ = w.update(Msg::StackScale(StackScale::TrueScale));
+        let _ = w.update(Msg::StackSpacing(200));
+        let _ = w.update(Msg::StackStagger(99));
+        assert_eq!(w.stack.spacing, 120);
+        assert_eq!(w.stack.stagger, 35);
+
+        // Difference spectrum ignores Normalized scale toggle (I8)
+        w.docs[run2].difference = Some("sample - blank".into());
+        let _ = w.update(Msg::StackScale(StackScale::Normalized));
+        assert_eq!(w.stack.scale, StackScale::TrueScale);
+        w.docs[run2].difference = None;
+
+        // .renmr save/load round-trips overlays and stack settings
+        let (_, archive) = crate::project::save(&w).expect("save study");
+        let restored = crate::project::load(&archive).expect("load study");
+        assert_eq!(restored.overlays, vec![0, run3]);
+        assert_eq!(restored.stack.mode, StackMode::Staggered);
+        assert_eq!(restored.stack.scale, StackScale::TrueScale);
+        assert_eq!(restored.stack.spacing, 120);
+        assert_eq!(restored.stack.stagger, 35);
+
+        // Batch processing applies updated shift_ppm across all 3 compared 1H spectra in one undoable edit
+        let before_centers: Vec<f64> = [0, run2, run3]
+            .iter()
+            .map(|&i| w.docs[i].spectrum.axes[0].center_ppm)
+            .collect();
+        let _ = w.update(Msg::Parameter(2, "0.25".into()));
+        let base_opts = w.processing_options(&w.docs[w.active]).unwrap();
+        let active_applied = w.docs[w.active].settings.clone();
+        let active_raw = !w.docs[w.active].raw.processed;
+        let mut updated = Vec::new();
+        for idx in w.batch_processing_targets() {
+            let opts = if idx == w.active {
+                base_opts.clone()
+            } else {
+                options_for_target(&base_opts, &active_applied, active_raw, &w.docs[idx])
+            };
+            let doc =
+                Document::new(w.docs[idx].name.clone(), w.docs[idx].raw.clone(), opts).unwrap();
+            updated.push((idx, doc));
+        }
+        let job = w.job;
+        let _ = w.update(Msg::Finished(
+            job,
+            Ok(Work::BatchProcess(updated, 0, Vec::new())),
+        ));
+        assert!(w.status.contains("Applied processing to 3 spectra"));
+        assert!(
+            w.history_tip(false)
+                .is_some_and(|t| t.contains("3 spectra"))
+        );
+        assert!(!w.last_applied_processing());
+        // Stack stays intact after batch processing
+        assert_eq!(w.overlays, vec![0, run3]);
+        for (&idx, &old_c) in [0, run2, run3].iter().zip(&before_centers) {
+            assert!(
+                ((w.docs[idx].spectrum.axes[0].center_ppm - old_c) - 0.25).abs() < 1e-4,
+                "doc {idx} should shift by +0.25 ppm"
+            );
+        }
+        // Single Cmd/Ctrl+Z reverts all 3 spectra at once
+        let _ = w.update(Msg::Restore);
+        for (&idx, &old_c) in [0, run2, run3].iter().zip(&before_centers) {
+            assert!((w.docs[idx].spectrum.axes[0].center_ppm - old_c).abs() < 1e-6);
+        }
+
+        // Switching to 2D HSQC clears 1D overlays
+        let _ = w.update(Msg::Switch(2));
+        assert!(w.overlays.is_empty());
+    }
+
+    #[test]
+    fn batch_options_for_target_protects_mixed_domains_real_only_and_individual_shifts() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let raw_doc = w.docs[0].clone();
+
+        // Build a real-only vendor-processed 1H document (can_phase_1d == false)
+        let mut proc_real_ds = (*raw_doc.spectrum).clone();
+        proc_real_ds.processed = true;
+        for c in &mut proc_real_ds.data {
+            c.im = 0.0;
+        }
+        let mut proc_real = Document::new(
+            "SampleA/10/pdata/1".into(),
+            Arc::new(proc_real_ds),
+            Options::default(),
+        )
+        .unwrap();
+        assert!(!proc_real.can_phase_1d);
+        proc_real.settings.shift_ppm = 0.12;
+
+        // Build a complex vendor-processed 1H document (can_phase_1d == true)
+        let mut proc_cplx_ds = (*raw_doc.spectrum).clone();
+        proc_cplx_ds.processed = true;
+        proc_cplx_ds.data[10].im = 1.0;
+        let mut proc_cplx = Document::new(
+            "SampleB/10/pdata/1".into(),
+            Arc::new(proc_cplx_ds),
+            Options::default(),
+        )
+        .unwrap();
+        assert!(proc_cplx.can_phase_1d);
+        proc_cplx.settings.shift_ppm = -0.05;
+
+        // 1. Raw active -> raw target with edited LB but unedited shift keeps target's own shift (I1)
+        let mut raw_target = raw_doc.clone();
+        raw_target.settings.shift_ppm = 0.33;
+        let mut raw_base = raw_doc.settings.clone();
+        raw_base.lb_hz = Some(1.5);
+        let mapped = options_for_target(&raw_base, &raw_doc.settings, true, &raw_target);
+        assert_eq!(mapped.lb_hz, Some(1.5));
+        assert_eq!(mapped.shift_ppm, 0.33);
+
+        // 2. Raw active -> processed targets never send FID phase/LB/ZF to processed data (B3)
+        let mut raw_phased = raw_doc.settings.clone();
+        raw_phased.phase0 = 45.0;
+        raw_phased.lb_hz = Some(2.0);
+        raw_phased.zero_fill = 4;
+        let mapped_real = options_for_target(&raw_phased, &raw_doc.settings, true, &proc_real);
+        assert_eq!(mapped_real.phase0, 0.0);
+        assert!(!mapped_real.auto_phase);
+        assert_eq!(mapped_real.lb_hz, None);
+        assert_eq!(mapped_real.zero_fill, 1);
+        assert_eq!(mapped_real.shift_ppm, 0.12);
+        let mapped_cplx = options_for_target(&raw_phased, &raw_doc.settings, true, &proc_cplx);
+        assert_eq!(mapped_cplx.phase0, 0.0);
+        assert_eq!(mapped_cplx.shift_ppm, -0.05);
+
+        // 3. Processed active -> raw target never disables raw auto_phase/baseline/zero_fill (B3)
+        let mut proc_base = proc_cplx.settings.clone();
+        proc_base.shift_ppm = 0.20;
+        let mapped_raw = options_for_target(&proc_base, &proc_cplx.settings, false, &raw_target);
+        assert!(mapped_raw.auto_phase);
+        assert!(mapped_raw.baseline);
+        assert_eq!(mapped_raw.zero_fill, raw_target.settings.zero_fill);
+        assert_eq!(mapped_raw.shift_ppm, 0.20);
+
+        // 4. Processed complex active with manual phase -> real-only processed target clears phase so Document::new succeeds (B3)
+        let mut proc_phase_base = proc_cplx.settings.clone();
+        proc_phase_base.phase0 = 30.0;
+        proc_phase_base.baseline = true;
+        let mapped_real_from_proc =
+            options_for_target(&proc_phase_base, &proc_cplx.settings, false, &proc_real);
+        assert_eq!(mapped_real_from_proc.phase0, 0.0);
+        assert!(mapped_real_from_proc.baseline);
+        assert!(
+            Document::new(
+                proc_real.name.clone(),
+                proc_real.raw.clone(),
+                mapped_real_from_proc
+            )
+            .is_ok()
+        );
+
+        // 5. Bruker pdata duplicate labels disambiguate by parent folder (I4) and difference docs are excluded from implicit "all" (I1)
+        let mut diff_doc = raw_doc.clone();
+        diff_doc.name = "SampleA/Difference".into();
+        diff_doc.difference = Some("sample - blank".into());
+        w.docs = vec![raw_doc, proc_real, proc_cplx, diff_doc];
+        w.active = 0;
+        assert_eq!(w.trace_label_for(1), "SampleA · 10 · processed 1");
+        assert_eq!(w.trace_label_for(2), "SampleB · 10 · processed 1");
+        let implicit_targets = w.batch_processing_targets();
+        assert!(!implicit_targets.contains(&3));
     }
 }
