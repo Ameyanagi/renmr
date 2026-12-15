@@ -39,7 +39,27 @@ with sync_playwright() as playwright:
     if revision := os.environ.get("RENMR_DEV_REVISION"):
         if page.title() != f"ReNMR Dev · {revision[:12]}":
             raise SystemExit(f"Wrong development build title {page.title()}")
-    # The workspace loads its example asynchronously after the first frame.
+    # ReNMR starts on a blank workspace; verify the blank start screen before loading the example.
+    start_deadline = monotonic() + 10
+    start_ready = False
+    while True:
+        start_png = page.screenshot()
+        start_img = Image.open(BytesIO(start_png)).convert("L")
+        # Centered "Open a spectrum" prompt + Open folder / Explore the example controls,
+        # while the lower signal table and right multiplet detail areas remain blank.
+        has_prompt = sum(start_img.crop((460, 320, 880, 570)).histogram()[:165]) >= 500
+        table_blank = sum(start_img.crop((454, 620, 530, 749)).histogram()[:165]) < 20
+        detail_blank = sum(start_img.crop((1020, 515, 1305, 599)).histogram()[:165]) < 20
+        if has_prompt and table_blank and detail_blank:
+            start_ready = True
+            break
+        if errors or monotonic() >= start_deadline:
+            break
+    if not start_ready and not errors:
+        errors.append("Offline workspace did not start on the blank start screen")
+    if start_ready and not errors:
+        page.mouse.click(670, 534, delay=40)
+    # The workspace loads its example asynchronously after clicking "Explore the example".
     deadline = monotonic() + 12
     while True:
         png = page.screenshot()

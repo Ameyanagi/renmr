@@ -1,6 +1,6 @@
 # Your first spectrum
 
-ReNMR opens with three recordings of **ethyl acetoacetate**. Use the proton spectrum to test the proposed structure, then follow an unexplained line into the HSQC and carbon spectra. The whole exercise runs locally.
+ReNMR opens to a blank workspace ready for your experiment folders, files, ZIP archives, `.renmr` studies, or `.nmrium` files. To try the walkthrough below, click **Explore the example** on the start screen (or choose **Open → Explore example (BMRB 000944)**) to load three recordings of **ethyl acetoacetate**, then use the proton spectrum to test the proposed structure and follow an unexplained line into the HSQC and carbon spectra. Use **Open → New blank workspace** at any time to clear back to a blank screen (undoable with **Cmd/Ctrl+Z**). The whole exercise runs locally.
 
 [Download ReNMR](releases.md){ .md-button .md-button--primary } [Open your own files](formats.md){ .md-button } [Build from source](install.md)
 

@@ -20,6 +20,7 @@ pub(super) struct Snapshot {
     selected: Option<f64>,
     selected_volume_2d: Option<usize>,
     source: String,
+    demo: bool,
     active: usize,
     documents: Vec<Document>,
     draft: crate::simulation::Draft,
@@ -54,8 +55,10 @@ impl Workspace {
         self.snapshots.last().is_some_and(|s| {
             s.batch_count.is_none()
                 && s.active == self.active
-                && s.documents[self.active].history.len() + 1
-                    == self.docs[self.active].history.len()
+                && s.documents
+                    .get(self.active)
+                    .zip(self.docs.get(self.active))
+                    .is_some_and(|(old, cur)| old.history.len() + 1 == cur.history.len())
         })
     }
     pub fn undo_name(&self) -> Option<&'static str> {
@@ -72,7 +75,17 @@ impl Workspace {
         };
         let subject = match entry.batch_count {
             Some(n) => format!("{n} spectra"),
-            None => entry.documents[entry.target].name.clone(),
+            None if matches!(
+                entry.action,
+                "new blank workspace" | "open example" | "open spectra"
+            ) =>
+            {
+                "workspace".to_owned()
+            }
+            None => entry
+                .documents
+                .get(entry.target)
+                .map_or_else(|| "blank workspace".to_owned(), |d| d.name.clone()),
         };
         Some(format!("{verb} {} · {subject}   {keys}", entry.action))
     }
@@ -83,16 +96,17 @@ impl Workspace {
         self.checkpoint_inner(action, Some(count));
     }
     fn checkpoint_inner(&mut self, action: &'static str, batch_count: Option<usize>) {
-        if self.docs.is_empty() {
+        if self.docs.is_empty() && self.snapshots.is_empty() {
             return;
         }
         // Buffers and fitted traces are shared through Arc. Avoid retaining a long
         // processing history of full 2D matrices in memory.
-        let limit = if self.docs.iter().any(|d| d.spectrum.axes.len() == 2) {
-            3
-        } else {
-            12
-        };
+        let has_2d = self.docs.iter().any(|d| d.spectrum.axes.len() == 2)
+            || self
+                .snapshots
+                .iter()
+                .any(|s| s.documents.iter().any(|d| d.spectrum.axes.len() == 2));
+        let limit = if has_2d { 3 } else { 12 };
         self.redos.clear();
         if self.snapshots.len() >= limit {
             self.snapshots.remove(0);
@@ -119,6 +133,7 @@ impl Workspace {
             selected: self.selected,
             selected_volume_2d: self.selected_volume_2d,
             source: self.source.clone(),
+            demo: self.demo,
             active: self.active,
             documents: self.docs.clone(),
             draft: self.simulation.clone(),
@@ -150,12 +165,25 @@ impl Workspace {
         } else {
             self.redos.push(current);
         }
-        let undo_difference =
-            self.docs.len() > s.documents.len() && self.docs[self.active].difference.is_some();
+        let undo_difference = self.docs.len() > s.documents.len()
+            && self
+                .docs
+                .get(self.active)
+                .is_some_and(|d| d.difference.is_some());
         self.set_structure(s.source);
+        self.demo = s.demo;
         self.docs = s.documents;
-        self.active = s.active;
-        self.select(s.active);
+        self.active = if self.docs.is_empty() {
+            0
+        } else {
+            s.active.min(self.docs.len() - 1)
+        };
+        if !self.docs.is_empty() {
+            self.select(self.active);
+        } else {
+            self.phase_preview = None;
+            self.cache.clear();
+        }
         self.sheet = s.sheet;
         self.tool = s.tool;
         self.selected = s.selected;
@@ -177,7 +205,9 @@ impl Workspace {
         self.formula = s.query;
         self.choices = s.choices;
         self.compare = s.compare;
-        self.tab = if s.process || undo_difference {
+        self.tab = if self.docs.is_empty() {
+            Tab::Structure
+        } else if s.process || undo_difference {
             Tab::Process
         } else if s.qnmr && self.docs[self.active].spectrum.axes.len() == 1 {
             Tab::Qnmr
@@ -188,13 +218,27 @@ impl Workspace {
         };
         let subject = match s.batch_count {
             Some(n) => format!("{n} spectra"),
-            None => self.docs[s.target].name.clone(),
+            None if matches!(
+                s.action,
+                "new blank workspace" | "open example" | "open spectra"
+            ) =>
+            {
+                "workspace".to_owned()
+            }
+            None => self
+                .docs
+                .get(s.target)
+                .map_or_else(|| "blank workspace".to_owned(), |d| d.name.clone()),
         };
         self.status = format!(
             "{} {} · {subject}",
             if redo { "Redid" } else { "Undid" },
             s.action,
         );
-        self.reveal_row()
+        if self.docs.is_empty() {
+            Task::none()
+        } else {
+            self.reveal_row()
+        }
     }
 }

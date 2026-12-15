@@ -157,7 +157,7 @@ diff --git a/src/app/renmr.rs b/src/app/renmr.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/app/renmr.rs
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,154 @@
 +use super::{App, Message};
 +use iced::{Task, keyboard::Modifiers};
 +use renmr_desktop::{Msg, Workspace};
@@ -193,7 +193,10 @@ new file mode 100644
 +                    return;
 +                }
 +            };
-+            if source != state.last_drawing && source != workspace.source {
++            if (source != state.last_drawing
++                || (workspace.docs.is_empty() && workspace.source.is_empty()))
++                && source != workspace.source
++            {
 +                if workspace.docs.is_empty() && workspace.source.is_empty() {
 +                    workspace.set_structure(source.clone());
 +                } else {
@@ -302,6 +305,12 @@ new file mode 100644
 +    let _ = app.update(Message::OpenReNmr);
 +    assert_eq!(app.renmr.workspace.source, carbon);
 +    assert!(app.renmr.workspace.embedded);
++    // Resetting to a blank workspace and reopening ReNMR reconnects the unchanged drawing.
++    let _ = app.update(message(Msg::NewWorkspace));
++    assert!(app.renmr.workspace.docs.is_empty() && app.renmr.workspace.source.is_empty());
++    let _ = app.update(message(Msg::EditDrawing));
++    let _ = app.update(Message::OpenReNmr);
++    assert!(app.renmr.workspace.molecule.is_some());
 +}
 diff --git a/src/app/results.rs b/src/app/results.rs
 --- a/src/app/results.rs

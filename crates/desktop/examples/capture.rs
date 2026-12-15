@@ -1,5 +1,6 @@
 //! Render the demo or set RENMR_CAPTURE_DIR for interactive window captures.
-//! Control-Shift-G saves the current Iced frame, Control-Shift-D loads the public experiment set.
+//! Note: RENMR_CAPTURE_DIR starts on a blank workspace unless file paths are passed or
+//! Control-Shift-D is pressed to load the public experiment set; Control-Shift-G saves a frame.
 use iced::{Element, Task, window};
 use renmr_desktop::{Msg, Workspace};
 
