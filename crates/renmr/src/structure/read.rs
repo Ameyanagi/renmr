@@ -481,6 +481,566 @@ pub(super) fn mol(text: &str) -> Result<Molecule> {
     m.finish(fixed)
 }
 
+/// Tokenize one logical V3000 record body, keeping parenthesized lists `(...)`
+/// and double-quoted strings `"..."` (with `""` escape) intact as single tokens.
+fn tokenize_v30(line: &str) -> Result<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut tok = String::new();
+        let mut paren_depth = 0usize;
+        let mut in_quotes = false;
+        while let Some(&ch) = chars.peek() {
+            if in_quotes {
+                chars.next();
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        tok.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                } else {
+                    tok.push(ch);
+                }
+            } else if ch == '"' {
+                chars.next();
+                in_quotes = true;
+            } else if ch == '(' {
+                chars.next();
+                paren_depth += 1;
+                tok.push(ch);
+            } else if ch == ')' {
+                if paren_depth == 0 {
+                    return Err("Unmatched ')' in V3000 record".into());
+                }
+                chars.next();
+                paren_depth -= 1;
+                tok.push(ch);
+            } else if ch.is_ascii_whitespace() && paren_depth == 0 {
+                break;
+            } else {
+                chars.next();
+                tok.push(ch);
+            }
+        }
+        if in_quotes || paren_depth != 0 {
+            return Err("Unclosed quote or parenthesis in V3000 record".into());
+        }
+        tokens.push(tok);
+    }
+    Ok(tokens)
+}
+
+/// Parse an MDL CTfile V3000 molfile (or the first record of a V3000 SDF),
+/// including coordination/dative bonds (type 9), haptic multi-center bonds
+/// (`ENDPTS=(...) ATTACH=ALL`), explicit valence/isotopes/charges, 3D conformers,
+/// and stereochemical bond configurations (`CFG=1/2/3`).
+pub(super) fn mol_v3000(text: &str) -> Result<Molecule> {
+    let mut lines = text.lines();
+    let _counts = lines
+        .find(|s| s.trim_end().ends_with("V3000"))
+        .ok_or("No V3000 counts line")?;
+
+    // Collect logical `M  V30 ` records up to `M  END`, joining trailing `-` continuations.
+    let mut records: Vec<String> = Vec::new();
+    let mut saw_m_end = false;
+    let mut pending: Option<String> = None;
+    for raw in lines {
+        let line = raw.trim_end_matches('\r');
+        if line.starts_with("M  END") {
+            saw_m_end = true;
+            break;
+        }
+        if let Some(body) = line.strip_prefix("M  V30 ") {
+            let trimmed_end = body.trim_end();
+            if let Some(mut acc) = pending.take() {
+                acc.push_str(trimmed_end);
+                if let Some(stripped) = acc.strip_suffix('-') {
+                    pending = Some(stripped.to_owned());
+                } else {
+                    records.push(acc);
+                }
+            } else if let Some(stripped) = trimmed_end.strip_suffix('-') {
+                pending = Some(stripped.to_owned());
+            } else {
+                records.push(trimmed_end.to_owned());
+            }
+        }
+    }
+    if pending.is_some() {
+        return Err("Unterminated V3000 continuation line".into());
+    }
+    if !saw_m_end {
+        return Err("Missing V3000 M  END".into());
+    }
+
+    let mut iter = records.iter().map(String::as_str);
+    if !iter.any(|r| r.trim() == "BEGIN CTAB") {
+        return Err("Missing V3000 BEGIN CTAB".into());
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Ctab,
+        Atom,
+        Bond,
+        Sgroup,
+        Collection,
+        Other,
+    }
+
+    let mut section = Section::Ctab;
+    let mut saw_counts = false;
+    let mut saw_end_ctab = false;
+    let mut expected_atoms = 0usize;
+    let mut expected_bonds = 0usize;
+    let mut parsed_atoms = 0usize;
+    let mut parsed_bonds = 0usize;
+
+    let mut m = Molecule::default();
+    let mut v30_to_idx: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut dummy_atoms: BTreeMap<u64, [f64; 2]> = BTreeMap::new();
+    let mut used_dummies: HashSet<u64> = HashSet::new();
+    let mut xyz: BTreeMap<u64, Point3> = BTreeMap::new();
+    let mut fixed: Vec<bool> = Vec::new();
+    let mut explicit_valences: Vec<Option<i32>> = Vec::new();
+    let mut skipped_hbonds = false;
+    let mut noted_sgroup = false;
+    let mut noted_enhanced_stereo = false;
+
+    for rec in iter {
+        let trimmed = rec.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "END CTAB" {
+            if section != Section::Ctab {
+                return Err("V3000 END CTAB before inner block ended".into());
+            }
+            saw_end_ctab = true;
+            break;
+        }
+        if let Some(block) = trimmed.strip_prefix("BEGIN ") {
+            if section != Section::Ctab {
+                return Err(format!("Nested V3000 block BEGIN {block} is unsupported"));
+            }
+            section = match block.trim() {
+                "ATOM" => Section::Atom,
+                "BOND" => Section::Bond,
+                "SGROUP" => Section::Sgroup,
+                "COLLECTION" => Section::Collection,
+                _ => Section::Other,
+            };
+            continue;
+        }
+        if let Some(block) = trimmed.strip_prefix("END ") {
+            let matches = matches!(
+                (section, block.trim()),
+                (Section::Atom, "ATOM")
+                    | (Section::Bond, "BOND")
+                    | (Section::Sgroup, "SGROUP")
+                    | (Section::Collection, "COLLECTION")
+                    | (Section::Other, _)
+            );
+            if !matches {
+                return Err(format!("Mismatched V3000 END {block}"));
+            }
+            section = Section::Ctab;
+            continue;
+        }
+
+        match section {
+            Section::Ctab => {
+                if let Some(rest) = trimmed.strip_prefix("COUNTS ") {
+                    let parts: Vec<_> = rest.split_whitespace().collect();
+                    if parts.len() < 2 {
+                        return Err("Malformed V3000 COUNTS line".into());
+                    }
+                    expected_atoms = parts[0].parse().map_err(|_| "Invalid V3000 atom count")?;
+                    expected_bonds = parts[1].parse().map_err(|_| "Invalid V3000 bond count")?;
+                    if expected_atoms > 1024 || expected_bonds > 4096 {
+                        return Err("Select a molecule with 1–512 atoms".into());
+                    }
+                    saw_counts = true;
+                }
+            }
+            Section::Atom => {
+                let toks = tokenize_v30(trimmed)?;
+                if toks.len() < 6 {
+                    return Err("Malformed V3000 ATOM line".into());
+                }
+                let id: u64 = toks[0]
+                    .parse()
+                    .ok()
+                    .filter(|&v: &u64| v > 0)
+                    .ok_or("Invalid V3000 atom index")?;
+                if v30_to_idx.contains_key(&id) || dummy_atoms.contains_key(&id) {
+                    return Err(format!("Duplicate V3000 atom index {id}"));
+                }
+                let raw_sym = toks[1].as_str();
+                let mut p = [0.0_f64; 3];
+                for (axis, slot) in p.iter_mut().enumerate() {
+                    *slot = toks[2 + axis]
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or("Invalid V3000 coordinates")?;
+                }
+                let map_num: u32 = toks[5]
+                    .parse()
+                    .map_err(|_| "Invalid V3000 atom-atom mapping number")?;
+
+                parsed_atoms += 1;
+
+                if raw_sym == "*" {
+                    // May serve as a multi-center haptic dummy anchor (ATTACH=ALL).
+                    dummy_atoms.insert(id, [p[0], -p[1]]);
+                    continue;
+                }
+                if raw_sym.starts_with('[')
+                    || raw_sym.starts_with("NOT[")
+                    || matches!(raw_sym, "A" | "Q" | "R#" | "L" | "LP")
+                {
+                    return Err(format!("Unsupported V3000 query or generic atom {raw_sym}"));
+                }
+
+                let (element, mut isotope) = match raw_sym {
+                    "D" => ("H".to_owned(), 2_u32),
+                    "T" => ("H".to_owned(), 3_u32),
+                    other => (other.to_owned(), 0_u32),
+                };
+                let mut charge = 0_i8;
+                let mut stereo = String::new();
+                let mut val_prop: Option<i32> = None;
+
+                for kv in &toks[6..] {
+                    let Some((k, v)) = kv.split_once('=') else {
+                        continue;
+                    };
+                    match k {
+                        "CHG" => {
+                            charge = v.parse::<i8>().map_err(|_| "Invalid V3000 CHG")?;
+                        }
+                        "RAD" => {
+                            let rad: u8 = v.parse().map_err(|_| "Invalid V3000 RAD")?;
+                            if rad != 0 {
+                                return Err("Radicals are outside the prediction model".into());
+                            }
+                        }
+                        "MASS" => {
+                            isotope = v.parse::<u32>().map_err(|_| "Invalid V3000 MASS")?;
+                        }
+                        "CFG" => {
+                            let cfg: u8 = v.parse().map_err(|_| "Invalid V3000 atom CFG")?;
+                            if cfg > 0 {
+                                stereo = cfg.to_string();
+                            }
+                        }
+                        "VAL" => {
+                            let val: i32 = v.parse().map_err(|_| "Invalid V3000 VAL")?;
+                            if !(-1..=14).contains(&val) {
+                                return Err(format!("Invalid V3000 VAL={val}"));
+                            }
+                            if val != 0 {
+                                val_prop = Some(val);
+                            }
+                        }
+                        "HCOUNT" | "SUBST" | "UNSAT" | "RBCNT" => {
+                            let qv: i32 =
+                                v.parse().map_err(|_| format!("Invalid V3000 {k} value"))?;
+                            if qv != 0 {
+                                return Err(format!("Unsupported V3000 query property {k}={qv}"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let idx = m.atoms.len();
+                v30_to_idx.insert(id, idx);
+                xyz.insert(id, p);
+                fixed.push(val_prop.is_some());
+                explicit_valences.push(val_prop);
+                m.atoms.push(Atom {
+                    id,
+                    element,
+                    xy: [p[0], -p[1]],
+                    charge,
+                    isotope,
+                    map_num,
+                    stereo,
+                    ..Atom::default()
+                });
+            }
+            Section::Bond => {
+                let toks = tokenize_v30(trimmed)?;
+                if toks.len() < 4 {
+                    return Err("Malformed V3000 BOND line".into());
+                }
+                let _bond_id: u64 = toks[0]
+                    .parse()
+                    .ok()
+                    .filter(|&v: &u64| v > 0)
+                    .ok_or("Invalid V3000 bond index")?;
+                let raw_type: u8 = toks[1].parse().map_err(|_| "Invalid V3000 bond type")?;
+                let a_id: u64 = toks[2].parse().map_err(|_| "Invalid V3000 bond atom 1")?;
+                let b_id: u64 = toks[3].parse().map_err(|_| "Invalid V3000 bond atom 2")?;
+                parsed_bonds += 1;
+
+                if raw_type == 10 {
+                    // Noncovalent hydrogen bond in V3000: skip without altering valence.
+                    skipped_hbonds = true;
+                    continue;
+                }
+                let order = match raw_type {
+                    1..=4 => raw_type,
+                    9 => 5, // V3000 coordination/dative bond (a -> b)
+                    _ => return Err(format!("Unsupported V3000 bond type {raw_type}")),
+                };
+
+                let mut stereo = String::new();
+                let mut endpts: Vec<u64> = Vec::new();
+                let mut attach = String::new();
+                for kv in &toks[4..] {
+                    let Some((k, v)) = kv.split_once('=') else {
+                        continue;
+                    };
+                    match k {
+                        "CFG" => {
+                            let cfg: u8 = v.parse().map_err(|_| "Invalid V3000 bond CFG")?;
+                            // V3000 CFG:
+                            // - Single bond: 1 = up (wedge), 2 = either (wavy -> "4"), 3 = down (hash -> "6").
+                            // - Double bond: 2 = cis/trans either ("3" in V2000 / NMReDATA).
+                            stereo = match (order, cfg) {
+                                (_, 0) => String::new(),
+                                (_, 1) => "1".to_owned(),
+                                (2, 2) => "3".to_owned(),
+                                (_, 2) => "4".to_owned(),
+                                (_, 3) => "6".to_owned(),
+                                _ => return Err(format!("Unsupported V3000 bond CFG={cfg}")),
+                            };
+                        }
+                        "ATTACH" => attach = v.to_ascii_uppercase(),
+                        "ENDPTS" => {
+                            let inner = v
+                                .strip_prefix('(')
+                                .and_then(|s| s.strip_suffix(')'))
+                                .ok_or("Malformed V3000 ENDPTS list")?;
+                            let nums: Vec<u64> = inner
+                                .split_whitespace()
+                                .map(|s| {
+                                    s.parse::<u64>()
+                                        .map_err(|_| "Invalid V3000 ENDPTS entry".to_owned())
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            if nums.is_empty() {
+                                return Err("Empty V3000 ENDPTS list".into());
+                            }
+                            let count = nums[0] as usize;
+                            if count == 0 || nums.len() != count + 1 {
+                                return Err("Mismatched V3000 ENDPTS count".into());
+                            }
+                            endpts = nums[1..].to_vec();
+                        }
+                        "TOPO" => {
+                            let topo: i32 = v.parse().map_err(|_| "Invalid V3000 bond TOPO")?;
+                            if topo != 0 {
+                                return Err(format!(
+                                    "Unsupported V3000 query property TOPO={topo}"
+                                ));
+                            }
+                        }
+                        "RXCTR" | "STBOX" => {}
+                        _ => {}
+                    }
+                }
+
+                if attach == "ANY" {
+                    return Err(
+                        "Variable attachment points (ATTACH=ANY) have ambiguous connectivity"
+                            .into(),
+                    );
+                }
+
+                let a_dummy = dummy_atoms.get(&a_id).copied();
+                let b_dummy = dummy_atoms.get(&b_id).copied();
+                if a_dummy.is_some() || b_dummy.is_some() || !endpts.is_empty() {
+                    if a_dummy.is_some() && b_dummy.is_some() {
+                        return Err(
+                            "Cannot connect two V3000 multi-center dummy atoms directly".into()
+                        );
+                    }
+                    if attach != "ALL" || endpts.is_empty() {
+                        return Err("V3000 dummy atom bond requires ENDPTS=(...) ATTACH=ALL".into());
+                    }
+                    let (anchor, xy, real_id, from_anchor) = match (a_dummy, b_dummy) {
+                        (Some(xy), None) => (a_id, xy, b_id, true),
+                        (None, Some(xy)) => (b_id, xy, a_id, false),
+                        _ => {
+                            return Err(
+                                "V3000 multi-center bond must connect a * dummy atom to a real atom"
+                                    .into(),
+                            );
+                        }
+                    };
+                    let endpoint = *v30_to_idx
+                        .get(&real_id)
+                        .ok_or("Missing V3000 multi-center bond endpoint")?;
+                    let mut members = Vec::with_capacity(endpts.len());
+                    for id in &endpts {
+                        let idx = *v30_to_idx
+                            .get(id)
+                            .ok_or_else(|| "Missing V3000 ENDPTS member atom".to_owned())?;
+                        if members.contains(&idx) {
+                            return Err("Duplicate atom index in V3000 ENDPTS list".into());
+                        }
+                        members.push(idx);
+                    }
+                    used_dummies.insert(anchor);
+                    let display = match stereo.as_str() {
+                        "1" => "wedge".to_owned(),
+                        "6" => "hash".to_owned(),
+                        "4" => "wavy".to_owned(),
+                        _ => String::new(),
+                    };
+                    m.attachments.push(Attachment {
+                        anchor,
+                        endpoint: Some(endpoint),
+                        members,
+                        order,
+                        display,
+                        projection: false,
+                        from_anchor,
+                        xy,
+                    });
+                    continue;
+                }
+
+                let a = *v30_to_idx
+                    .get(&a_id)
+                    .ok_or("Invalid V3000 bond atom 1 index")?;
+                let b = *v30_to_idx
+                    .get(&b_id)
+                    .ok_or("Invalid V3000 bond atom 2 index")?;
+                m.bonds.push(Bond {
+                    a,
+                    b,
+                    order,
+                    stereo,
+                    ..Bond::default()
+                });
+            }
+            Section::Sgroup => {
+                if let Ok(toks) = tokenize_v30(trimmed)
+                    && let Some(kind) = toks.get(1)
+                    && matches!(kind.as_str(), "SRU" | "MUL" | "COP" | "MON" | "MER")
+                {
+                    noted_sgroup = true;
+                }
+            }
+            Section::Collection => {
+                if trimmed.contains("STERAC") || trimmed.contains("STEREL") {
+                    noted_enhanced_stereo = true;
+                }
+            }
+            Section::Other => {}
+        }
+    }
+
+    if !saw_end_ctab {
+        return Err("Missing V3000 END CTAB".into());
+    }
+    if saw_counts && (parsed_atoms != expected_atoms || parsed_bonds != expected_bonds) {
+        return Err(format!(
+            "V3000 COUNTS mismatch (expected {expected_atoms} atoms / {expected_bonds} bonds, found {parsed_atoms} / {parsed_bonds})"
+        ));
+    }
+    if dummy_atoms.keys().any(|id| !used_dummies.contains(id)) {
+        return Err("Unsupported atom *".into());
+    }
+
+    // Reconcile explicit V3000 `VAL=` entries against parsed bonds before `finish()`.
+    // Never derive hydrides from `VAL=` on metals (RDKit writes `VAL` on every metal counting
+    // dative/covalent ligands, which would otherwise create phantom M-H hydrogens).
+    let mut noted_aromatic_val = false;
+    for (i, val_opt) in explicit_valences.into_iter().enumerate() {
+        let Some(val) = val_opt else { continue };
+        if is_metal(&m.atoms[i].element) {
+            fixed[i] = false;
+            continue;
+        }
+        if val < 0 {
+            // VAL=-1 means explicit zero valence (0 implicit hydrogens).
+            m.atoms[i].hydrogens = 0;
+            continue;
+        }
+        let mut bond_sum = 0i32;
+        let mut has_aromatic = false;
+        for b in &m.bonds {
+            if b.a == i || b.b == i {
+                match b.order {
+                    1..=3 => bond_sum += i32::from(b.order),
+                    4 => has_aromatic = true,
+                    // RDKit counts an incoming dative bond as +1 at the acceptor (e.g. H3N->BH3 VAL=4)
+                    // and 0 at the donor.
+                    5 if b.b == i => bond_sum += 1,
+                    _ => {}
+                }
+            }
+        }
+        for att in &m.attachments {
+            if att.endpoint == Some(i) {
+                bond_sum += 1;
+            }
+        }
+        if has_aromatic {
+            fixed[i] = false;
+            noted_aromatic_val = true;
+            continue;
+        }
+        if bond_sum > val {
+            return Err(format!(
+                "V3000 VAL={val} below bond order sum {bond_sum} at {}{}",
+                m.atoms[i].element, m.atoms[i].id
+            ));
+        }
+        m.atoms[i].hydrogens = (val - bond_sum) as usize;
+    }
+    if noted_aromatic_val {
+        m.warnings.push(
+            "V3000 explicit VAL on aromatic atom(s) was ignored; verify implicit hydrogens.".into(),
+        );
+    }
+
+    if xyz.values().any(|p| p[2] != 0.) {
+        m.conformers.push(Conformer {
+            xyz,
+            weight: 1.,
+            hydrogens: BTreeMap::new(),
+        });
+    }
+    if skipped_hbonds {
+        m.warnings
+            .push("Ignored noncovalent V3000 hydrogen bonds (type 10).".into());
+    }
+    if noted_sgroup {
+        m.warnings
+            .push("V3000 polymer/multiple SGROUPs are outside the single-molecule model.".into());
+    }
+    if noted_enhanced_stereo {
+        m.warnings.push(
+            "V3000 enhanced stereochemistry collections (racemic/relative) are informational only."
+                .into(),
+        );
+    }
+    m.finish(fixed)
+}
+
 #[derive(Default)]
 struct Link {
     order: Option<u8>,

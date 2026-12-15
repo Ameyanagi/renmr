@@ -1010,7 +1010,7 @@ impl Workspace {
                 )
                 .font(MED),
                 txt(
-                    "Drop an experiment folder, file, ZIP or .renmr study here.",
+                    "Drop an experiment folder, file, ZIP, .renmr or .nmrium study here.",
                     15.,
                     MUTED,
                 ),
@@ -1087,7 +1087,7 @@ impl Workspace {
                     .width(Fill),
                     tool(
                         Icon::Spectra,
-                        "Open files, ZIP or .renmr…",
+                        "Open files, ZIP, .renmr, .nmrium…",
                         Msg::Pick(false),
                         false,
                     )
@@ -1127,8 +1127,8 @@ impl Workspace {
         };
         let popup = container(options.spacing(2))
             .padding(6)
-            .width(if self.menu == Some(Menu::Export) {
-                244
+            .width(if matches!(self.menu, Some(Menu::Export | Menu::Open)) {
+                252
             } else {
                 223
             })

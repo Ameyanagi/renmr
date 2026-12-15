@@ -522,7 +522,7 @@ pub struct Document {
     pub qnmr: QnmrSetup,
 }
 impl Document {
-    fn defaults(raw: &Dataset) -> Options {
+    pub(crate) fn defaults(raw: &Dataset) -> Options {
         Options {
             auto_phase: !raw.processed,
             baseline: !raw.processed,
@@ -3021,30 +3021,69 @@ fn is_desktop_study_file(path: &std::path::Path) -> bool {
     file.rewind().is_ok() && renmr::project::is_study_archive_reader(file)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn is_desktop_nmrium_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > renmr::LIMIT {
+        return false;
+    }
+    let lc = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if lc.ends_with(".nmrium") || lc.ends_with(".nmrium.zip") {
+        return true;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    renmr::nmrium::is_nmrium_reader(file)
+}
+
 fn prepare(files: Files) -> Result<Work> {
     if files.len() > 1
         && files.iter().any(|(path, data)| {
-            path.to_ascii_lowercase().ends_with(".renmr")
-                || (!data.is_empty() && renmr::project::is_study_archive(data))
+            let lc = path.to_ascii_lowercase();
+            lc.ends_with(".renmr")
+                || lc.ends_with(".nmrium")
+                || lc.ends_with(".nmrium.zip")
+                || (!data.is_empty()
+                    && (renmr::project::is_study_archive(data) || renmr::nmrium::is_nmrium(data)))
         })
     {
-        return Err("Open a .renmr study on its own.".into());
+        return Err("Open a .renmr or .nmrium study on its own.".into());
     }
     if let [(path, data)] = files.as_slice() {
-        let is_ext = path.to_ascii_lowercase().ends_with(".renmr");
+        let lc = path.to_ascii_lowercase();
+        let is_renmr_ext = lc.ends_with(".renmr");
+        let is_nmrium_ext = lc.ends_with(".nmrium") || lc.ends_with(".nmrium.zip");
         if !data.is_empty() {
-            if is_ext || renmr::project::is_study_archive(data) {
+            if is_renmr_ext || renmr::project::is_study_archive(data) {
                 return Ok(Work::RestoreStudy(Box::new(crate::project::load(data)?)));
+            }
+            if is_nmrium_ext || renmr::nmrium::is_nmrium(data) {
+                return Ok(Work::RestoreStudy(Box::new(crate::project::load_nmrium(
+                    data,
+                )?)));
             }
         } else {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let p = std::path::Path::new(path);
-                let is_study = is_ext || is_desktop_study_file(p);
-                if is_study {
+                if is_renmr_ext || is_desktop_study_file(p) {
                     let bytes =
                         std::fs::read(p).map_err(|e| format!("Could not read {path}: {e}"))?;
                     return Ok(Work::RestoreStudy(Box::new(crate::project::load(&bytes)?)));
+                }
+                if is_nmrium_ext || is_desktop_nmrium_file(p) {
+                    let bytes =
+                        std::fs::read(p).map_err(|e| format!("Could not read {path}: {e}"))?;
+                    return Ok(Work::RestoreStudy(Box::new(crate::project::load_nmrium(
+                        &bytes,
+                    )?)));
                 }
             }
         }
@@ -9464,6 +9503,388 @@ mod tests {
             (res_19f.molar_ratio - 0.5).abs() < 0.02,
             "19F molar ratio expected ~0.5, got {}",
             res_19f.molar_ratio
+        );
+    }
+
+    #[test]
+    fn v3000_paste_and_nmrium_workspace_import_restore_spectra_structure_integrals_and_undo() {
+        let cp_v3000 = "\n  ReNMR\n\n  0  0  0     0  0            999 V3000\n\
+M  V30 BEGIN CTAB\n\
+M  V30 COUNTS 9 8 0 0 0\n\
+M  V30 BEGIN ATOM\n\
+M  V30 1 C -0.8 1.0 0.0 0\n\
+M  V30 2 C 0.8 1.0 0.0 0\n\
+M  V30 3 C 1.2 2.2 0.0 0\n\
+M  V30 4 C 0.0 3.0 0.0 0\n\
+M  V30 5 C -1.2 2.2 0.0 0\n\
+M  V30 6 * 0.0 1.8 0.0 0\n\
+M  V30 7 Ru 0.0 0.0 0.0 0 CHG=1\n\
+M  V30 8 P 1.5 -1.0 0.0 0\n\
+M  V30 9 Cl -1.5 -1.0 0.0 0\n\
+M  V30 END ATOM\n\
+M  V30 BEGIN BOND\n\
+M  V30 1 4 1 2\n\
+M  V30 2 4 2 3\n\
+M  V30 3 4 3 4\n\
+M  V30 4 4 4 5\n\
+M  V30 5 4 5 1\n\
+M  V30 6 1 6 7 ENDPTS=(5 1 2 3 4 5) ATTACH=ALL\n\
+M  V30 7 9 8 7\n\
+M  V30 8 1 7 9\n\
+M  V30 END BOND\n\
+M  V30 END CTAB\n\
+M  END\n";
+
+        // Build a synthetic 1D 1H spectrum (ascending ppm, as NMRium stores it) with a Cp singlet at 5.20 ppm
+        let n = 4096usize;
+        let x: Vec<f64> = (0..n)
+            .map(|i| 0.0 + 10.0 * (i as f64) / ((n - 1) as f64))
+            .collect();
+        let re: Vec<f64> = x
+            .iter()
+            .map(|&p| 100.0 / (1.0 + ((p - 5.20) / 0.005).powi(2)))
+            .collect();
+        let nmrium_json = serde_json::json!({
+            "version": 4,
+            "data": {
+                "molecules": [{ "molfile": cp_v3000 }],
+                "spectra": [
+                    {
+                        "display": { "name": "CpRu 1H" },
+                        "info": {
+                            "dimension": 1,
+                            "nucleus": "1H",
+                            "originFrequency": 500.0,
+                            "isFid": false,
+                            "isFt": true,
+                            "solvent": "CDCl3",
+                            "pulseSequence": "zg30",
+                            "relaxationDelay": 10.0
+                        },
+                        "data": { "x": x, "re": re },
+                        "integrals": {
+                            "values": [{ "from": 5.05, "to": 5.35, "integral": 5.0 }]
+                        },
+                        "ranges": {
+                            "values": [{
+                                "from": 5.05,
+                                "to": 5.35,
+                                "signals": [{ "delta": 5.20, "multiplicity": "s", "js": [] }]
+                            }]
+                        }
+                    },
+                    {
+                        "display": { "name": "CpRu HSQC" },
+                        "info": {
+                            "dimension": 2,
+                            "nucleus": ["1H", "13C"],
+                            "originFrequency": [500.0, 125.77],
+                            "isFt": true,
+                            "solvent": "CDCl3",
+                            "pulseSequence": "hsqcedetgp"
+                        },
+                        "data": {
+                            "rr": {
+                                "minX": 0.0, "maxX": 10.0,
+                                "minY": 0.0, "maxY": 160.0,
+                                "z": [
+                                    [0.0, 0.0, 0.0, 0.0],
+                                    [0.0, 25.0, 0.0, 0.0],
+                                    [0.0, 0.0, 0.0, 0.0],
+                                    [0.0, 0.0, 0.0, 0.0]
+                                ]
+                            }
+                        }
+                    }
+                ]
+            }
+        });
+        let bytes = serde_json::to_vec(&nmrium_json).unwrap();
+
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        w.demo = false;
+        let prior_count = w.docs.len();
+
+        let work = prepare(vec![("complex.nmrium".into(), bytes)]).expect("prepare .nmrium");
+        let Work::RestoreStudy(study) = work else {
+            panic!("expected RestoreStudy for .nmrium import");
+        };
+        w.apply_study(*study);
+        assert_eq!(w.docs.len(), 2);
+        assert_eq!(w.active, 0);
+        assert_eq!(w.docs[0].name, "CpRu 1H");
+        assert_eq!(w.docs[0].raw.relaxation_delay_s, Some(10.0));
+        assert!(w.docs[0].custom_ranges);
+        assert_eq!(w.docs[0].regions.len(), 1);
+        assert_eq!(w.docs[0].multiplet_overrides.len(), 1);
+        assert_eq!(w.docs[1].spectrum.axes.len(), 2);
+
+        // Embedded V3000 organometallic structure loaded with haptic Cp and P->Ru dative bond!
+        let mol = w.molecule.as_ref().expect("V3000 molecule loaded");
+        assert_eq!(mol.attachments.len(), 1);
+        assert_eq!(mol.attachments[0].members.len(), 5);
+        assert!(mol.bonds.iter().any(|b| b.order == 5));
+
+        // Undo restores the previous demo study cleanly
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs.len(), prior_count);
+    }
+
+    #[test]
+    fn nmrium_zip_multi_2d_multiplet_sanitization_renmr_roundtrip_and_rdkit_v3000_mass() {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn make_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut central = Vec::new();
+            for &(name, data) in entries {
+                let offset = out.len() as u32;
+                let crc = crc32(data);
+                let len = data.len() as u32;
+                let nb = name.as_bytes();
+                let nlen = nb.len() as u16;
+                out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&nlen.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(nb);
+                out.extend_from_slice(data);
+
+                central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+                central.extend_from_slice(&20u16.to_le_bytes());
+                central.extend_from_slice(&20u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&crc.to_le_bytes());
+                central.extend_from_slice(&len.to_le_bytes());
+                central.extend_from_slice(&len.to_le_bytes());
+                central.extend_from_slice(&nlen.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u32.to_le_bytes());
+                central.extend_from_slice(&offset.to_le_bytes());
+                central.extend_from_slice(nb);
+            }
+            let cd_off = out.len() as u32;
+            let cd_len = central.len() as u32;
+            let count = entries.len() as u16;
+            out.extend_from_slice(&central);
+            out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&cd_len.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+        // RDKit-style V3000 with VAL=2 on Ru (P->Ru-Cl): must NOT add phantom hydrides to Ru.
+        let rdkit_metal_v3000 = "\n  RDKit\n\n  0  0  0  0  0  0  0  0  0  0999 V3000\n\
+M  V30 BEGIN CTAB\n\
+M  V30 COUNTS 3 2 0 0 0\n\
+M  V30 BEGIN ATOM\n\
+M  V30 1 P -1.5 0.0 0.0 0\n\
+M  V30 2 Ru 0.0 0.0 0.0 0 VAL=2\n\
+M  V30 3 Cl 1.5 0.0 0.0 0\n\
+M  V30 END ATOM\n\
+M  V30 BEGIN BOND\n\
+M  V30 1 9 1 2\n\
+M  V30 2 1 2 3\n\
+M  V30 END BOND\n\
+M  V30 END CTAB\n\
+M  END\n";
+
+        let n = 2048usize;
+        let x: Vec<f64> = (0..n)
+            .map(|i| 10.0 * (i as f64) / ((n - 1) as f64))
+            .collect();
+        let re: Vec<f64> = x
+            .iter()
+            .map(|&p| 100.0 / (1.0 + ((p - 5.20) / 0.008).powi(2)))
+            .collect();
+
+        let state = serde_json::json!({
+            "version": 4,
+            "data": {
+                "molecules": [{ "molfile": rdkit_metal_v3000 }],
+                "spectra": [
+                    {
+                        "display": { "name": "Complex 1H A" },
+                        "info": {
+                            "dimension": 1,
+                            "nucleus": "1H",
+                            "originFrequency": 500.0,
+                            "isFt": true,
+                            "solvent": "CDCl3",
+                            "relaxationTime": 12.0
+                        },
+                        "data": { "x": x, "re": re },
+                        "integrals": {
+                            "values": [
+                                { "from": 5.05, "to": 5.35, "integral": 5.0 },
+                                { "from": 5.10, "to": 5.30, "integral": 2.0 }
+                            ]
+                        },
+                        "ranges": {
+                            "values": [{
+                                "from": 5.05,
+                                "to": 5.35,
+                                "signals": [{
+                                    "delta": 5.20,
+                                    "multiplicity": "very_long_multiplet_label_over_16_bytes",
+                                    "js": [
+                                        { "coupling": 0.01 },
+                                        { "coupling": 7.2 },
+                                        { "coupling": 6.8 },
+                                        { "coupling": 4.5 },
+                                        { "coupling": 2.1 },
+                                        { "coupling": 1.5 },
+                                        { "coupling": 999.0 }
+                                    ]
+                                }]
+                            }]
+                        }
+                    },
+                    {
+                        "display": { "name": "Complex 1H B" },
+                        "info": {
+                            "dimension": 1,
+                            "nucleus": "1H",
+                            "originFrequency": 500.0,
+                            "isFt": true,
+                            "solvent": "CDCl3"
+                        },
+                        "data": { "x": x, "re": re }
+                    },
+                    {
+                        "display": { "name": "Complex COSY" },
+                        "info": {
+                            "dimension": 2,
+                            "nucleus": ["1H", "1H"],
+                            "originFrequency": [500.0, 500.0],
+                            "isFt": true,
+                            "pulseSequence": "cosygpqf"
+                        },
+                        "data": {
+                            "rr": {
+                                "minX": 0.0, "maxX": 10.0, "minY": 0.0, "maxY": 10.0,
+                                "z": [[0.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 0.0]]
+                            }
+                        }
+                    },
+                    {
+                        "display": { "name": "Complex HSQC" },
+                        "info": {
+                            "dimension": 2,
+                            "nucleus": ["1H", "13C"],
+                            "originFrequency": [500.0, 125.77],
+                            "isFt": true,
+                            "pulseSequence": "hsqcedetgp"
+                        },
+                        "data": {
+                            "rr": {
+                                "minX": 0.0, "maxX": 10.0, "minY": 0.0, "maxY": 160.0,
+                                "z": [[0.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 0.0]]
+                            }
+                        }
+                    },
+                    {
+                        "display": { "name": "Complex HMBC" },
+                        "info": {
+                            "dimension": 2,
+                            "nucleus": ["1H", "13C"],
+                            "originFrequency": [500.0, 125.77],
+                            "isFt": true,
+                            "pulseSequence": "hmbcgplpndqf"
+                        },
+                        "data": {
+                            "rr": {
+                                "minX": 0.0, "maxX": 10.0, "minY": 0.0, "maxY": 160.0,
+                                "z": [[0.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 0.0]]
+                            }
+                        }
+                    }
+                ]
+            }
+        });
+
+        let state_bytes = serde_json::to_vec(&state).unwrap();
+        let zip_buf = make_stored_zip(&[
+            ("META-INF/NMRIUM_ARCHIVE", b"1"),
+            ("state.json", &state_bytes),
+        ]);
+
+        let work = prepare(vec![("study.nmrium.zip".into(), zip_buf)])
+            .expect("prepare .nmrium.zip archive");
+        let Work::RestoreStudy(study) = work else {
+            panic!("expected RestoreStudy for .nmrium.zip");
+        };
+        let notes = study.notes.clone();
+        assert!(notes.iter().any(|n| n.contains("overlapping")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("area ratios")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("multiplet")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("Experiments")), "{notes:?}");
+
+        let mut w = Workspace::default();
+        w.apply_study(*study);
+        assert_eq!(w.docs.len(), 5);
+        // First 1H included, second duplicate 1H not included and NOT silently linked!
+        assert!(w.docs[0].include && !w.docs[0].linked);
+        assert!(!w.docs[1].include && !w.docs[1].linked);
+        assert!(!w.is_linked(&w.docs[1]));
+        // COSY, HSQC, and HMBC are all distinct 2D families and all included!
+        assert!(w.docs[2].include && !w.docs[2].linked);
+        assert!(w.docs[3].include && !w.docs[3].linked);
+        assert!(w.docs[4].include && !w.docs[4].linked);
+        // Multiplet override was sanitized to <= 16 bytes and <= 4 in-range J values
+        let ov = &w.docs[0].multiplet_overrides[0];
+        assert!(ov.label.as_ref().unwrap().len() <= 16);
+        assert_eq!(ov.j_hz, vec![7.2, 6.8, 4.5, 2.1]);
+
+        // Saving as .renmr and reloading must succeed without error!
+        let (_, renmr_bytes) = crate::project::save(&w).expect("save .renmr after nmrium import");
+        let reopened =
+            crate::project::load(&renmr_bytes).expect("reload .renmr after nmrium import");
+        assert_eq!(reopened.docs.len(), 5);
+        assert_eq!(
+            reopened.docs[0].multiplet_overrides[0].j_hz,
+            vec![7.2, 6.8, 4.5, 2.1]
+        );
+
+        // RDKit V3000 metal complex with VAL=2 on Ru has 0 hydrides on Ru and exact molar mass (PH3 + Ru + Cl)
+        let mol = w.molecule.as_ref().expect("molecule loaded");
+        let ru = mol.atoms.iter().find(|a| a.element == "Ru").unwrap();
+        assert_eq!(ru.hydrogens, 0);
+        let mass = renmr::qnmr::molar_mass(mol).expect("molar mass");
+        let expected = 101.07 + 30.973761998 + 3.0 * 1.00794 + 35.453;
+        assert!(
+            (mass - expected).abs() < 0.05,
+            "mass={mass} expected={expected}"
         );
     }
 }

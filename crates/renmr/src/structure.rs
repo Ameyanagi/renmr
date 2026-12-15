@@ -129,7 +129,7 @@ pub fn is_metal(element: &str) -> bool {
         || matches!(element, "Al" | "Ga" | "In" | "Tl" | "Sn" | "Pb" | "Bi")
 }
 
-/// Paste a ReShiki clipboard string, native JSON document, MDL V2000
+/// Paste a ReShiki clipboard string, native JSON document, MDL V2000 or V3000
 /// molecule, or small SMILES with bracketed metals. Drawing coordinates use y down.
 pub fn parse(text: &str) -> Result<Molecule> {
     let mut m = parse_unlaid(text)?;
@@ -147,6 +147,12 @@ pub fn parse_unlaid(text: &str) -> Result<Molecule> {
         || source.starts_with("MORUNO_DRAWING_V1")
     {
         read::reshiki(&source[source.find('{').ok_or("Missing drawing JSON")?..])?
+    } else if text
+        .lines()
+        .take(4)
+        .any(|s| s.trim_end().ends_with("V3000"))
+    {
+        read::mol_v3000(text)?
     } else if text
         .lines()
         .take(4)

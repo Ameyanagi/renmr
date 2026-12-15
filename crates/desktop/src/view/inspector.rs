@@ -75,7 +75,7 @@ impl Workspace {
                 header = header
                     .push(hint(
                         tool(Icon::Paste, "Paste", Msg::Paste, false),
-                        "Paste a ReShiki drawing, MOL or SMILES",
+                        "Paste a ReShiki drawing, MOL (V2000/V3000) or SMILES",
                     ))
                     .push(hint(
                         tool(Icon::More, "", Msg::Tab(Tab::Edit), false),

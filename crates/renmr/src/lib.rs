@@ -68,6 +68,7 @@ pub mod extra;
 pub mod jcamp;
 pub mod jeol;
 pub mod nmredata;
+pub mod nmrium;
 pub mod process;
 pub mod project;
 pub mod qnmr;

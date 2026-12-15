@@ -280,3 +280,145 @@ fn symmetric_partners_and_ch2_detection() {
     assert_eq!(rings.symmetric_partners(rings.atoms[0].id).len(), 5);
     assert_eq!(rings.symmetric_partners(rings.atoms[6].id).len(), 4);
 }
+
+#[test]
+fn v3000_parses_stereo_isotopes_3d_continuations_and_organometallic_haptic_dative() {
+    // 1. Organic V3000 with 3D coordinates, MASS, CHG, VAL, CFG=1/2/3, line continuation, and COLLECTION
+    let organic = "\n  ReNMR\n\n  0  0  0     0  0            999 V3000\n\
+M  V30 BEGIN CTAB\n\
+M  V30 COUNTS 4 3 0 0 0\n\
+M  V30 BEGIN ATOM\n\
+M  V30 10 C 0.0 0.0 0.25 1 MASS=13\n\
+M  V30 20 C 1.5 0.0 0.0 0 CFG=1\n\
+M  V30 30 O 2.2 1.2 0.0 0 CHG=-1\n\
+M  V30 40 N 2.2 -1.2 0.0 0 -\n\
+M  V30 CHG=1\n\
+M  V30 END ATOM\n\
+M  V30 BEGIN BOND\n\
+M  V30 1 1 10 20 CFG=1\n\
+M  V30 2 1 20 30 CFG=3\n\
+M  V30 3 1 20 40 CFG=2\n\
+M  V30 END BOND\n\
+M  V30 BEGIN COLLECTION\n\
+M  V30 MDLV30/STERAC1 ATOMS=(1 20)\n\
+M  V30 END COLLECTION\n\
+M  V30 END CTAB\n\
+M  END\n";
+    let m = parse(organic).expect("parse organic V3000");
+    assert_eq!(m.atoms.len(), 4);
+    assert_eq!(m.atoms[0].id, 10);
+    assert_eq!(m.atoms[0].isotope, 13);
+    assert_eq!(m.atoms[0].map_num, 1);
+    assert_eq!(m.atoms[2].charge, -1);
+    assert_eq!(m.atoms[3].charge, 1);
+    assert_eq!(m.bonds[0].stereo, "1"); // CFG=1 -> wedge
+    assert_eq!(m.bonds[1].stereo, "6"); // CFG=3 -> hash
+    assert_eq!(m.bonds[2].stereo, "4"); // CFG=2 -> wavy
+    assert_eq!(m.conformers.len(), 1);
+    assert!(
+        m.warnings
+            .iter()
+            .any(|w| w.contains("enhanced stereochemistry"))
+    );
+
+    // 2. Organometallic V3000: eta5-CpRu(PH3)Cl with haptic ENDPTS=(5 ...) ATTACH=ALL and dative TYPE=9
+    let organometallic = "\n  ReNMR\n\n  0  0  0     0  0            999 V3000\n\
+M  V30 BEGIN CTAB\n\
+M  V30 COUNTS 9 8 0 0 0\n\
+M  V30 BEGIN ATOM\n\
+M  V30 1 C -0.8 1.0 0.0 0\n\
+M  V30 2 C 0.8 1.0 0.0 0\n\
+M  V30 3 C 1.2 2.2 0.0 0\n\
+M  V30 4 C 0.0 3.0 0.0 0\n\
+M  V30 5 C -1.2 2.2 0.0 0\n\
+M  V30 6 * 0.0 1.8 0.0 0\n\
+M  V30 7 Ru 0.0 0.0 0.0 0 CHG=1\n\
+M  V30 8 P 1.5 -1.0 0.0 0\n\
+M  V30 9 Cl -1.5 -1.0 0.0 0\n\
+M  V30 END ATOM\n\
+M  V30 BEGIN BOND\n\
+M  V30 1 4 1 2\n\
+M  V30 2 4 2 3\n\
+M  V30 3 4 3 4\n\
+M  V30 4 4 4 5\n\
+M  V30 5 4 5 1\n\
+M  V30 6 1 6 7 ENDPTS=(5 1 2 3 4 5) ATTACH=ALL\n\
+M  V30 7 9 8 7\n\
+M  V30 8 1 7 9\n\
+M  V30 END BOND\n\
+M  V30 END CTAB\n\
+M  END\n";
+    let cp_ru = parse(organometallic).expect("parse organometallic V3000");
+    assert_eq!(cp_ru.atoms.len(), 8);
+    assert_eq!(cp_ru.attachments.len(), 1);
+    assert_eq!(cp_ru.attachments[0].members.len(), 5);
+    assert_eq!(cp_ru.attachments[0].endpoint, Some(5)); // Ru index
+    assert!(cp_ru.bonds.iter().any(|b| b.order == 5)); // P -> Ru dative bond
+    assert!(cp_ru.predict("1H").is_ok());
+
+    // 3. RDKit-style V3000 metal complex with VAL=2 on Ru (P->Ru-Cl) must NOT create phantom Ru-H,
+    //    H3N->BH3 with VAL=4 on B must yield 3 H on B, double bond CFG=2 -> "3", HCOUNT=0 accepted,
+    //    and trailing spaces after continuation `-` handled cleanly.
+    let rdkit_v3000 = "\n  RDKit\n\n  0  0  0     0  0            999 V3000\n\
+M  V30 BEGIN CTAB\n\
+M  V30 COUNTS 5 4 0 0 0\n\
+M  V30 BEGIN ATOM\n\
+M  V30 1 Ru 0.0 0.0 0.0 0 VAL=2 HCOUNT=0\n\
+M  V30 2 P 1.5 0.0 0.0 0 -   \n\
+M  V30 VAL=3\n\
+M  V30 3 Cl -1.5 0.0 0.0 0\n\
+M  V30 4 C 2.5 1.0 0.0 0\n\
+M  V30 5 C 3.5 1.0 0.0 0\n\
+M  V30 END ATOM\n\
+M  V30 BEGIN BOND\n\
+M  V30 1 9 2 1\n\
+M  V30 2 1 1 3\n\
+M  V30 3 1 2 4\n\
+M  V30 4 2 4 5 CFG=2\n\
+M  V30 END BOND\n\
+M  V30 END CTAB\n\
+M  END\n";
+    let rdkit_m = parse(rdkit_v3000).expect("parse RDKit-style V3000 metal complex");
+    assert_eq!(
+        rdkit_m.atoms[0].hydrogens, 0,
+        "VAL on metal must never create phantom M-H hydrides"
+    );
+    assert_eq!(
+        rdkit_m.atoms[1].hydrogens, 2,
+        "P with VAL=3 and 1 C bond has 2 H"
+    );
+    assert_eq!(
+        rdkit_m.bonds[3].stereo, "3",
+        "V3000 double-bond CFG=2 must map to V2000/NMReDATA code 3"
+    );
+
+    let nh3_bh3 = "\n  RDKit\n\n  0  0  0     0  0            999 V3000\n\
+M  V30 BEGIN CTAB\n\
+M  V30 COUNTS 2 1 0 0 0\n\
+M  V30 BEGIN ATOM\n\
+M  V30 1 N 0.0 0.0 0.0 0 VAL=3\n\
+M  V30 2 B 1.5 0.0 0.0 0 VAL=4\n\
+M  V30 END ATOM\n\
+M  V30 BEGIN BOND\n\
+M  V30 1 9 1 2\n\
+M  V30 END BOND\n\
+M  V30 END CTAB\n\
+M  END\n";
+    let adduct = parse(nh3_bh3).expect("parse H3N->BH3 with VAL=4 on B");
+    assert_eq!(adduct.atoms[0].hydrogens, 3);
+    assert_eq!(adduct.atoms[1].hydrogens, 3);
+
+    // 4. Rejections: query bond (type 5), ATTACH=ANY, RAD=2, HCOUNT=1, TOPO=1, missing M END
+    let bad_query = organometallic.replace("M  V30 8 1 7 9", "M  V30 8 5 7 9");
+    assert!(parse(&bad_query).is_err());
+    let bad_any = organometallic.replace("ATTACH=ALL", "ATTACH=ANY");
+    assert!(parse(&bad_any).is_err());
+    let bad_rad = organic.replace("MASS=13", "RAD=2");
+    assert!(parse(&bad_rad).is_err());
+    let bad_hcount = organic.replace("MASS=13", "HCOUNT=1");
+    assert!(parse(&bad_hcount).is_err());
+    let bad_topo = organic.replace("CFG=1", "TOPO=1");
+    assert!(parse(&bad_topo).is_err());
+    let bad_end = organic.replace("M  END\n", "");
+    assert!(parse(&bad_end).is_err());
+}
