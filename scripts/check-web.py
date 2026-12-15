@@ -31,7 +31,9 @@ with sync_playwright() as playwright:
         headless=True, executable_path=args.executable, args=flags if args.browser == "chromium" else [])
     page = browser.new_page(viewport={"width": 1340, "height": 820}, offline=True)
     errors = []
+    workers = []
     page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("worker", lambda worker: workers.append(worker.url))
     page.goto(args.html.resolve().as_uri())
     page.locator("canvas").first.wait_for()
     if revision := os.environ.get("RENMR_DEV_REVISION"):
@@ -48,9 +50,27 @@ with sync_playwright() as playwright:
             break
     if args.screenshot:
         args.screenshot.write_bytes(png)
+    # Trigger Fit & assign and confirm it executes inside a Web Worker without errors.
+    if not missing and not errors:
+        page.mouse.click(1075, 310, delay=30)
+        fit_deadline = monotonic() + 15
+        while not workers and not errors and monotonic() < fit_deadline:
+            page.wait_for_timeout(50)
+        if not workers:
+            errors.append("Fit & assign did not spawn a Web Worker")
+        else:
+            # Wait for the red residual trace to appear below the main spectrum.
+            while not errors and monotonic() < fit_deadline:
+                raw = Image.open(BytesIO(page.screenshot())).convert("RGB").crop((30, 390, 950, 505)).tobytes()
+                red_pixels = sum(1 for i in range(0, len(raw), 3) if raw[i] > 150 and raw[i + 1] < 90 and raw[i + 2] < 90)
+                if red_pixels > 40:
+                    break
+                page.wait_for_timeout(80)
+            else:
+                errors.append("Web Worker fit did not render a fitted residual")
     browser.close()
 if errors:
     raise SystemExit("\n".join(errors))
 if missing:
     raise SystemExit("Offline workspace is missing " + ", ".join(missing))
-print(f"{args.browser} rendered the offline spectrum and numeric readouts")
+print(f"{args.browser} rendered the offline spectrum, numeric readouts and Web Worker fit ({len(workers)} worker)")

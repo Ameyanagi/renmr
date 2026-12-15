@@ -975,49 +975,33 @@ pub struct Rankings {
 }
 
 impl Rankings {
-    fn evaluate(
-        query: &str,
-        active: &Dataset,
-        spectra: &[&Dataset],
-        stop: &AtomicBool,
+    fn from_comparison(
+        mut evidence: case::Search,
+        comparison: Option<spin::Comparison>,
     ) -> Result<Self> {
         let mut fits = Vec::new();
-        let evidence = if query.contains('|') {
-            let choices = query.split('|').map(str::trim).collect::<Vec<_>>();
-            if choices.contains(&"") {
-                return Err("Enter a SMILES structure on each side of |".into());
+        if let Some(comparison) = comparison {
+            evidence.warnings.extend(comparison.warnings);
+            for candidate in comparison.candidates {
+                let source = candidate.check.smiles;
+                let checks = evidence
+                    .candidates
+                    .iter()
+                    .find(|c| c.smiles == source)
+                    .cloned()
+                    .ok_or("Missing candidate evidence")?;
+                let analysis = Analysis {
+                    fragment: None,
+                    local_error: None,
+                    lines: candidate.fit.lines.clone(),
+                    initial: candidate.prediction.system.clone(),
+                    fit: candidate.fit,
+                    prediction: candidate.prediction,
+                    checks: Ok(checks),
+                };
+                fits.push((source, Arc::new(analysis)));
             }
-            let mut evidence = case::rank(&choices, spectra)?;
-            if let [axis] = active.axes.as_slice()
-                && axis.nucleus.trim_start_matches('^') == "1H"
-            {
-                let comparison =
-                    spin::compare_with_cancel(&choices, active, || stop.load(Ordering::Relaxed))?;
-                evidence.warnings.extend(comparison.warnings);
-                for candidate in comparison.candidates {
-                    let source = candidate.check.smiles;
-                    let checks = evidence
-                        .candidates
-                        .iter()
-                        .find(|c| c.smiles == source)
-                        .cloned()
-                        .ok_or("Missing candidate evidence")?;
-                    let analysis = Analysis {
-                        fragment: None,
-                        local_error: None,
-                        lines: spin::lines(&candidate.fit.system, axis.frequency_mhz)?,
-                        initial: candidate.prediction.system.clone(),
-                        fit: candidate.fit,
-                        prediction: candidate.prediction,
-                        checks: Ok(checks),
-                    };
-                    fits.push((source, Arc::new(analysis)));
-                }
-            }
-            evidence
-        } else {
-            case::search(query.trim(), spectra)?
-        };
+        }
         Ok(Self { evidence, fits })
     }
 }
@@ -1942,6 +1926,7 @@ impl Workspace {
     }
     fn cancel(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        platform::cancel_worker(self.job);
         self.job += 1;
         self.busy = None;
         self.pending.clear();
@@ -1957,7 +1942,38 @@ impl Workspace {
         self.stop = Arc::new(AtomicBool::new(false));
         let stop = self.stop.clone();
         let id = self.job;
-        Task::perform(async move { job(stop) }, move |r| Msg::Finished(id, r))
+        #[cfg(not(target_arch = "wasm32"))]
+        let future = async move {
+            let (tx, rx) = iced::futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(job(stop));
+            });
+            rx.await
+                .unwrap_or_else(|_| Err("Background job stopped unexpectedly.".into()))
+        };
+        #[cfg(target_arch = "wasm32")]
+        let future = async move { job(stop) };
+        Task::perform(future, move |r| Msg::Finished(id, r))
+    }
+    fn run_worker(
+        &mut self,
+        title: &'static str,
+        job: renmr::worker::Job,
+        finish: impl FnOnce(renmr::worker::JobResult) -> Result<Work> + Send + 'static,
+    ) -> Task<Msg> {
+        self.cancel();
+        self.status.clear();
+        self.busy = Some(title);
+        self.stop = Arc::new(AtomicBool::new(false));
+        let stop = self.stop.clone();
+        let id = self.job;
+        Task::perform(
+            async move {
+                let result = platform::run_worker(id, job, stop).await?;
+                finish(result)
+            },
+            move |r| Msg::Finished(id, r),
+        )
     }
     fn spectra(&self) -> Vec<Arc<Dataset>> {
         self.docs
@@ -2332,11 +2348,19 @@ impl Workspace {
             }
             Msg::RefitMixture => {
                 if let Some(bytes) = self.spin_library.clone() {
-                    let spectrum = self.docs[self.active].spectrum.clone();
-                    return self.run("Refitting reference mixture", move |_| {
-                        let fit = spin::fit_library(bytes.as_slice(), &spectrum)?;
-                        Ok(Work::Mixture(Arc::new(fit), bytes))
-                    });
+                    let spectrum =
+                        renmr::worker::DatasetWire::from_dataset(&self.docs[self.active].spectrum);
+                    let library = bytes.as_ref().clone();
+                    return self.run_worker(
+                        "Refitting reference mixture",
+                        renmr::worker::Job::FitMixture { library, spectrum },
+                        move |res| match res {
+                            renmr::worker::JobResult::FitMixture(fit) => {
+                                Ok(Work::Mixture(Arc::new(*fit), bytes))
+                            }
+                            _ => Err("Unexpected background worker result.".into()),
+                        },
+                    );
                 }
             }
             Msg::ClearMixture => {
@@ -2386,10 +2410,36 @@ impl Workspace {
                 if !table && !mixture {
                     self.library_hits = None;
                 }
+                if mixture {
+                    let source = if cfg!(target_arch = "wasm32") || !bytes.is_empty() {
+                        bytes
+                    } else {
+                        match std::fs::read(&path) {
+                            Ok(data) => data,
+                            Err(e) => {
+                                self.status = e.to_string();
+                                return Task::none();
+                            }
+                        }
+                    };
+                    let saved = Arc::new(source.clone());
+                    let wire = renmr::worker::DatasetWire::from_dataset(&spectrum);
+                    return self.run_worker(
+                        "Fitting reference mixture",
+                        renmr::worker::Job::FitMixture {
+                            library: source,
+                            spectrum: wire,
+                        },
+                        move |res| match res {
+                            renmr::worker::JobResult::FitMixture(fit) => {
+                                Ok(Work::Mixture(Arc::new(*fit), saved))
+                            }
+                            _ => Err("Unexpected background worker result.".into()),
+                        },
+                    );
+                }
                 return self.run(
-                    if mixture {
-                        "Fitting reference mixture"
-                    } else if table {
+                    if table {
                         "Reading peak table"
                     } else {
                         "Searching nmrshiftdb2"
@@ -2404,12 +2454,7 @@ impl Workspace {
                                     std::fs::File::open(path).map_err(|e| e.to_string())?,
                                 ))
                             };
-                        if mixture {
-                            let mut source = Vec::new();
-                            reader.read_to_end(&mut source).map_err(|e| e.to_string())?;
-                            let fit = spin::fit_library(source.as_slice(), &spectrum)?;
-                            Ok(Work::Mixture(Arc::new(fit), Arc::new(source)))
-                        } else if table {
+                        if table {
                             let mut text = String::new();
                             reader
                                 .read_to_string(&mut text)
@@ -3276,7 +3321,6 @@ impl Workspace {
                 self.results = None
             }
             Msg::Search => {
-                let data = self.spectra();
                 let formula = if self.compare {
                     let choices: Vec<_> = self
                         .choices
@@ -3292,11 +3336,52 @@ impl Workspace {
                 } else {
                     self.formula.clone()
                 };
-                let active = self.docs[self.active].spectrum.clone();
-                return self.run("Screening candidates", move |stop| {
-                    let spectra: Vec<_> = data.iter().map(Arc::as_ref).collect();
-                    Rankings::evaluate(&formula, &active, &spectra, &stop).map(Work::Search)
-                });
+                let mut active_index = 0;
+                let mut spectra = Vec::new();
+                for (i, d) in self.docs.iter().enumerate() {
+                    if i == self.active || d.include {
+                        if i == self.active {
+                            active_index = spectra.len();
+                        }
+                        spectra.push(renmr::worker::DatasetWire::from_dataset(&d.spectrum));
+                    }
+                }
+                if formula.contains('|') {
+                    let choices: Vec<String> =
+                        formula.split('|').map(|s| s.trim().to_owned()).collect();
+                    if choices.iter().any(String::is_empty) {
+                        self.status = "Enter a SMILES structure on each side of |".into();
+                        return Task::none();
+                    }
+                    return self.run_worker(
+                        "Screening candidates",
+                        renmr::worker::Job::CompareStructures {
+                            choices,
+                            active_index,
+                            spectra,
+                        },
+                        move |res| match res {
+                            renmr::worker::JobResult::CompareStructures {
+                                evidence,
+                                comparison,
+                            } => Rankings::from_comparison(evidence, comparison).map(Work::Search),
+                            _ => Err("Unexpected background worker result.".into()),
+                        },
+                    );
+                }
+                return self.run_worker(
+                    "Screening candidates",
+                    renmr::worker::Job::SearchFormula { formula, spectra },
+                    move |res| match res {
+                        renmr::worker::JobResult::SearchFormula(evidence) => {
+                            Ok(Work::Search(Rankings {
+                                evidence,
+                                fits: Vec::new(),
+                            }))
+                        }
+                        _ => Err("Unexpected background worker result.".into()),
+                    },
+                );
             }
             Msg::PickModel => return Task::perform(platform::pick(false), Msg::ModelFile),
             Msg::ModelFile(Err(e)) => self.status = e,
@@ -3337,9 +3422,9 @@ impl Workspace {
                 }
             }
             Msg::FindFragment => {
-                let Some(molecule) = self.molecule.clone() else {
+                if self.molecule.is_none() {
                     return Task::none();
-                };
+                }
                 let spectrum = self.docs[self.active].spectrum.clone();
                 if self.busy.is_some()
                     || !matches!(spectrum.axes.as_slice(), [axis] if axis.nucleus == "1H")
@@ -3347,19 +3432,26 @@ impl Workspace {
                     return Task::none();
                 }
                 // Keep the search independent of model files, manual edits and previous fits.
-                return self.run("Finding proton fragment", move |stop| {
-                    let axis = &spectrum.axes[0];
-                    let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
-                    let y: Vec<_> = spectrum.data.iter().map(|c| c.re).collect();
-                    let found =
-                        spin::find_fragment(&molecule, &ppm, &y, axis.frequency_mhz, || {
-                            stop.load(Ordering::Relaxed)
-                        })?;
-                    Ok(Work::Fit(Arc::new(Analysis::from_fragment(
-                        found,
-                        axis.frequency_mhz,
-                    )?)))
-                });
+                let axis = &spectrum.axes[0];
+                let freq_mhz = axis.frequency_mhz;
+                let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
+                let y: Vec<_> = spectrum.data.iter().map(|c| c.re).collect();
+                let source = self.source.clone();
+                return self.run_worker(
+                    "Finding proton fragment",
+                    renmr::worker::Job::FindFragment {
+                        source,
+                        ppm,
+                        y,
+                        freq_mhz,
+                    },
+                    move |res| match res {
+                        renmr::worker::JobResult::FindFragment(found) => Ok(Work::Fit(Arc::new(
+                            Analysis::from_fragment(*found, freq_mhz)?,
+                        ))),
+                        _ => Err("Unexpected background worker result.".into()),
+                    },
+                );
             }
             Msg::Partner(nucleus) => {
                 self.cancel();
@@ -3415,123 +3507,151 @@ impl Workspace {
                 // All fresh, unedited proton fits use the same library path.
                 // Refinement and imported starts keep their own constraints.
                 if automatic && prior.is_none() && s.axes[0].nucleus == "1H" {
-                    return self.run("Assigning and fitting proton multiplets", move |stop| {
-                        let a = &s.axes[0];
-                        let ppm: Vec<_> = (0..a.points).map(|i| a.ppm(i)).collect();
-                        let y: Vec<_> = s.data.iter().map(|v| v.re).collect();
-                        let analysis =
-                            match spin::assign_protons(&m, &ppm, &y, a.frequency_mhz, || {
-                                stop.load(Ordering::Relaxed)
-                            })? {
-                                spin::ProtonAssignment::Local(found) => {
-                                    Analysis::from_fragment(found, a.frequency_mhz)?
-                                }
-                                spin::ProtonAssignment::Whole { prediction, fit } => Analysis {
-                                    fragment: None,
-                                    local_error: None,
-                                    initial: fit.initial.clone(),
-                                    lines: fit.lines.clone(),
-                                    checks: case::check_after_fit(
-                                        &text,
-                                        &all.iter().map(Arc::as_ref).collect::<Vec<_>>(),
-                                        &prediction,
-                                        &fit,
-                                    ),
-                                    prediction,
-                                    fit,
-                                },
-                            };
-                        Ok(Work::Fit(Arc::new(analysis)))
-                    });
-                }
-                return self.run("Fitting quantum spin system", move |stop| {
                     let a = &s.axes[0];
-                    let model = draft.model(&m, &a.nucleus, prior.as_deref())?;
-                    let mut prediction = model.prediction;
-                    let replay = prior
-                        .as_ref()
-                        .filter(|a| shared && a.fit.group_widths.is_some());
-                    let initial = if let Some(a) = replay {
-                        a.fit.initial.clone()
-                    } else {
-                        model.start
-                    };
-                    let mut fit_prior = prediction.system.clone();
-                    if !local
-                        && prior.as_ref().is_some_and(|a| a.local_error.is_some())
-                        && draft.model.is_none()
-                    {
-                        // Carry split topology and locks over to the full fit,
-                        // without using local ppm constraints as chemical priors.
-                        let empirical = m.predict(&a.nucleus)?;
-                        for (spin, ids) in fit_prior.spins.iter_mut().zip(&prediction.atom_ids) {
-                            if let Some(parent) = empirical.spin_for_atom(ids[0]) {
-                                spin.ppm = empirical.system.spins[parent].ppm;
-                                spin.sigma_ppm = empirical.system.spins[parent].sigma_ppm;
-                            }
-                        }
-                        prediction.system = fit_prior.clone();
-                    }
-                    for (s, start) in fit_prior.spins.iter_mut().zip(&initial.spins) {
-                        if start.pinned {
-                            s.ppm = start.ppm;
-                            s.pinned = true;
-                        }
-                    }
+                    let freq_mhz = a.frequency_mhz;
                     let ppm: Vec<_> = (0..a.points).map(|i| a.ppm(i)).collect();
-                    let y: Vec<_> = s.data.iter().map(|c| c.re).collect();
-                    let fit = if local {
-                        prediction.system = spin::local_prior(&initial);
-                        spin::fit_near_with_satellites(
-                            &initial,
-                            &ppm,
-                            &y,
-                            a.frequency_mhz,
-                            &model.satellites,
-                            || stop.load(Ordering::Relaxed),
-                        )?
+                    let y: Vec<_> = s.data.iter().map(|v| v.re).collect();
+                    let spectra: Vec<_> = all
+                        .iter()
+                        .map(|ds| renmr::worker::DatasetWire::from_dataset(ds))
+                        .collect();
+                    return self.run_worker(
+                        "Assigning and fitting proton multiplets",
+                        renmr::worker::Job::AssignProtons {
+                            source: text,
+                            ppm,
+                            y,
+                            freq_mhz,
+                            spectra,
+                        },
+                        move |res| match res {
+                            renmr::worker::JobResult::AssignProtons { assignment, checks } => {
+                                let analysis = match *assignment {
+                                    spin::ProtonAssignment::Local(found) => {
+                                        Analysis::from_fragment(found, freq_mhz)?
+                                    }
+                                    spin::ProtonAssignment::Whole { prediction, fit } => Analysis {
+                                        fragment: None,
+                                        local_error: None,
+                                        initial: fit.initial.clone(),
+                                        lines: fit.lines.clone(),
+                                        checks: checks.unwrap_or_else(|| {
+                                            Err("Missing post-fit structure check.".into())
+                                        }),
+                                        prediction,
+                                        fit,
+                                    },
+                                };
+                                Ok(Work::Fit(Arc::new(analysis)))
+                            }
+                            _ => Err("Unexpected background worker result.".into()),
+                        },
+                    );
+                }
+                let a = &s.axes[0];
+                let freq_mhz = a.frequency_mhz;
+                let model = match draft.model(&m, &a.nucleus, prior.as_deref()) {
+                    Ok(model) => model,
+                    Err(e) => return self.update(Msg::Finished(self.job, Err(e))),
+                };
+                let mut prediction = model.prediction;
+                let replay = prior
+                    .as_ref()
+                    .filter(|a| shared && a.fit.group_widths.is_some());
+                let initial = if let Some(a) = replay {
+                    a.fit.initial.clone()
+                } else {
+                    model.start
+                };
+                let mut fit_prior = prediction.system.clone();
+                if !local
+                    && prior.as_ref().is_some_and(|a| a.local_error.is_some())
+                    && draft.model.is_none()
+                {
+                    // Carry split topology and locks over to the full fit,
+                    // without using local ppm constraints as chemical priors.
+                    let empirical = match m.predict(&a.nucleus) {
+                        Ok(e) => e,
+                        Err(e) => return self.update(Msg::Finished(self.job, Err(e))),
+                    };
+                    for (spin, ids) in fit_prior.spins.iter_mut().zip(&prediction.atom_ids) {
+                        if let Some(parent) = empirical.spin_for_atom(ids[0]) {
+                            spin.ppm = empirical.system.spins[parent].ppm;
+                            spin.sigma_ppm = empirical.system.spins[parent].sigma_ppm;
+                        }
+                    }
+                    prediction.system = fit_prior.clone();
+                }
+                for (s, start) in fit_prior.spins.iter_mut().zip(&initial.spins) {
+                    if start.pinned {
+                        s.ppm = start.ppm;
+                        s.pinned = true;
+                    }
+                }
+                let ppm: Vec<_> = (0..a.points).map(|i| a.ppm(i)).collect();
+                let y: Vec<_> = s.data.iter().map(|c| c.re).collect();
+                let job = if local {
+                    prediction.system = spin::local_prior(&initial);
+                    renmr::worker::Job::FitNear {
+                        initial: initial.clone(),
+                        ppm: ppm.clone(),
+                        y: y.clone(),
+                        freq_mhz,
+                        satellites: model.satellites,
+                    }
+                } else {
+                    if !model.satellites.is_empty() {
+                        return self.update(Msg::Finished(
+                            self.job,
+                            Err("External satellite pairs require Fit near starts.".into()),
+                        ));
+                    }
+                    let check = Some(renmr::worker::FitCheckRequest {
+                        source: text,
+                        prediction: prediction.clone(),
+                        spectra: all
+                            .iter()
+                            .map(|ds| renmr::worker::DatasetWire::from_dataset(ds))
+                            .collect(),
+                    });
+                    if let Some(previous) = replay {
+                        renmr::worker::Job::RefitCommonWidth {
+                            previous: Box::new(previous.fit.clone()),
+                            prior: fit_prior,
+                            ppm: ppm.clone(),
+                            y: y.clone(),
+                            freq_mhz,
+                            check,
+                        }
+                    } else if a.nucleus == "1H" {
+                        renmr::worker::Job::Refine1H {
+                            prior: fit_prior,
+                            initial: initial.clone(),
+                            ppm: ppm.clone(),
+                            y: y.clone(),
+                            freq_mhz,
+                            check,
+                        }
                     } else {
-                        if !model.satellites.is_empty() {
-                            return Err("External satellite pairs require Fit near starts.".into());
+                        renmr::worker::Job::FitFrom {
+                            prior: fit_prior,
+                            initial: initial.clone(),
+                            ppm: ppm.clone(),
+                            y: y.clone(),
+                            freq_mhz,
+                            check,
                         }
-                        if let Some(previous) = replay {
-                            previous.fit.refit_common_width(
-                                &fit_prior,
-                                &ppm,
-                                &y,
-                                a.frequency_mhz,
-                                || stop.load(Ordering::Relaxed),
-                            )?
-                        } else if a.nucleus == "1H" {
-                            spin::refine_assignment_with_cancel(
-                                &fit_prior,
-                                &initial,
-                                &ppm,
-                                &y,
-                                a.frequency_mhz,
-                                || stop.load(Ordering::Relaxed),
-                            )?
-                        } else {
-                            spin::fit_from_with_cancel(
-                                &fit_prior,
-                                &initial,
-                                &ppm,
-                                &y,
-                                a.frequency_mhz,
-                                || stop.load(Ordering::Relaxed),
-                            )?
-                        }
+                    }
+                };
+                return self.run_worker("Fitting quantum spin system", job, move |res| {
+                    let (fit, checks) = match res {
+                        renmr::worker::JobResult::Fit { fit, checks } => (*fit, checks),
+                        _ => return Err("Unexpected background worker result.".into()),
                     };
                     let local_error = if local {
                         Some(
-                            spin::local_relative_error(
-                                &initial,
-                                &ppm,
-                                &y,
-                                &fit.residual,
-                                a.frequency_mhz,
-                            )
-                            .ok_or("No signal within the starting windows.")?,
+                            spin::local_relative_error(&initial, &ppm, &y, &fit.residual, freq_mhz)
+                                .ok_or("No signal within the starting windows.")?,
                         )
                     } else {
                         None
@@ -3539,12 +3659,7 @@ impl Workspace {
                     let checks = if local {
                         Err("Local refinement does not test whole-structure identity.".into())
                     } else {
-                        case::check_after_fit(
-                            &text,
-                            &all.iter().map(Arc::as_ref).collect::<Vec<_>>(),
-                            &prediction,
-                            &fit,
-                        )
+                        checks.unwrap_or_else(|| Err("Missing post-fit structure check.".into()))
                     };
                     Ok(Work::Fit(Arc::new(Analysis {
                         fragment: if local {
@@ -3553,7 +3668,7 @@ impl Workspace {
                             None
                         },
                         local_error,
-                        lines: spin::lines(&fit.system, a.frequency_mhz)?,
+                        lines: fit.lines.clone(),
                         fit,
                         initial,
                         prediction,
@@ -4445,13 +4560,18 @@ mod tests {
         let mut w = Workspace::default();
         let _ = w.update(Msg::Demo);
         let measured = w.docs[0].spectrum.clone();
-        let result = Rankings::evaluate(
-            "COC | CCOC(=O)CC(C)=O",
-            &measured,
-            &[&measured],
-            &AtomicBool::new(false),
-        )
-        .unwrap();
+        let job = renmr::worker::Job::CompareStructures {
+            choices: vec!["COC".into(), "CCOC(=O)CC(C)=O".into()],
+            active_index: 0,
+            spectra: vec![renmr::worker::DatasetWire::from_dataset(&measured)],
+        };
+        let result = match renmr::worker::run(job, || false).unwrap() {
+            renmr::worker::JobResult::CompareStructures {
+                evidence,
+                comparison,
+            } => Rankings::from_comparison(evidence, comparison).unwrap(),
+            other => panic!("unexpected worker result: {other:?}"),
+        };
         assert_eq!(result.fits.len(), 2);
         let first = result.fits[0].1.clone();
         let name = result.fits[0].0.clone();

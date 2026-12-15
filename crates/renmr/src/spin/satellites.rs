@@ -5,7 +5,7 @@ use crate::Result;
 
 pub(super) const RADIUS_HZ: f64 = 5.;
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SatellitePair {
     pub parent_ppm: f64,

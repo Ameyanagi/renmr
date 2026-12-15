@@ -4,7 +4,7 @@
 use super::{Grid, Line, System, lines};
 use crate::Result;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Evidence {
     /// A positive contribution passed the noise screen. Identity is provisional.
     Detected,
@@ -13,7 +13,7 @@ pub enum Evidence {
     Ambiguous,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Contribution {
     pub evidence: Evidence,
     /// Scaled single-component contribution on the measured grid. Withheld
@@ -27,7 +27,7 @@ pub struct Contribution {
     pub linewidth_hz: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MixtureFit {
     /// Ordered like the input library.
     pub components: Vec<Contribution>,
@@ -547,7 +547,7 @@ fn joint(grid: &Grid, profiles: &mut [Profile], residual: &mut Vec<f64>) {
 }
 
 /// A named reference fit for review, separate from single-structure assignments.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LibraryFit {
     pub names: Vec<String>,
     /// Untranslated library systems, including the fixed, signed couplings.

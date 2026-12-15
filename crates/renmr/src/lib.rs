@@ -72,6 +72,7 @@ pub mod shiftdb;
 pub mod spin;
 pub mod structure;
 pub mod varian;
+pub mod worker;
 impl Axis {
     pub fn step_ppm(&self) -> f64 {
         self.width_hz / (self.frequency_mhz * self.points as f64)

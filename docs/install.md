@@ -35,7 +35,7 @@ rustup target add wasm32-unknown-unknown
 scripts/build-web.sh
 ```
 
-Open `web/pkg/ReNMR.html` locally. To load a vendor study, select its whole folder or ZIP so the browser has the parameter files as well as the binary data. In the browser, paste structures as text. Large transforms and fits may temporarily pause the interface.
+Open `web/pkg/ReNMR.html` locally. To load a vendor study, select its whole folder or ZIP so the browser has the parameter files as well as the binary data. In the browser, paste structures as text. Spin fitting, structure screening and mixture fitting run in a background Web Worker so the workspace stays responsive and **Cancel** interrupts immediately.
 
 ## Check the build
 
