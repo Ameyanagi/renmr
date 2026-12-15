@@ -416,18 +416,21 @@ fn score(run: Run, details: &mut impl Write) -> Result<()> {
             residual = format!("{:.3}", 100. * relative_error);
             poor = fit.poor_match.to_string();
             clustered = fit.clustered.to_string();
-            for ((ids, s), &support) in p.atom_ids.iter().zip(&fit.system.spins).zip(&fit.support) {
-                if run
-                    .molecule
-                    .atoms
-                    .iter()
-                    .any(|a| a.id == ids[0] && a.element == "C")
-                {
-                    fitted.entry(ids[0]).or_default().push(Site {
-                        ppm: s.ppm,
-                        support,
-                        count: s.count,
-                    });
+            for (i, (s, &support)) in fit.system.spins.iter().zip(&fit.support).enumerate() {
+                // Every symmetry copy reports the shared site on its own parent.
+                for ids in p.copies(i) {
+                    if run
+                        .molecule
+                        .atoms
+                        .iter()
+                        .any(|a| a.id == ids[0] && a.element == "C")
+                    {
+                        fitted.entry(ids[0]).or_default().push(Site {
+                            ppm: s.ppm,
+                            support,
+                            count: s.count,
+                        });
+                    }
                 }
             }
             mode

@@ -370,6 +370,7 @@ mod tests {
                     count: 1,
                     sigma_ppm: 0.,
                     pinned: true,
+                    copies: 1,
                 })
                 .collect(),
             // Deliberately reversed and not last in the coupling list.
@@ -454,6 +455,7 @@ mod tests {
             count: 1,
             sigma_ppm: 0.,
             pinned: true,
+            copies: 1,
         });
         let mut y = vec![0.; axis.len()];
         let mut residual = y.clone();

@@ -1052,6 +1052,7 @@ mod tests {
                 sigma_ppm: 0.25,
                 count: 6,
                 pinned: false,
+                copies: 1,
             }],
             couplings: vec![],
             linewidth_hz: 1.5,

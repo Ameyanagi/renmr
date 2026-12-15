@@ -34,6 +34,7 @@ fn system(spins: &[(f64, usize)], edges: &[(usize, usize, f64)]) -> System {
                 count,
                 sigma_ppm: 0.05,
                 pinned: false,
+                copies: 1,
             })
             .collect(),
         couplings: edges

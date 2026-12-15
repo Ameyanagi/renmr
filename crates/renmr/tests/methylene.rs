@@ -21,6 +21,7 @@ fn sample(mhz: f64, gap: f64, j: [f64; 3], width: f64, singlet: f64) -> (Vec<f64
             count,
             sigma_ppm: 0.,
             pinned: false,
+            copies: 1,
         })
         .to_vec(),
         couplings: [(0, 1, 6.3), (1, 2, j[0]), (1, 5, j[1]), (2, 5, j[2])]

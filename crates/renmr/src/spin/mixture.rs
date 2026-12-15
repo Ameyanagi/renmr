@@ -615,6 +615,7 @@ pub fn fit_library(input: impl std::io::Read, spectrum: &crate::Dataset) -> Resu
                     count,
                     sigma_ppm: 0.,
                     pinned: false,
+                    copies: 1,
                 })
                 .collect(),
             couplings: r

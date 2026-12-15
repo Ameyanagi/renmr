@@ -70,6 +70,10 @@ struct Model {
     generated: Option<Generated>,
     #[serde(default)]
     hydrogens: Vec<Hydrogen>,
+    #[serde(default)]
+    coordination_guess: bool,
+    #[serde(default)]
+    drawing_seeds: Vec<bool>,
 }
 #[derive(Deserialize)]
 struct Generated {
@@ -245,6 +249,13 @@ pub(super) fn reshiki(text: &str) -> Result<Molecule> {
     }
     let mut m = m.finish(fixed)?;
     for model in drawing.models {
+        if model.coordination_guess || model.drawing_seeds.iter().any(|&b| b) {
+            m.warnings.push(
+                "Skipped unoptimized ReShiki 3D seed/coordination guess geometry. Optimize the 3D conformer before using Karplus priors."
+                    .into(),
+            );
+            continue;
+        }
         match model.conformer(&m, &indices, &multi_centers) {
             Some(c) => m.conformers.push(c),
             None => m.warnings.push("Skipped incomplete or inconsistent ReShiki geometry. Update the model after edits.".into()),
@@ -290,12 +301,29 @@ impl Model {
             return None;
         }
         if let Some(g) = &self.generated {
-            if g.bonds.len() != m.bonds.len() {
-                return None;
-            }
+            let mut regular_bonds = 0usize;
+            let mut matched_attachments = Vec::new();
             for &[a, b] in &g.bonds {
-                let i = *indices.get(&source(a as u64)?)?;
-                let j = *indices.get(&source(b as u64)?)?;
+                let sa = source(a as u64)?;
+                let sb = source(b as u64)?;
+                if multi_centers.contains_key(&sa) || multi_centers.contains_key(&sb) {
+                    let (anchor, other) = if multi_centers.contains_key(&sa) {
+                        (sa, sb)
+                    } else {
+                        (sb, sa)
+                    };
+                    let other_idx = *indices.get(&other)?;
+                    let att_idx = m
+                        .attachments
+                        .iter()
+                        .position(|att| att.anchor == anchor && att.endpoint == Some(other_idx))?;
+                    if !matched_attachments.contains(&att_idx) {
+                        matched_attachments.push(att_idx);
+                    }
+                    continue;
+                }
+                let i = *indices.get(&sa)?;
+                let j = *indices.get(&sb)?;
                 if !m
                     .bonds
                     .iter()
@@ -303,6 +331,15 @@ impl Model {
                 {
                     return None;
                 }
+                regular_bonds += 1;
+            }
+            let expected_attachments = m
+                .attachments
+                .iter()
+                .filter(|att| att.endpoint.is_some())
+                .count();
+            if regular_bonds != m.bonds.len() || matched_attachments.len() != expected_attachments {
+                return None;
             }
         }
         let mut hydrogens = BTreeMap::new();

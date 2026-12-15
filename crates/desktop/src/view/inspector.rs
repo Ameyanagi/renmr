@@ -119,17 +119,18 @@ impl Workspace {
                     let predicted = model.ok().flatten();
                     let mut labels: Vec<_> = predicted
                         .map(|p| {
-                            p.atom_ids
-                                .iter()
-                                .enumerate()
-                                .map(|(i, ids)| {
-                                    (
-                                        ids[0],
-                                        self.site_name(ids[0]),
-                                        d.analysis
-                                            .as_ref()
-                                            .map(|a| format!("δ {:.3}", a.fit.system.spins[i].ppm)),
-                                    )
+                            (0..p.atom_ids.len())
+                                .flat_map(|i| {
+                                    p.copies(i).filter_map(move |c| {
+                                        let id = *c.first()?;
+                                        Some((
+                                            id,
+                                            self.site_name(id),
+                                            d.analysis.as_ref().map(|a| {
+                                                format!("δ {:.3}", a.fit.system.spins[i].ppm)
+                                            }),
+                                        ))
+                                    })
                                 })
                                 .collect()
                         })
@@ -141,13 +142,9 @@ impl Workspace {
                             if !seen.insert(*id) {
                                 return false;
                             }
-                            let mut sites = a
-                                .prediction
-                                .atom_ids
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, ids)| ids[0] == *id)
-                                .map(|(i, _)| a.fit.system.spins[i].ppm);
+                            let mut sites = (0..a.prediction.atom_ids.len())
+                                .filter(|&i| a.prediction.copies(i).any(|c| c.first() == Some(id)))
+                                .map(|i| a.fit.system.spins[i].ppm);
                             if let (Some(first), Some(second)) = (sites.next(), sites.next()) {
                                 name.push_str(" a/b");
                                 *shift = Some(format!("{first:.3}/{second:.3}"));
@@ -509,7 +506,7 @@ impl Workspace {
                                 );
                             }
                             if a.fit.clustered {
-                                items = items.push(sub("Cluster approximation · mixing between groups omitted. Review J before use.").color(WARN));
+                                items = items.push(sub("Local quantum cluster approximation · review J and boundary notes before use.").color(WARN));
                             }
                             if let Some(review) = a.fit.methylene {
                                 use renmr::spin::{MethyleneReview, RelativeSigns};

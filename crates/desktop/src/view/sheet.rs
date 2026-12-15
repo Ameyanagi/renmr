@@ -1235,7 +1235,7 @@ impl Workspace {
                                 } else {
                                     self.site_name(id)
                                 }),
-                                cell(s.count.to_string()),
+                                cell(s.nuclei().to_string()),
                                 cell(shift(s.ppm))
                             ];
                             if let Some(result) = fitted {

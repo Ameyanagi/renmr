@@ -36,11 +36,9 @@ pub(crate) fn spin_suffix(model: &Prediction, i: usize) -> &'static str {
 }
 
 pub(crate) fn site_label(w: &Workspace, model: &Prediction, i: usize) -> String {
-    format!(
-        "{}{}",
-        w.site_name(model.atom_ids[i][0]),
-        spin_suffix(model, i)
-    )
+    // A pooled site names the parent of every symmetry copy.
+    let parents: Vec<_> = model.copies(i).map(|ids| w.site_name(ids[0])).collect();
+    format!("{}{}", parents.join("/"), spin_suffix(model, i))
 }
 
 #[derive(Clone, Debug)]
@@ -68,7 +66,15 @@ impl Model {
         let data: Input = serde_json::from_slice(bytes)
             .map_err(|e| format!("Expected a structure and starting parameters. {e}"))?;
         let molecule = renmr::structure::parse(&data.structure)?;
-        let mut model = Self::predicted(&molecule, "1H")?;
+        // Starting-parameter files name one entry per parent atom (or explicit a/b pairs),
+        // so build from the unsplit, unpooled parent layout before applying file splits.
+        let prediction = molecule.predict_pooled("1H")?;
+        let mut model = Self {
+            local: false,
+            satellites: Vec::new(),
+            start: prediction.system.clone(),
+            prediction,
+        };
         let shifts = data.shifts_ppm;
         let mut indices = HashMap::new();
         for i in 0..model.start.spins.len() {
@@ -153,16 +159,65 @@ impl Model {
         if self.start.spins[i].pinned || self.start.spins[b].pinned {
             return Err("Unlock both proton shifts before merging.".into());
         }
-        let original = molecule.predict("1H")?;
-        let old = original
-            .spin_for_atom(parent)
-            .ok_or("Parent missing from the structure.")?;
-        self.prediction.atom_ids[i] = original.atom_ids[old].clone();
+        let original = molecule.predict_pooled("1H")?;
+        if original.spin_for_atom(parent).is_none() {
+            return Err("Parent missing from the structure.".into());
+        }
+        // Merge copy by copy, restoring any explicit H IDs dropped by manual split.
+        let copies = self.start.spins[i].copies;
+        let [first, second] = [i, b].map(|k| &self.prediction.atom_ids[k]);
+        let mut merged_ids = Vec::new();
+        for (x, y) in first
+            .chunks((first.len() / copies).max(1))
+            .zip(second.chunks((second.len() / copies).max(1)))
+        {
+            let mut copy_ids = x.to_vec();
+            copy_ids.extend(y.iter().skip(1).filter(|id| !x.contains(id)));
+            if let Some(&pid) = copy_ids.first()
+                && let Some(orig_idx) = original.spin_for_atom(pid)
+                && copy_ids.len() < original.atom_ids[orig_idx].len()
+            {
+                copy_ids = original.atom_ids[orig_idx].clone();
+            }
+            merged_ids.extend(copy_ids);
+        }
+        self.prediction.atom_ids[i] = merged_ids;
         self.prediction.atom_ids.remove(b);
         for system in [&mut self.prediction.system, &mut self.start] {
             let second = system.spins.remove(b);
             system.spins[i].count = 2;
             system.spins[i].ppm = (system.spins[i].ppm + second.ppm) / 2.;
+            // Collect couplings touching `b` (excluding the geminal `i-b` edge)
+            // so shared-partner couplings average a and b instead of dropping b.
+            let b_edges: Vec<(usize, f64)> = system
+                .couplings
+                .iter()
+                .filter_map(|j| {
+                    if (j.a == i && j.b == b) || (j.a == b && j.b == i) {
+                        None
+                    } else if j.a == b {
+                        Some((j.b, j.hz))
+                    } else if j.b == b {
+                        Some((j.a, j.hz))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for j in &mut system.couplings {
+                let partner = if j.a == i && j.b != b {
+                    Some(j.b)
+                } else if j.b == i && j.a != b {
+                    Some(j.a)
+                } else {
+                    None
+                };
+                if let Some(p) = partner
+                    && let Some(&(_, hz_b)) = b_edges.iter().find(|&&(q, _)| q == p)
+                {
+                    j.hz = 0.5 * (j.hz + hz_b);
+                }
+            }
             system.couplings.retain_mut(|j| {
                 if j.a == b || j.b == b {
                     return false;
@@ -175,8 +230,27 @@ impl Model {
         self.prediction
             .warnings
             .retain(|s| !s.starts_with(&format!("Split parent {parent} into ")));
+        let has_split_parent = {
+            let mut seen_parents = Vec::new();
+            let mut dup = false;
+            for ids in &self.prediction.atom_ids {
+                if let Some(&pid) = ids.first() {
+                    if seen_parents.contains(&pid) {
+                        dup = true;
+                        break;
+                    }
+                    seen_parents.push(pid);
+                }
+            }
+            dup
+        };
+        if !has_split_parent {
+            self.prediction
+                .warnings
+                .retain(|s| !s.starts_with("Empirical ¹H shifts automatically split "));
+        }
         self.prediction.warnings.push(format!(
-            "Rejoined parent {parent}. Retained the a site's couplings."
+            "Rejoined parent {parent}. Averaged shared neighbor couplings."
         ));
         Ok(())
     }
@@ -350,6 +424,36 @@ impl Draft {
 mod tests {
     use super::*;
     use crate::{Msg, Workspace};
+
+    #[test]
+    fn symmetry_copies_keep_every_parent_through_labels_split_and_merge() {
+        // Diethyl ether: one ethyl group with two symmetry copies.
+        let molecule = renmr::structure::parse("CCOCC").unwrap();
+        let mut m = Model::predicted(&molecule, "1H").unwrap();
+        let ch2 = m.start.spins.iter().position(|s| s.count == 2).unwrap();
+        assert_eq!(m.prediction.atom_ids[ch2], [2, 4]);
+        assert_eq!(m.start.spins[ch2].nuclei(), 4);
+        assert_eq!(m.prediction.spin_for_atom(4), Some(ch2));
+        let mut w = Workspace::default();
+        w.molecule = Some(molecule.clone());
+        assert_eq!(site_label(&w, &m.prediction, ch2), "C2/C4");
+
+        m.split(ch2).unwrap();
+        let b = m.start.spins.len() - 1;
+        for i in [ch2, b] {
+            assert_eq!(m.prediction.atom_ids[i], [2, 4]);
+            assert_eq!((m.start.spins[i].count, m.start.spins[i].copies), (1, 2));
+        }
+        assert_eq!(site_label(&w, &m.prediction, b), "C2/C4b");
+        m.join(ch2, &molecule).unwrap();
+        assert_eq!(m.prediction.atom_ids[ch2], [2, 4]);
+        assert_eq!(
+            (m.start.spins[ch2].count, m.start.spins[ch2].copies),
+            (2, 2)
+        );
+        assert_eq!(m.start.spins.len(), 2);
+        assert_eq!(m.start.couplings.len(), 1);
+    }
 
     #[test]
     fn mapped_start_respects_atom_ids_splits_and_signed_pairs() {
@@ -728,5 +832,71 @@ mod tests {
         assert!(w.simulation.initial(locked, &mut []).is_err());
         let _ = w.update(Msg::Switch(1));
         assert!(w.simulation.edits.is_empty());
+    }
+
+    #[test]
+    fn from_file_and_prefit_stepping_handle_auto_split_rings() {
+        // 4-methyl-1,3-dioxolane (CC1COCO1) auto-splits C3 (atom id 3) in predict("1H"),
+        // yet starting-parameter JSON files must accept both explicit C3a/C3b and pooled C3.
+        let with_split = br#"{
+            "structure": "CC1COCO1",
+            "shifts_ppm": [["C1", 1.2], ["C2", 4.1], ["C3a", 3.3], ["C3b", 3.9], ["C5", 4.9]],
+            "couplings_hz": [["C3a", "C3b", -10.0], ["C2", "C3a", 6.5]],
+            "width_hz": 1.2
+        }"#;
+        let (_, split_model) = Model::from_file(with_split).expect("C3a/C3b file should load");
+        assert_eq!(split_model.start.spins.len(), 5);
+        assert_eq!(split_model.start.couplings.len(), 2);
+
+        let pooled = br#"{
+            "structure": "CC1COCO1",
+            "shifts_ppm": [["C1", 1.2], ["C2", 4.1], ["C3", 3.6], ["C5", 4.9]],
+            "couplings_hz": [["C2", "C3", 6.5]],
+            "width_hz": 1.2
+        }"#;
+        let (_, pooled_model) = Model::from_file(pooled).expect("pooled C3 file should load");
+        assert_eq!(pooled_model.start.spins.len(), 4);
+        assert_eq!(pooled_model.start.spins[2].count, 2);
+        assert_eq!(pooled_model.start.spins[2].ppm, 3.6);
+
+        // Pre-fit keyboard stepping on Assignments must step across unique parent atoms
+        // without getting stuck on the first site of an auto-split pair.
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        w.docs[0].analysis = None;
+        w.molecule = Some(renmr::structure::parse("CC1COCO1").unwrap());
+        w.sheet = crate::Sheet::Assignments;
+        w.atom = None;
+        let mut visited = Vec::new();
+        for _ in 0..4 {
+            let _ = w.update(Msg::Step(1));
+            visited.push(w.atom.expect("atom selected"));
+        }
+        assert_eq!(visited, vec![1, 2, 3, 5]);
+
+        // Selecting any copy's parent atom on a fitted symmetry-pooled molecule (diethyl ether)
+        // must locate the shared fitted shift.
+        let ether = renmr::structure::parse("CCOCC").unwrap();
+        let pred = ether.predict("1H").unwrap();
+        let axis = &w.docs[0].spectrum.axes[0];
+        let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
+        let mhz = axis.frequency_mhz;
+        let y = spin::simulate(&pred.system, &ppm, mhz).unwrap();
+        let fit = spin::fit_from_with_cancel(&pred.system, &pred.system, &ppm, &y, mhz, || false)
+            .unwrap();
+        let c2_idx = pred.spin_for_atom(2).unwrap();
+        let expected_ppm = fit.system.spins[c2_idx].ppm;
+        w.molecule = Some(ether);
+        w.docs[0].analysis = Some(std::sync::Arc::new(Analysis {
+            fragment: None,
+            local_error: None,
+            lines: spin::lines(&fit.system, mhz).unwrap(),
+            fit,
+            prediction: pred,
+            initial: w.molecule.as_ref().unwrap().predict("1H").unwrap().system,
+            checks: Err(String::new()),
+        }));
+        let _ = w.update(Msg::Atom(4)); // second copy of C2/C4
+        assert_eq!(w.selected, Some(expected_ppm));
     }
 }

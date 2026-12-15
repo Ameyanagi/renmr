@@ -331,7 +331,7 @@ fn evaluate(text: &str, spectra: &[Observations]) -> Result<Candidate> {
     let m = structure::parse_unlaid(text)?;
     let mut warnings = m.warnings.clone();
     let mut sites = |nucleus: &str| -> Result<Vec<Site>> {
-        let pred = m.predict(nucleus)?;
+        let pred = m.predict_pooled(nucleus)?;
         warnings.extend(pred.warnings);
         Ok(pred
             .system
@@ -686,28 +686,26 @@ pub fn check_after_fit(
         return check(text, spectra);
     }
     let mut counts = std::collections::BTreeMap::new();
-    for ((ids, prior), site) in prediction
-        .atom_ids
-        .iter()
-        .zip(&prediction.system.spins)
-        .zip(sites)
-    {
-        if ids.is_empty()
-            || site.count != prior.count
+    for (i, (prior, site)) in prediction.system.spins.iter().zip(sites).enumerate() {
+        if prediction.atom_ids[i].is_empty()
+            || (site.count, site.copies) != (prior.count, prior.copies)
             || (site.ppm - prior.ppm).abs() > 2. * prior.sigma_ppm.max(0.15)
         {
             return check(text, spectra);
         }
-        *counts.entry(ids[0]).or_insert(0) += site.count;
+        // Every symmetry copy has its own parent.
+        for ids in prediction.copies(i) {
+            *counts.entry(ids[0]).or_insert(0) += site.count;
+        }
     }
-    if counts.len() == sites.len() {
+    if counts.len() == sites.iter().map(|s| s.copies).sum::<usize>() {
         return check(text, spectra);
     }
     let mol = structure::parse_unlaid(text)?;
     if mol.revision != prediction.revision {
         return check(text, spectra);
     }
-    let pooled = mol.predict("1H")?;
+    let pooled = mol.predict_pooled("1H")?;
     let complete = counts.len() == pooled.atom_ids.len()
         && pooled
             .atom_ids

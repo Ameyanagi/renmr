@@ -37,7 +37,7 @@ fn main() -> Result<()> {
         .map(|(i, s)| {
             json!({
                 "site": i+1, "parent":initial.atom_ids[i][0],
-                "count":s.count, "prior_ppm":initial.system.spins[i].ppm,
+                "count":s.count, "copies":s.copies, "prior_ppm":initial.system.spins[i].ppm,
                 "initial_ppm": fit.initial.spins[i].ppm, "fit_ppm": s.ppm
             })
         })

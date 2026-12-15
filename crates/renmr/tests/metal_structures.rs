@@ -5,7 +5,9 @@ fn bracketed_metal_hydrides_are_excluded_from_ligand_shift_estimates() {
     for metal in ["Pt", "Rh", "Pd", "Fe", "Ru"] {
         let m = parse(&format!("C[{metal}H2]C")).unwrap();
         let p = m.predict("1H").unwrap();
-        assert_eq!(p.atom_ids, [vec![1], vec![3]], "{metal}");
+        // Both methyls are one site with two symmetry copies.
+        assert_eq!(p.atom_ids, [vec![1, 3]], "{metal}");
+        assert_eq!(p.system.spins[0].copies, 2, "{metal}");
         assert!(p.warnings.iter().any(|w| w.contains("hydride")));
     }
 }
@@ -486,7 +488,226 @@ fn organometallic_h_detection_pools_cp_star_tbu_and_detects_bridging_hydride() {
     let tbu_idx = pred.spin_for_atom(18).expect("tBu site");
     assert_eq!(pred.system.spins[tbu_idx].count, 9);
     assert_eq!(pred.spin_for_atom(20), Some(tbu_idx));
-    // Coordinated η²-C2H4 uses broadened organometallic prior (< 4 ppm)
+    // Coordinated η²-C2H4 uses broadened organometallic prior (< 3.5 ppm)
     let eth_idx = pred.spin_for_atom(21).expect("ethylene site");
     assert!(pred.system.spins[eth_idx].ppm < 3.5);
+}
+
+#[test]
+fn haptic_coordinated_rings_split_with_imine_oxygen_and_guard_rules() {
+    // 1. η²-(C=N) coordinated 5-membered cyclic imine (6 ring protons <= 8):
+    //    splits all 3 CH2 sites (C2, C3, C4 -> 6 sites), uses broadened metal-imine priors
+    //    (N-CH2 ~3.50 ± 0.65, CH2-C=N ~2.35 ± 0.65) and asymmetric vicinal starts.
+    let imine_ru = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "C", "position": {"x": 0.0, "y": 0.0}, "explicit_h": 0, "no_implicit": true},
+            {"id": 2, "element": "C", "position": {"x": 1.0, "y": 0.0}, "explicit_h": 2, "no_implicit": true},
+            {"id": 3, "element": "C", "position": {"x": 1.5, "y": 1.0}, "explicit_h": 2, "no_implicit": true},
+            {"id": 4, "element": "C", "position": {"x": 0.5, "y": 1.5}, "explicit_h": 2, "no_implicit": true},
+            {"id": 5, "element": "N", "position": {"x": -0.3, "y": 0.8}, "explicit_h": 0, "no_implicit": true},
+            {"id": 6, "element": "C", "position": {"x": -1.0, "y": -0.5}, "explicit_h": 3, "no_implicit": true},
+            {"id": 7, "element": "*", "position": {"x": -0.15, "y": 0.4}, "centroid": [1, 5], "attachment": "multi_center", "no_implicit": true},
+            {"id": 8, "element": "Ru", "position": {"x": -1.2, "y": 1.0}, "no_implicit": true}
+        ],
+        "bonds": [
+            {"a": 1, "b": 2, "order": 1},
+            {"a": 2, "b": 3, "order": 1},
+            {"a": 3, "b": 4, "order": 1},
+            {"a": 4, "b": 5, "order": 1},
+            {"a": 5, "b": 1, "order": 2},
+            {"a": 1, "b": 6, "order": 1},
+            {"a": 7, "b": 8, "order": 5, "display": "dashed"}
+        ]
+    }"#;
+    let m = parse(imine_ru).unwrap();
+    let pred = m.predict("1H").unwrap();
+    // 3 split CH2 (6×1H) + 1 CH3 (3H) = 7 sites, 9H total.
+    assert_eq!(pred.system.spins.len(), 7);
+    assert_eq!(pred.system.spins.iter().map(|s| s.count).sum::<usize>(), 9);
+    // Check =N-CH2 (atom 4) midpoint is 3.50 and CH2-C=N (atom 2) midpoint is 2.35.
+    let avg_ppm = |atom_id: u64| -> f64 {
+        let vals: Vec<f64> = pred
+            .atom_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, ids)| ids.first() == Some(&atom_id))
+            .map(|(idx, _)| pred.system.spins[idx].ppm)
+            .collect();
+        assert_eq!(vals.len(), 2, "atom {atom_id} should be split");
+        0.5 * (vals[0] + vals[1])
+    };
+    assert!((avg_ppm(4) - 3.50).abs() < 1e-6);
+    assert!((avg_ppm(2) - 2.35).abs() < 1e-6);
+
+    // 2. η²-(C=C) dihydrofuran ring: O-CH2 gets -10 Hz geminal prior, C-CH2-C gets -13 Hz.
+    let dhf_ru = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "C", "position": {"x": 0.0, "y": 0.0}, "explicit_h": 0, "no_implicit": true},
+            {"id": 2, "element": "C", "position": {"x": 1.0, "y": 0.0}, "explicit_h": 1, "no_implicit": true},
+            {"id": 3, "element": "C", "position": {"x": 1.5, "y": 1.0}, "explicit_h": 2, "no_implicit": true},
+            {"id": 4, "element": "C", "position": {"x": 0.5, "y": 1.5}, "explicit_h": 2, "no_implicit": true},
+            {"id": 5, "element": "O", "position": {"x": -0.3, "y": 0.8}, "explicit_h": 0, "no_implicit": true},
+            {"id": 6, "element": "Ru", "position": {"x": -1.2, "y": 0.0}, "no_implicit": true},
+            {"id": 7, "element": "Ru", "position": {"x": 0.5, "y": -1.2}, "no_implicit": true},
+            {"id": 8, "element": "*", "position": {"x": 0.5, "y": 0.0}, "centroid": [1, 2], "attachment": "multi_center", "no_implicit": true}
+        ],
+        "bonds": [
+            {"a": 1, "b": 2, "order": 2},
+            {"a": 2, "b": 3, "order": 1},
+            {"a": 3, "b": 4, "order": 1},
+            {"a": 4, "b": 5, "order": 1},
+            {"a": 5, "b": 1, "order": 1},
+            {"a": 6, "b": 1, "order": 1},
+            {"a": 8, "b": 7, "order": 5, "display": "dashed"}
+        ]
+    }"#;
+    let m_dhf = parse(dhf_ru).unwrap();
+    let p_dhf = m_dhf.predict("1H").unwrap();
+    assert_eq!(p_dhf.system.spins.len(), 5); // C2(1H) + C3(2×1H) + C4(2×1H)
+    let gem_for = |atom_id: u64| -> f64 {
+        p_dhf
+            .system
+            .couplings
+            .iter()
+            .find(|j| p_dhf.atom_ids[j.a][0] == atom_id && p_dhf.atom_ids[j.b][0] == atom_id)
+            .expect("geminal coupling")
+            .hz
+    };
+    assert!((gem_for(3) + 13.0).abs() < 1e-6);
+    assert!((gem_for(4) + 10.0).abs() < 1e-6);
+
+    // 3. Dual-metal opposite-face haptic attachment on the same ring stays pooled.
+    let dual_face = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "C", "position": {"x": 0.0, "y": 0.0}, "explicit_h": 1, "no_implicit": true},
+            {"id": 2, "element": "C", "position": {"x": 1.0, "y": 0.0}, "explicit_h": 1, "no_implicit": true},
+            {"id": 3, "element": "C", "position": {"x": 1.5, "y": 1.0}, "explicit_h": 2, "no_implicit": true},
+            {"id": 4, "element": "C", "position": {"x": 0.5, "y": 1.5}, "explicit_h": 2, "no_implicit": true},
+            {"id": 5, "element": "C", "position": {"x": -0.3, "y": 0.8}, "explicit_h": 2, "no_implicit": true},
+            {"id": 6, "element": "*", "position": {"x": 0.5, "y": 0.0}, "centroid": [1, 2], "attachment": "multi_center", "no_implicit": true},
+            {"id": 7, "element": "*", "position": {"x": 0.5, "y": 0.1}, "centroid": [1, 2], "attachment": "multi_center", "no_implicit": true},
+            {"id": 8, "element": "Ru", "position": {"x": 0.5, "y": -1.2}, "no_implicit": true},
+            {"id": 9, "element": "Ru", "position": {"x": 0.5, "y": 2.4}, "no_implicit": true}
+        ],
+        "bonds": [
+            {"a": 1, "b": 2, "order": 2},
+            {"a": 2, "b": 3, "order": 1},
+            {"a": 3, "b": 4, "order": 1},
+            {"a": 4, "b": 5, "order": 1},
+            {"a": 5, "b": 1, "order": 1},
+            {"a": 6, "b": 8, "order": 5, "display": "dashed"},
+            {"a": 7, "b": 9, "order": 5, "display": "dashed"}
+        ]
+    }"#;
+    let m_dual = parse(dual_face).unwrap();
+    assert_eq!(
+        m_dual.predict("1H").unwrap().system.spins.len(),
+        m_dual.predict_pooled("1H").unwrap().system.spins.len(),
+        "dual-metal haptic ring should remain pooled"
+    );
+
+    // 4. η⁴-1,5-cyclooctadiene (12 ring protons > 8) stays pooled.
+    let cod = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "C", "position": {"x": 0.0, "y": 0.0}, "explicit_h": 1, "no_implicit": true},
+            {"id": 2, "element": "C", "position": {"x": 1.0, "y": 0.0}, "explicit_h": 1, "no_implicit": true},
+            {"id": 3, "element": "C", "position": {"x": 2.0, "y": 0.5}, "explicit_h": 2, "no_implicit": true},
+            {"id": 4, "element": "C", "position": {"x": 2.0, "y": 1.5}, "explicit_h": 2, "no_implicit": true},
+            {"id": 5, "element": "C", "position": {"x": 1.0, "y": 2.0}, "explicit_h": 1, "no_implicit": true},
+            {"id": 6, "element": "C", "position": {"x": 0.0, "y": 2.0}, "explicit_h": 1, "no_implicit": true},
+            {"id": 7, "element": "C", "position": {"x": -1.0, "y": 1.5}, "explicit_h": 2, "no_implicit": true},
+            {"id": 8, "element": "C", "position": {"x": -1.0, "y": 0.5}, "explicit_h": 2, "no_implicit": true},
+            {"id": 9, "element": "*", "position": {"x": 0.5, "y": 1.0}, "centroid": [1, 2, 5, 6], "attachment": "multi_center", "no_implicit": true},
+            {"id": 10, "element": "Rh", "position": {"x": 0.5, "y": 1.0}, "no_implicit": true}
+        ],
+        "bonds": [
+            {"a": 1, "b": 2, "order": 2},
+            {"a": 2, "b": 3, "order": 1},
+            {"a": 3, "b": 4, "order": 1},
+            {"a": 4, "b": 5, "order": 1},
+            {"a": 5, "b": 6, "order": 2},
+            {"a": 6, "b": 7, "order": 1},
+            {"a": 7, "b": 8, "order": 1},
+            {"a": 8, "b": 1, "order": 1},
+            {"a": 9, "b": 10, "order": 5, "display": "dashed"}
+        ]
+    }"#;
+    let m_cod = parse(cod).unwrap();
+    assert_eq!(
+        m_cod.predict("1H").unwrap().system.spins.len(),
+        m_cod.predict_pooled("1H").unwrap().system.spins.len(),
+        "η⁴-COD (12H ring) should stay pooled"
+    );
+}
+
+#[test]
+fn reshiki_3d_conformer_imports_multicenter_bonds_and_skips_unoptimized_guesses() {
+    // Optimized 3D model containing a multi-center "*" anchor bond should import cleanly.
+    let optimized = r#"{
+        "version": 15,
+        "atoms": [
+            {"id": 1, "element": "C", "position": {"x": 0.0, "y": 0.0}, "explicit_h": 2, "no_implicit": true},
+            {"id": 2, "element": "C", "position": {"x": 1.0, "y": 0.0}, "explicit_h": 2, "no_implicit": true},
+            {"id": 3, "element": "*", "position": {"x": 0.5, "y": 0.0}, "centroid": [1, 2], "attachment": "multi_center", "no_implicit": true},
+            {"id": 4, "element": "Ru", "position": {"x": 0.5, "y": 1.5}, "no_implicit": true}
+        ],
+        "bonds": [
+            {"a": 1, "b": 2, "order": 2},
+            {"a": 3, "b": 4, "order": 5, "display": "dashed"}
+        ],
+        "models": [
+            {
+                "atoms": [
+                    {"id": 0, "xyz": [0.0, 0.0, 0.0]},
+                    {"id": 1, "xyz": [1.4, 0.0, 0.0]},
+                    {"id": 2, "xyz": [0.7, 0.0, 0.0]},
+                    {"id": 3, "xyz": [0.7, 2.1, 0.2]}
+                ],
+                "generated": {
+                    "sources": [1, 2, 3, 4],
+                    "elements": ["C", "C", "*", "Ru"],
+                    "bonds": [[0, 1], [2, 3]]
+                },
+                "hydrogens": [
+                    {"parent": 0, "xyz": [-0.5, -0.8, 0.4]},
+                    {"parent": 0, "xyz": [-0.5, 0.8, -0.4]},
+                    {"parent": 1, "xyz": [1.9, -0.8, 0.4]},
+                    {"parent": 1, "xyz": [1.9, 0.8, -0.4]}
+                ]
+            },
+            {
+                "coordination_guess": true,
+                "atoms": [
+                    {"id": 1, "xyz": [0.0, 0.0, 0.0]},
+                    {"id": 2, "xyz": [1.4, 0.0, 0.0]},
+                    {"id": 4, "xyz": [0.7, 2.1, 0.2]}
+                ]
+            }
+        ]
+    }"#;
+    let m = parse(optimized).unwrap();
+    assert_eq!(
+        m.conformers.len(),
+        1,
+        "optimized multi-center 3D model should import while coordination_guess is skipped"
+    );
+    assert_eq!(m.conformers[0].xyz.len(), 3);
+    assert_eq!(m.conformers[0].hydrogens[&1].len(), 2);
+    assert!(
+        m.warnings
+            .iter()
+            .any(|w| w.contains("unoptimized ReShiki 3D"))
+    );
+
+    // Stale 3D model missing the multi-center haptic bond must be rejected.
+    let stale_missing_haptic = optimized.replace("[[0, 1], [2, 3]]", "[[0, 1]]");
+    let m_stale = parse(&stale_missing_haptic).unwrap();
+    assert!(
+        m_stale.conformers.is_empty(),
+        "stale 3D model missing an expected haptic bond must be skipped"
+    );
 }

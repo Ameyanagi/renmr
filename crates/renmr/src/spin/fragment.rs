@@ -28,7 +28,7 @@ pub struct FragmentAlternative {
 }
 
 fn expand(molecule: &Molecule) -> Result<(Prediction, Vec<usize>)> {
-    let mut model = molecule.predict("1H")?;
+    let mut model = molecule.predict_pooled("1H")?;
     // Ignore isolated parents only in an explicitly local search. A second
     // coupled group is never silently discarded.
     let coupled: Vec<_> = (0..model.atom_ids.len())

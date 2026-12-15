@@ -13,6 +13,7 @@ fn main() -> renmr::Result<()> {
                 count,
                 sigma_ppm: 0.,
                 pinned: false,
+                copies: 1,
             })
             .to_vec(),
         couplings: [(0, 1, 6.4), (1, 2, 5.3)]

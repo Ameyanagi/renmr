@@ -171,7 +171,11 @@ impl Workspace {
             for i in crate::simulation::site_order(model) {
                 let spin = &system.spins[i];
                 if crate::simulation::spin_suffix(model, i) == "a" {
-                    split=split.push(hint(ghost(format!("Merge {} a/b",self.site_name(model.atom_ids[i][0])),Msg::JoinSite(i)), "Average both shifts and keep the couplings from a. Couplings specific to b will be removed."));
+                    let parents: Vec<_> = model
+                        .copies(i)
+                        .filter_map(|c| c.first().map(|&id| self.site_name(id)))
+                        .collect();
+                    split=split.push(hint(ghost(format!("Merge {} a/b", parents.join("/")),Msg::JoinSite(i)), "Average both shifts and shared neighbor couplings. Couplings specific to b are removed."));
                     available = true;
                 }
                 if spin.count == 2 {
@@ -293,7 +297,7 @@ impl Workspace {
                     sub(format!("{:.4} → {:.4}", a.initial.spins[i].ppm, spin.ppm)).font(NUM_FONT),
                 );
             } else if width >= 700. && d.spectrum.axes[0].nucleus == "1H" {
-                line = line.push(sub(format!("· {} H", spin.count)));
+                line = line.push(sub(format!("· {} H", spin.nuclei())));
             }
             if spin.pinned {
                 shifts = shifts.push(

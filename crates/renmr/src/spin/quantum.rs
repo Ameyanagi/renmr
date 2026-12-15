@@ -107,7 +107,7 @@ impl Hamiltonian {
                 continue;
             }
             // Constructing a component can fail only at the two exact size
-            // limits. Never substitute a cluster for a failed diagonalization.
+            // limits. Never substitute an approximation for a failed diagonalization.
             match component(system, sites) {
                 Ok(exact) => sectors.extend(exact),
                 Err(e) => {
@@ -144,7 +144,7 @@ impl Hamiltonian {
             lines.push(Line {
                 spin,
                 ppm: s.ppm,
-                intensity: s.count as f64,
+                intensity: s.nuclei() as f64,
             });
         }
         let mut parameters: Vec<_> = system
@@ -191,7 +191,8 @@ fn component(system: &System, sites: &[usize]) -> Result<Vec<Sector>> {
     // C(n,k)-C(n,k-1) times. Both H and the detection operator
     // preserve I. Diagonalize each distinct sector only once.
     let mut states = 1;
-    let mut choices = vec![(Vec::new(), 2.)];
+    // Symmetry copies are separate identical spin systems. Scale one solution.
+    let mut choices = vec![(Vec::new(), 2. * system.spins[sites[0]].copies as f64)];
     for &site in sites {
         let n = system.spins[site].count;
         states *= (0..=n / 2).map(|k| n - 2 * k + 1).sum::<usize>();

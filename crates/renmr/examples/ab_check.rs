@@ -27,6 +27,7 @@ fn main() {
                     ppm,
                     count: 1,
                     pinned: false,
+                    copies: 1,
                     sigma_ppm: 0.03,
                 })
                 .to_vec(),

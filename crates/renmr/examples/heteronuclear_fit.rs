@@ -46,6 +46,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 sigma_ppm: axis.width_hz / axis.frequency_mhz / 2.,
                 count: observed,
                 pinned: false,
+                copies: 1,
             }],
             couplings: vec![],
             linewidth_hz: 3.,
