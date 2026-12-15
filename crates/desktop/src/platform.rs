@@ -32,8 +32,27 @@ pub async fn save(name: String, bytes: Vec<u8>) -> Result<String, String> {
     Ok(path)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn run_worker(
+    _job_id: u64,
+    job: renmr::worker::Job,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> renmr::Result<renmr::worker::JobResult> {
+    use std::sync::atomic::Ordering;
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let result = renmr::worker::run(job, || stop.load(Ordering::Relaxed));
+        let _ = tx.send(result);
+    });
+    rx.await
+        .unwrap_or_else(|_| Err("Background worker stopped unexpectedly.".into()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn cancel_worker(_job_id: u64) {}
+
 #[cfg(target_arch = "wasm32")]
-pub use browser::{drops, paste, pastes, pick, save};
+pub use browser::{cancel_worker, drops, paste, pastes, pick, run_worker, save};
 
 #[cfg(target_arch = "wasm32")]
 mod browser {
@@ -54,6 +73,36 @@ mod browser {
         fn listen_paste(send: &EventCallback) -> Function;
         #[wasm_bindgen(js_name = readClipboard)]
         fn read_clipboard() -> Promise;
+    }
+
+    #[wasm_bindgen(module = "/../../web/worker.js")]
+    extern "C" {
+        #[wasm_bindgen(js_name = runWorker)]
+        fn run_worker_js(job_id: f64, payload: &[u8]) -> Promise;
+        #[wasm_bindgen(js_name = cancelWorker)]
+        fn cancel_worker_js(job_id: f64);
+    }
+
+    pub fn cancel_worker(job_id: u64) {
+        cancel_worker_js(job_id as f64);
+    }
+
+    pub async fn run_worker(
+        job_id: u64,
+        job: renmr::worker::Job,
+        _stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> renmr::Result<renmr::worker::JobResult> {
+        let payload = renmr::worker::encode_job(&job)?;
+        let value = JsFuture::from(run_worker_js(job_id as f64, &payload))
+            .await
+            .map_err(|err| {
+                js_sys::Error::from(err)
+                    .message()
+                    .as_string()
+                    .unwrap_or_else(|| "Background worker failed.".into())
+            })?;
+        let bytes = Uint8Array::new(&value).to_vec();
+        renmr::worker::decode_result(&bytes)
     }
 
     pub async fn pick(folder: bool) -> Result<renmr::Files, String> {

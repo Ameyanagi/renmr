@@ -3133,6 +3133,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "renmr-worker"
+version = "0.1.0"
+dependencies = [
+ "renmr",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "reshiki-chemistry"
 version = "0.1.0"
 source = "git+https://github.com/Ameyanagi/ReShiki?rev=f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9#f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9"

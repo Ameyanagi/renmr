@@ -3,7 +3,7 @@
 //! exchange, inhomogeneity, unresolved splittings or other model limitations.
 use super::{Fit, Result, System, Trace};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GroupWidths {
     /// Effective Lorentzian FWHM for each site, indexed like System::spins.
     pub hz: Vec<f64>,

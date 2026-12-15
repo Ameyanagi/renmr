@@ -2,7 +2,7 @@
 use super::{Fit, refine_assignment_with_cancel};
 use crate::{Dataset, Result, case, structure};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CandidateFit {
     /// Original position in the caller's list, before sorting.
     pub index: usize,
@@ -15,7 +15,7 @@ pub struct CandidateFit {
     pub poor_match: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Comparison {
     /// All candidates, lowest penalized fit score first. Ties preserve input order.
     pub candidates: Vec<CandidateFit>,

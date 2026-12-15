@@ -15,5 +15,11 @@ cargo build --locked --release --package renmr-desktop --bin renmr \
     --target wasm32-unknown-unknown --target-dir "$target_dir"
 wasm-bindgen "$target_dir/wasm32-unknown-unknown/release/renmr.wasm" \
     --target web --no-typescript --out-dir web/pkg
+
+cargo build --locked --release --package renmr-worker \
+    --target wasm32-unknown-unknown --target-dir "$target_dir"
+wasm-bindgen "$target_dir/wasm32-unknown-unknown/release/renmr_worker.wasm" \
+    --target no-modules --no-typescript --out-dir web/pkg/worker
+
 python3 scripts/notices.py wasm32-unknown-unknown web/pkg/NOTICES.txt
 python3 scripts/offline-web.py

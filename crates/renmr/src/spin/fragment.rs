@@ -9,7 +9,7 @@ use crate::{
     structure::{Molecule, Prediction},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FragmentFit {
     /// Signal-derived starting point for local refinement, in parent atom order.
     pub start: Prediction,
@@ -21,7 +21,7 @@ pub struct FragmentFit {
     pub alternative: Option<FragmentAlternative>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FragmentAlternative {
     pub shifts_ppm: Vec<f64>,
     pub window_error: f64,
@@ -648,7 +648,7 @@ pub fn find_fragment(
 
 /// Outcome of automatic ¹H assignment. A local result must never be
 /// interpreted as validation of the remainder of the drawing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum ProtonAssignment {
     Whole { prediction: Prediction, fit: Fit },
     Local(FragmentFit),

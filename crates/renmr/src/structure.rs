@@ -90,7 +90,7 @@ pub struct Molecule {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Prediction {
     pub system: System,
     /// Indexed in spin order. The parent always comes first, even for

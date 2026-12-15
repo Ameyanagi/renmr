@@ -6,7 +6,7 @@ use super::{
 };
 use std::ops::Range;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LocalReview {
     pub weak_trial: Option<WeakTrial>,
     /// Tentative ¹³C pairs. The midpoint is assumed, J comes from the isolated side.
@@ -228,7 +228,7 @@ pub(super) fn review(
 
 /// A single extra edge to try. The trial is a comparison on the same data,
 /// not a measured J or a probability of a bond.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WeakTrial {
     pub a: usize,
     pub b: usize,

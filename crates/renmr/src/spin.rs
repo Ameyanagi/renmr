@@ -31,7 +31,7 @@ pub use compare::{CandidateFit, Comparison, compare, compare_with_cancel};
 mod report;
 pub use report::{Multiplet, multiplets, multiplets_from_peaks};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Spin {
     pub ppm: f64,
     /// Standard deviation of the prior, unchanged by refinement.
@@ -42,7 +42,7 @@ pub struct Spin {
     pub pinned: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Coupling {
     /// Indices into System::spins. Each unordered pair occurs at most once.
     pub a: usize,
@@ -52,14 +52,14 @@ pub struct Coupling {
     pub sigma_hz: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct System {
     pub spins: Vec<Spin>,
     pub couplings: Vec<Coupling>,
     pub linewidth_hz: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Line {
     pub ppm: f64,
     /// Integrated weight, summed to one per nucleus.
@@ -71,7 +71,7 @@ pub struct Line {
 
 /// Diagnostic on locally refitted relative signs of a CH₃–CH–CH₂ pattern.
 /// The accepted model and its assumptions are left intact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RelativeSigns {
     /// The initial split or one of the comparison regions was insufficient.
     Skipped,
@@ -84,7 +84,7 @@ pub enum RelativeSigns {
 }
 
 /// Evidence from testing a saturated CH₃–CH–CH₂ pattern against its pooled fit.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum MethyleneReview {
     /// A pooled fit left weak support or appreciable unexplained signal here.
     Unresolved,
@@ -102,7 +102,7 @@ pub enum MethyleneReview {
 
 /// Separate local refit for review only. The reported system is unchanged.
 /// Agreement of the four sign patterns cannot determine absolute signs.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MethyleneAlternative {
     /// Residual RMS in noise units after refitting the assumed signs and
     /// the best alternative, equally weighting the CH₂ and CH regions.
@@ -115,7 +115,7 @@ pub struct MethyleneAlternative {
     pub linewidth_hz: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Fit {
     /// The starting system passed to the optimizer, before any internal restarts.
     /// A structure-driven search may have estimated this from the trace.

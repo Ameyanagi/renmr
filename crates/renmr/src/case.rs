@@ -7,7 +7,7 @@
 use crate::{Dataset, Result, process, spin, structure};
 mod generate;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Search {
     /// Highest score first. Formula searches retain the best 100.
     pub candidates: Vec<Candidate>,
@@ -15,7 +15,7 @@ pub struct Search {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Candidate {
     /// Generated SMILES or the supplied source (including MOL or drawing JSON).
     pub smiles: String,
@@ -27,7 +27,7 @@ pub struct Candidate {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Experiment {
     Proton,
     Carbon,
@@ -36,7 +36,7 @@ pub enum Experiment {
     Hmbc,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Evidence {
     pub experiment: Experiment,
     pub score: f64,
