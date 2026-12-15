@@ -6,6 +6,7 @@ mod molecule;
 pub mod platform;
 pub mod plot;
 mod project;
+pub(crate) mod si;
 mod view;
 mod work;
 pub use work::{Msg, Workspace};

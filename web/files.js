@@ -64,6 +64,26 @@ export async function readClipboard() {
   return navigator.clipboard.readText();
 }
 
+export async function writeClipboard(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch (_) {}
+  }
+  const prev = document.activeElement;
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand("copy");
+  document.body.removeChild(ta);
+  prev?.focus?.();
+  if (!ok) throw new Error("Clipboard write blocked");
+}
+
 export function listenPaste(send) {
   function workspace(event) {
     return event.target === document.body || event.target.tagName === "CANVAS";

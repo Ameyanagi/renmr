@@ -49,10 +49,22 @@ pub async fn run_worker(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub async fn copy_text(text: String) -> Result<(), String> {
+    crate::clipboard::copy(text).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn paste_plain_text() -> Result<String, String> {
+    crate::clipboard::paste_text().await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn cancel_worker(_job_id: u64) {}
 
 #[cfg(target_arch = "wasm32")]
-pub use browser::{cancel_worker, drops, paste, pastes, pick, run_worker, save};
+pub use browser::{
+    cancel_worker, copy_text, drops, paste, paste_plain_text, pastes, pick, run_worker, save,
+};
 
 #[cfg(target_arch = "wasm32")]
 mod browser {
@@ -73,6 +85,8 @@ mod browser {
         fn listen_paste(send: &EventCallback) -> Function;
         #[wasm_bindgen(js_name = readClipboard)]
         fn read_clipboard() -> Promise;
+        #[wasm_bindgen(js_name = writeClipboard)]
+        fn write_clipboard(text: &str) -> Promise;
     }
 
     #[wasm_bindgen(module = "/../../web/worker.js")]
@@ -120,6 +134,30 @@ mod browser {
     pub fn paste() -> impl Future<Output = renmr::Result<String>> {
         // Start the browser permission request during the button action.
         clipboard_text(read_clipboard())
+    }
+
+    pub fn paste_plain_text() -> impl Future<Output = renmr::Result<String>> {
+        // Start the browser clipboard request synchronously inside the button gesture.
+        let promise = read_clipboard();
+        async move {
+            JsFuture::from(promise)
+                .await
+                .map_err(|_| "Browser blocked clipboard access. Paste directly into the text box.")?
+                .as_string()
+                .filter(|text| !text.trim().is_empty())
+                .ok_or_else(|| "Clipboard is empty. Copy SI NMR text first.".into())
+        }
+    }
+
+    pub fn copy_text(text: String) -> impl Future<Output = renmr::Result<()>> {
+        // Start the browser clipboard write synchronously inside the button gesture.
+        let promise = write_clipboard(&text);
+        async move {
+            JsFuture::from(promise)
+                .await
+                .map_err(|_| "Browser blocked clipboard write. Use Save instead.")?;
+            Ok(())
+        }
     }
 
     async fn clipboard_text(promise: Promise) -> renmr::Result<String> {
