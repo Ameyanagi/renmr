@@ -1546,6 +1546,19 @@ pub enum Msg {
     SaveStudy,
     SaveTutorial,
     Saved(Result<String>),
+    SiStyle(crate::si::SiStyle),
+    ToggleSiExcludeTagged,
+    ToggleSiHideTrace,
+    ToggleSiAssignments,
+    ToggleSiAllLinked,
+    CopySiText,
+    CopiedSiText(Result<()>),
+    SaveSiText,
+    EditSiCheck(String),
+    PasteSiCheck,
+    PastedSiCheck(Result<String>),
+    RunSiCheck,
+    ClearSiCheck,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Tab {
@@ -1559,6 +1572,7 @@ pub enum Tab {
     Help,
     Review,
     Mixture,
+    Si,
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Menu {
@@ -1629,6 +1643,9 @@ pub struct Workspace {
     pub(crate) j_draft: Option<(f64, String)>,
     pub(crate) edit_multiplet: bool,
     pub assign_mode: bool,
+    pub si_options: crate::si::SiOptions,
+    pub si_check_input: String,
+    pub si_checked: bool,
     pub atom: Option<u64>,
     pub molecule: Option<structure::Molecule>,
     pub source: String,
@@ -2689,7 +2706,13 @@ impl Workspace {
                         "z" => Msg::Restore,
                         "y" if mods.control() => Msg::Redo,
                         #[cfg(not(target_arch = "wasm32"))]
-                        "v" => Msg::Paste,
+                        "v" => {
+                            if self.tab == Tab::Si && !self.closed {
+                                Msg::PasteSiCheck
+                            } else {
+                                Msg::Paste
+                            }
+                        }
                         "s" => Msg::Export(true),
                         "b" => Msg::Panel,
                         "enter" => Msg::Fit,
@@ -3349,7 +3372,7 @@ impl Workspace {
                         self.selected = Some(p);
                     }
                 }
-                if self.tab != Tab::Experiments {
+                if !matches!(self.tab, Tab::Experiments | Tab::Si) {
                     self.tab = if self.docs[i].mixture.is_some() {
                         Tab::Mixture
                     } else {
@@ -3857,11 +3880,29 @@ impl Workspace {
                 }
                 // Browser paste targets the entire canvas. Never treat a paste
                 // into an unrelated field as a replacement for the molecule.
+                // Only query the widget id that is mounted on the active tab
+                // (in iced 0.14 `is_focused` yields None for unmounted ids).
+                let on_si = self.tab == Tab::Si && !self.closed;
                 return operate(focusable::count()).then(move |count| {
                     if count.focused.is_none() {
-                        return Task::done(Msg::Pasted(text.clone()));
+                        return if on_si {
+                            Task::done(Msg::PastedSiCheck(text.clone()))
+                        } else {
+                            Task::done(Msg::Pasted(text.clone()))
+                        };
                     }
                     let text = text.clone();
+                    if on_si {
+                        return iced::widget::operation::is_focused("si-check-input").then(
+                            move |si_focus| {
+                                if si_focus {
+                                    Task::done(Msg::PastedSiCheck(text.clone()))
+                                } else {
+                                    Task::none()
+                                }
+                            },
+                        );
+                    }
                     iced::widget::operation::is_focused("structure-input").then(move |focused| {
                         if !focused {
                             return Task::none();
@@ -4852,6 +4893,86 @@ impl Workspace {
             }
             Msg::Saved(Ok(name)) => self.status = format!("Saved {name}"),
             Msg::Picked(Err(e)) | Msg::Pasted(Err(e)) | Msg::Saved(Err(e)) => self.status = e,
+            Msg::SiStyle(style) => {
+                self.si_options.style = style;
+                self.status.clear();
+            }
+            Msg::ToggleSiExcludeTagged => {
+                self.si_options.exclude_tagged = !self.si_options.exclude_tagged;
+            }
+            Msg::ToggleSiHideTrace => {
+                self.si_options.hide_trace = !self.si_options.hide_trace;
+            }
+            Msg::ToggleSiAssignments => {
+                self.si_options.include_assignments = !self.si_options.include_assignments;
+            }
+            Msg::ToggleSiAllLinked => {
+                self.si_options.all_linked_1d = !self.si_options.all_linked_1d;
+            }
+            Msg::CopySiText => {
+                let out = crate::si::generate(self, self.si_options);
+                if out.text.is_empty() {
+                    self.status = "No SI text to copy for the active selection.".into();
+                    return Task::none();
+                }
+                return Task::perform(platform::copy_text(out.text), Msg::CopiedSiText);
+            }
+            Msg::CopiedSiText(Ok(())) => {
+                self.status = format!(
+                    "Copied {} SI text to clipboard",
+                    self.si_options.style.label()
+                );
+            }
+            Msg::CopiedSiText(Err(e)) => self.status = e,
+            Msg::SaveSiText => {
+                let Some(d) = self.docs.get(self.active) else {
+                    return Task::none();
+                };
+                let out = crate::si::generate(self, self.si_options);
+                if out.text.is_empty() {
+                    self.status = "No SI text to save for the active selection.".into();
+                    return Task::none();
+                }
+                let name = crate::export::filename(d, self.si_options.style.extension());
+                let bytes = format!("{}\n", out.text).into_bytes();
+                return Task::perform(platform::save(name, bytes), Msg::Saved);
+            }
+            Msg::EditSiCheck(s) => {
+                self.si_check_input = s;
+                self.si_checked = false;
+            }
+            Msg::PasteSiCheck => {
+                return Task::perform(platform::paste_plain_text(), Msg::PastedSiCheck);
+            }
+            Msg::PastedSiCheck(Ok(s)) => {
+                self.si_check_input = s.trim().to_owned();
+                self.si_checked = true;
+                if let Some(d) = self.docs.get(self.active) {
+                    let report =
+                        crate::si::check_si_text(&self.si_check_input, d, self.molecule.as_ref());
+                    self.status = format!(
+                        "SI check · {} matched · {} warnings · {} mismatches",
+                        report.matched, report.warnings, report.mismatches
+                    );
+                }
+            }
+            Msg::PastedSiCheck(Err(e)) => self.status = e,
+            Msg::RunSiCheck => {
+                self.si_checked = true;
+                if let Some(d) = self.docs.get(self.active) {
+                    let report =
+                        crate::si::check_si_text(&self.si_check_input, d, self.molecule.as_ref());
+                    self.status = format!(
+                        "SI check · {} matched · {} warnings · {} mismatches",
+                        report.matched, report.warnings, report.mismatches
+                    );
+                }
+            }
+            Msg::ClearSiCheck => {
+                self.si_check_input.clear();
+                self.si_checked = false;
+                self.status.clear();
+            }
         }
         Task::none()
     }

@@ -70,6 +70,24 @@ pub async fn paste() -> Result<String, String> {
     Ok(text)
 }
 
+pub async fn copy(text: String) -> Result<(), String> {
+    let clipboard = ClipboardContext::new().map_err(|e| format!("Cannot open clipboard: {e}"))?;
+    clipboard
+        .set_text(text)
+        .map_err(|e| format!("Cannot copy to clipboard: {e}"))
+}
+
+pub async fn paste_text() -> Result<String, String> {
+    let clipboard = ClipboardContext::new().map_err(|e| format!("Cannot open clipboard: {e}"))?;
+    let text = clipboard
+        .get_text()
+        .map_err(|_| "Copy SI NMR text to the clipboard first.")?;
+    if text.trim().is_empty() {
+        return Err("Clipboard is empty. Copy SI NMR text first.".into());
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

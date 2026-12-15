@@ -1137,6 +1137,182 @@ impl Workspace {
                     body = body.push(rows);
                 }
             }
+            Tab::Si => {
+                let out = crate::si::generate(self, self.si_options);
+                let mut styles = row![].spacing(4).align_y(Center);
+                for style in crate::si::SiStyle::ALL {
+                    let active = self.si_options.style == style;
+                    styles = styles.push(
+                        button(txt(style.label(), 12., if active { BLUE } else { INK }).font(MED))
+                            .padding([4, 9])
+                            .style(flat(active))
+                            .on_press(Msg::SiStyle(style)),
+                    );
+                }
+                let linked_1d_count = self
+                    .docs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, doc)| {
+                        doc.spectrum.axes.len() == 1 && (*i == self.active || self.is_linked(doc))
+                    })
+                    .count();
+                body = body
+                    .push(title("Generate experimental text"))
+                    .push(styles.wrap())
+                    .push(check(
+                        "Exclude tagged / solvent signals",
+                        self.si_options.exclude_tagged,
+                        Msg::ToggleSiExcludeTagged,
+                        BLUE,
+                    ))
+                    .push(check(
+                        "Hide trace / satellites (< 0.35 H)",
+                        self.si_options.hide_trace,
+                        Msg::ToggleSiHideTrace,
+                        BLUE,
+                    ))
+                    .push(check(
+                        "Include atom assignments",
+                        self.si_options.include_assignments,
+                        Msg::ToggleSiAssignments,
+                        TEAL,
+                    ));
+                if linked_1d_count > 1 || (two && linked_1d_count > 0) {
+                    body = body.push(check(
+                        &format!("All linked 1D experiments ({linked_1d_count})"),
+                        self.si_options.all_linked_1d,
+                        Msg::ToggleSiAllLinked,
+                        BLUE,
+                    ));
+                }
+                if !out.text.is_empty() {
+                    let mut meta = format!("{} signal(s)", out.included_count);
+                    if out.excluded_count > 0 {
+                        meta.push_str(&format!(" · {} excluded", out.excluded_count));
+                    }
+                    if let Some(h) = out.total_h_reported {
+                        meta.push_str(&format!(" · {h}H total"));
+                    }
+                    body = body.push(sub(meta)).push(
+                        container(txt(out.text.clone(), 12.5, INK).font(NUM_FONT))
+                            .padding([10, 12])
+                            .width(Fill)
+                            .style(|_| {
+                                container::Style::default()
+                                    .background(PANEL)
+                                    .border(Border::default().rounded(6).width(1).color(LINE))
+                            }),
+                    );
+                    let actions = row![
+                        primary("Copy text", Msg::CopySiText).width(110).padding(8),
+                        ghost(
+                            format!(
+                                "Save .{}",
+                                self.si_options
+                                    .style
+                                    .extension()
+                                    .rsplit('.')
+                                    .next()
+                                    .unwrap_or("txt")
+                            ),
+                            Msg::SaveSiText
+                        ),
+                        gap(),
+                    ]
+                    .spacing(6)
+                    .align_y(Center);
+                    body = body.push(actions);
+                }
+                for w in &out.warnings {
+                    body = body.push(sub(w).color(WARN));
+                }
+
+                body = body
+                    .push(hair())
+                    .push(title("Check pasted SI text"))
+                    .push(sub(
+                        "Paste an NMR line (ACS, RSC, LaTeX, or Markdown) to check shifts, J, integrals, and total H against the spectrum and structure.",
+                    ))
+                    .push(
+                        text_input(
+                            "¹H NMR (500 MHz, CDCl₃): δ 4.21 (q, J = 7.1 Hz, 2H), …",
+                            &self.si_check_input,
+                        )
+                        .id("si-check-input")
+                        .on_input(Msg::EditSiCheck)
+                        .on_submit(Msg::RunSiCheck)
+                        .padding(8)
+                        .size(12.5),
+                    );
+                let mut check_actions = row![
+                    primary("Check text", Msg::RunSiCheck).width(105).padding(8),
+                    tool(Icon::Paste, "Paste", Msg::PasteSiCheck, false),
+                ]
+                .spacing(6)
+                .align_y(Center);
+                if !self.si_check_input.is_empty() || self.si_checked {
+                    check_actions = check_actions.push(ghost("Clear", Msg::ClearSiCheck));
+                }
+                body = body.push(check_actions);
+
+                if self.si_checked {
+                    let rep =
+                        crate::si::check_si_text(&self.si_check_input, d, self.molecule.as_ref());
+                    let mut summary = row![
+                        txt(format!("{} matched", rep.matched), 12.5, TEAL).font(MED),
+                        txt(
+                            format!("{} warnings", rep.warnings),
+                            12.5,
+                            if rep.warnings > 0 { WARN } else { MUTED }
+                        )
+                        .font(MED),
+                        txt(
+                            format!("{} mismatches", rep.mismatches),
+                            12.5,
+                            if rep.mismatches > 0 { RED } else { MUTED }
+                        )
+                        .font(MED),
+                    ]
+                    .spacing(10)
+                    .align_y(Center);
+                    if let Some(rh) = rep.reported_h {
+                        let h_str = match rep.expected_h {
+                            Some((_, total)) => format!("{rh}/{total}H"),
+                            None => format!("{rh}H"),
+                        };
+                        summary = summary.push(gap()).push(num(h_str));
+                    }
+                    body = body.push(summary);
+
+                    for finding in &rep.findings {
+                        let (badge, color): (El<'_>, Color) = match finding.severity {
+                            crate::si::Severity::Ok => (icon(Icon::Check, TEAL, 12.), TEAL),
+                            crate::si::Severity::Warn => {
+                                (txt("!", 12.5, WARN).font(BOLD).into(), WARN)
+                            }
+                            crate::si::Severity::Mismatch => {
+                                (txt("×", 12.5, RED).font(BOLD).into(), RED)
+                            }
+                        };
+                        let content =
+                            row![badge, txt(finding.message.clone(), 12., color).width(Fill)]
+                                .spacing(6)
+                                .align_y(Center);
+                        if let Some(ppm) = finding.ppm {
+                            body = body.push(
+                                button(content)
+                                    .width(Fill)
+                                    .padding([4, 6])
+                                    .style(flat(false))
+                                    .on_press(Msg::Inspect(ppm)),
+                            );
+                        } else {
+                            body = body.push(container(content).padding([3, 6]).width(Fill));
+                        }
+                    }
+                }
+            }
             Tab::Help => {
                 let cmd = if cfg!(target_os = "macos") {
                     "⌘"

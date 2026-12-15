@@ -60,19 +60,21 @@ pub fn solvent_key(s: &str) -> String {
         .chars()
         .filter_map(|c| match c {
             '₀'..='₉' => char::from_digit(c as u32 - '₀' as u32, 10),
-            ' ' | '-' | '_' | '(' | ')' => None,
+            ' ' | '-' | '–' | '—' | '−' | '_' | '(' | ')' | '[' | ']' => None,
             _ => Some(c),
         })
         .collect();
     match normalized.as_str() {
         "chloroformd" | "chloroform" | "cdcl3" => "cdcl3",
-        "dimethylsulfoxided6" | "dmsod6" | "dmso" | "cd32so" | "cd3socd3" => "dmsod6",
-        "methanold4" | "meodd4" | "meod" | "cd3od" => "cd3od",
-        "benzene" | "benzened6" | "c6d6" => "c6d6",
-        "acetonitriled3" | "mecnd3" | "cd3cn" => "cd3cn",
-        "acetone" | "acetoned6" | "cd32co" => "acetoned6",
-        "dichloromethaned2" | "dcmd2" | "cd2cl2" => "cd2cl2",
-        "tetrahydrofurand8" | "thfd8" => "thfd8",
+        "dimethylsulfoxided6" | "dmsod6" | "d6dmso" | "dmso" | "cd32so" | "cd3socd3" => "dmsod6",
+        "methanold4" | "methanol" | "meodd4" | "meod" | "cd3od" => "cd3od",
+        "benzene" | "benzened6" | "d6benzene" | "c6d6" => "c6d6",
+        "acetonitriled3" | "acetonitrile" | "mecnd3" | "d3mecn" | "cd3cn" => "cd3cn",
+        "acetone" | "acetoned6" | "d6acetone" | "cd32co" => "acetoned6",
+        "dichloromethaned2" | "dichloromethane" | "dcmd2" | "dcm" | "cd2cl2" => "cd2cl2",
+        "tetrahydrofurand8" | "tetrahydrofuran" | "thfd8" | "d8thf" | "thf" => "thfd8",
+        "toluened8" | "d8toluene" | "toluene" | "c7d8" => "toluened8",
+        "d2o" | "deuteriumoxide" | "waterd2" => "d2o",
         _ => return normalized,
     }
     .into()
@@ -98,6 +100,33 @@ const STANDARDS: &[(&str, &[f64], &[f64])] = &[
     ("CD2Cl2", &[5.32], &[53.84]),
     ("THF-d8", &[1.72, 3.58], &[25.31, 67.21]),
 ];
+
+/// Typical residual solvent peak positions (ppm) for exclusion/annotation.
+pub fn solvent_targets(solvent: &str, nucleus: &str) -> &'static [f64] {
+    let key = solvent_key(solvent);
+    match (key.as_str(), nucleus) {
+        ("cdcl3", "1H") => &[7.26],
+        ("cdcl3", "13C") => &[77.16],
+        ("dmsod6", "1H") => &[2.50],
+        ("dmsod6", "13C") => &[39.52],
+        ("cd3od", "1H") => &[3.31],
+        ("cd3od", "13C") => &[49.00],
+        ("cd3cn", "1H") => &[1.94],
+        ("cd3cn", "13C") => &[1.32, 118.26],
+        ("acetoned6", "1H") => &[2.05],
+        ("acetoned6", "13C") => &[29.84, 206.26],
+        ("c6d6", "1H") => &[7.16],
+        ("c6d6", "13C") => &[128.06],
+        ("cd2cl2", "1H") => &[5.32],
+        ("cd2cl2", "13C") => &[53.84],
+        ("thfd8", "1H") => &[1.72, 3.58],
+        ("thfd8", "13C") => &[25.31, 67.21],
+        ("toluened8", "1H") => &[2.08, 6.97, 7.01, 7.09],
+        ("toluened8", "13C") => &[20.43, 125.13, 127.96, 128.87, 137.48],
+        ("d2o", "1H") => &[4.79],
+        _ => &[],
+    }
+}
 
 /// Use clustered centers from resolved peaks. If metadata are missing,
 /// require multiple independent positions agreeing in offset or a recognizable

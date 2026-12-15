@@ -197,7 +197,8 @@ fn check<'a>(name: &str, active: bool, action: Msg, c: Color) -> El<'a> {
     .into()
 }
 fn status_text<'a>(s: &str) -> El<'a> {
-    let c = if s.starts_with("Assigning ") || s.starts_with("Assigned ") {
+    let c = if s.starts_with("Assigning ") || s.starts_with("Assigned ") || s.starts_with("Copied ")
+    {
         TEAL
     } else if s.starts_with("Opened")
         || s.starts_with("Fit complete")
@@ -208,6 +209,7 @@ fn status_text<'a>(s: &str) -> El<'a> {
         || s.starts_with("Unassigned")
         || s.starts_with("Reassigned")
         || s.starts_with("Cleared manual")
+        || s.starts_with("SI check")
     {
         MUTED
     } else {
@@ -946,7 +948,8 @@ impl Workspace {
                 column![
                     tool(Icon::Upload, "Spectrum CSV…", Msg::Export(false), false).width(Fill),
                     tool(Icon::Upload, "Analysis report…", Msg::Export(true), false).width(Fill),
-                    tool(Icon::Upload, "Save study (.renmr)…", Msg::SaveStudy, false).width(Fill)
+                    tool(Icon::Upload, "Save study (.renmr)…", Msg::SaveStudy, false).width(Fill),
+                    tool(Icon::Upload, "Journal SI text…", Msg::Tab(Tab::Si), false).width(Fill)
                 ],
             ),
         };
