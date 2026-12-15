@@ -292,4 +292,16 @@ Try `python3 scripts/sample-overlap.py overlap-example` with the drawing `Cc1ccc
 
 Run the [recorded-sample check](../crates/renmr/examples/natural_products.rs) with `cargo run --locked --release -p renmr --example natural_products -- --sites sites.tsv fixtures`. Only the raw ¹H data and the molecular connection table enter the fit. After every fit finishes, the scorer opens the deposited NMR-STAR assignments. It counts each uncontested carbon-bound proton shift (ambiguity code 1) once, requires support of at least 0.4 and a shift error up to 0.05 ppm on the same parent, and includes missing sites in the denominator. Multiple possibilities are reported separately. A low residual by itself cannot confirm atom identity. [L-menthone](https://doi.org/10.13018/BMSE000375) has no uncontested shifts under this rule. Use it to inspect line shapes and the cluster warning, and [jasmonic acid](https://doi.org/10.13018/BMSE000525) to check for misplaced assignments.
 
+### Organometallic ReShiki drawings
+
+ReNMR reads ReShiki multi-center (`ηⁿ`) π-bonds, dative and projected coordination bonds (`order: 5`, including `dashed`, `wedge_end` and `hash_end`), partial bonds (`order: 7`), bridging metal hydrides (`M–H–M`), and contracted haptic abbreviations such as `Cp`, `Cp*` and `Cp‡`.
+
+- **¹H site pooling:** Symmetric haptic `Cp*` (15 H) and `Cp` (5 H) rings, freely rotating `tBu` / `SiMe₃` groups (9 H), and bridging `M–H–M` hydrides (1 H, broad −12 ± 8 ppm start) are detected as single sites while retaining their full underlying atom lists for formula, report and structure selection.
+- **V2000 safety:** MDL V2000 query bond codes (`5` and `7`) remain rejected; only explicit ReShiki drawings use dative and partial orders.
+- **Review cautions:** Haptic/multi-center ligands use broadened empirical priors and metal oxidation states are left as entered by the drawing; inspect metal-shifted resonances, ligand equivalence and any unentered metal formal charges in the report.
+
+[![Organometallic diruthenium complex with Cp*, tBuNC, bridging μ-H and η² multi-center π-bond rendered in ReNMR.](images/organometallic-reshiki-trans71a.png)](images/organometallic-reshiki-trans71a.png)
+
+[![Diruthenium diimine complex with Cp‡ and dual η⁴ multi-center π-bonds rendered in ReNMR.](images/organometallic-reshiki-75a.png)](images/organometallic-reshiki-75a.png)
+
 See [spin equations and numerical limits](spin.md) for strong coupling, expected line shapes and fitting assumptions.

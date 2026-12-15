@@ -95,8 +95,195 @@ impl Molecule {
         let mut atom_ids = vec![];
         let mut parents = vec![];
         let mut exchange = false;
+        let mut pooled = vec![false; self.atoms.len()];
+        let mut haptic_cp_ring = vec![false; self.atoms.len()];
+        let mut haptic_pi2 = vec![false; self.atoms.len()];
+
+        if proton {
+            let explicit_h_ids = |idx: usize| -> Vec<u64> {
+                graph[idx]
+                    .iter()
+                    .filter_map(|&(j, _)| {
+                        let h = &self.atoms[j];
+                        (h.element == "H" && h.isotope <= 1).then_some(h.id)
+                    })
+                    .collect()
+            };
+            let total_h =
+                |idx: usize| -> usize { self.atoms[idx].hydrogens + explicit_h_ids(idx).len() };
+            let is_terminal_methyl = |idx: usize, parent: usize| -> bool {
+                let a = &self.atoms[idx];
+                a.element == "C"
+                    && a.charge == 0
+                    && a.isotope == 0
+                    && total_h(idx) == 3
+                    && graph[idx]
+                        .iter()
+                        .filter(|&&(n, _)| self.atoms[n].element != "H")
+                        .collect::<Vec<_>>()
+                        == vec![&(parent, 1)]
+            };
+
+            // 1. Pool symmetric η⁵-Cp* (15H) and η⁵-Cp (5H) rings, and flag substituted
+            //    haptic rings (e.g. Cp‡) and η²-alkenes for broadened organometallic priors.
+            for att in &self.attachments {
+                if att.members.len() == 5
+                    && att.members.iter().all(|&i| {
+                        self.atoms[i].element == "C"
+                            && graph[i]
+                                .iter()
+                                .filter(|&&(n, _)| att.members.contains(&n))
+                                .count()
+                                == 2
+                    })
+                {
+                    let ring_me: Vec<Option<usize>> = att
+                        .members
+                        .iter()
+                        .map(|&c| {
+                            if total_h(c) != 0 {
+                                return None;
+                            }
+                            let exo: Vec<_> = graph[c]
+                                .iter()
+                                .copied()
+                                .filter(|&(n, _)| {
+                                    !att.members.contains(&n) && self.atoms[n].element != "H"
+                                })
+                                .collect();
+                            match exo.as_slice() {
+                                &[(me, 1)] if !pooled[me] && is_terminal_methyl(me, c) => Some(me),
+                                _ => None,
+                            }
+                        })
+                        .collect();
+                    if ring_me.iter().all(Option::is_some) {
+                        let methyls: Vec<usize> = ring_me.into_iter().flatten().collect();
+                        let mut ids = Vec::new();
+                        for &me in &methyls {
+                            pooled[me] = true;
+                            ids.push(self.atoms[me].id);
+                            ids.extend(explicit_h_ids(me));
+                        }
+                        spins.push(Spin {
+                            ppm: 1.70,
+                            sigma_ppm: 1.0,
+                            count: 15,
+                            pinned: false,
+                        });
+                        parents.push(methyls[0]);
+                        atom_ids.push(ids);
+                        continue;
+                    }
+                    let all_ch = att.members.iter().all(|&c| {
+                        !pooled[c]
+                            && total_h(c) == 1
+                            && graph[c].iter().all(|&(n, _)| {
+                                att.members.contains(&n) || self.atoms[n].element == "H"
+                            })
+                    });
+                    if all_ch {
+                        let mut ids = Vec::new();
+                        for &c in &att.members {
+                            pooled[c] = true;
+                            ids.push(self.atoms[c].id);
+                            ids.extend(explicit_h_ids(c));
+                        }
+                        spins.push(Spin {
+                            ppm: 5.0,
+                            sigma_ppm: 1.5,
+                            count: 5,
+                            pinned: false,
+                        });
+                        parents.push(att.members[0]);
+                        atom_ids.push(ids);
+                        continue;
+                    }
+                    for &c in &att.members {
+                        haptic_cp_ring[c] = true;
+                    }
+                } else if att.members.len() == 2 && att.endpoint.is_some() {
+                    for &c in &att.members {
+                        haptic_pi2[c] = true;
+                    }
+                }
+            }
+
+            // 2. Pool freely rotating tert-butyl (-C(CH3)3 -> 9H) and SiMe3 (-Si(CH3)3 -> 9H) methyls.
+            for (q, qatom) in self.atoms.iter().enumerate() {
+                if !matches!(qatom.element.as_str(), "C" | "Si")
+                    || qatom.charge != 0
+                    || total_h(q) != 0
+                {
+                    continue;
+                }
+                let methyls: Vec<usize> = graph[q]
+                    .iter()
+                    .filter_map(|&(n, order)| {
+                        (order == 1 && !pooled[n] && is_terminal_methyl(n, q)).then_some(n)
+                    })
+                    .collect();
+                if matches!(methyls.len(), 3 | 4) {
+                    let mut ids = Vec::new();
+                    for &me in &methyls {
+                        pooled[me] = true;
+                        ids.push(self.atoms[me].id);
+                        ids.extend(explicit_h_ids(me));
+                    }
+                    let ((mut ppm, mut sigma_ppm), _) = self.shifts(methyls[0], &graph);
+                    if qatom.element == "Si" {
+                        ppm = 0.1;
+                        sigma_ppm = 0.6;
+                    } else if graph[q].iter().any(|&(n, _)| {
+                        haptic_cp_ring[n] || matches!(self.atoms[n].element.as_str(), "N" | "O")
+                    }) {
+                        ppm = 1.35;
+                        sigma_ppm = 0.9;
+                    }
+                    spins.push(Spin {
+                        ppm,
+                        sigma_ppm,
+                        count: 3 * methyls.len(),
+                        pinned: false,
+                    });
+                    parents.push(methyls[0]);
+                    atom_ids.push(ids);
+                }
+            }
+        }
+
+        if !self.attachments.is_empty() {
+            warnings.push(
+                "Haptic/multi-center ligands use broadened empirical priors. Review metal-shifted and equivalent ring signals."
+                    .into(),
+            );
+        }
+        let mut bridging_hydride = false;
         for (i, atom) in self.atoms.iter().enumerate() {
+            if proton && pooled[i] {
+                continue;
+            }
             let mut ids = vec![atom.id];
+            if proton
+                && atom.element == "H"
+                && atom.isotope <= 1
+                && atom.charge == 0
+                && graph[i].len() >= 2
+                && graph[i]
+                    .iter()
+                    .all(|&(j, _)| is_metal(&self.atoms[j].element))
+            {
+                bridging_hydride = true;
+                spins.push(Spin {
+                    ppm: -12.0,
+                    sigma_ppm: 8.0,
+                    count: 1,
+                    pinned: false,
+                });
+                parents.push(i);
+                atom_ids.push(ids);
+                continue;
+            }
             let count = if proton {
                 if atom.element == "H" || is_metal(&atom.element) {
                     continue;
@@ -118,7 +305,17 @@ impl Molecule {
                 1
             };
             let (h, c) = self.shifts(i, &graph);
-            let (ppm, sigma_ppm) = if proton { h } else { c };
+            let (ppm, sigma_ppm) = if proton {
+                if haptic_cp_ring[i] {
+                    (4.8, 1.5)
+                } else if haptic_pi2[i] {
+                    (2.2, 2.0)
+                } else {
+                    h
+                }
+            } else {
+                c
+            };
             spins.push(Spin {
                 ppm,
                 sigma_ppm,
@@ -127,6 +324,12 @@ impl Molecule {
             });
             parents.push(i);
             atom_ids.push(ids);
+        }
+        if bridging_hydride {
+            warnings.push(
+                "Bridging metal hydrides (M–H–M) start at −12 ± 8 ppm; verify assignment and couplings."
+                    .into(),
+            );
         }
         if spins.is_empty() {
             return Err(format!(

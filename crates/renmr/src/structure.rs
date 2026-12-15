@@ -32,11 +32,37 @@ pub struct Atom {
 pub struct Bond {
     pub a: usize,
     pub b: usize,
-    /// Single, double, triple or aromatic (4).
+    /// Single, double, triple, aromatic (4), dative a→b (5) or partial 1.5 (7).
     pub order: u8,
     pub stereo: String,
     pub stereo_atoms: Vec<u64>,
     pub display: String,
+    pub projection: bool,
+}
+
+/// Multi-center (haptic / π) coordination from a ReShiki drawing.
+/// `endpoint` is `None` for an unbonded contracted haptic ligand such as isolated `Cp*`.
+#[derive(Clone, Debug, Default)]
+pub struct Attachment {
+    pub anchor: u64,
+    pub endpoint: Option<usize>,
+    pub members: Vec<usize>,
+    pub order: u8,
+    pub display: String,
+    pub projection: bool,
+    /// True when the source bond ran from the multi-center anchor to `endpoint`.
+    pub from_anchor: bool,
+    pub xy: [f64; 2],
+}
+
+/// Contracted ReShiki group label retained for faithful depiction.
+#[derive(Clone, Debug, Default)]
+pub struct Abbreviation {
+    pub label: String,
+    pub reverse_label: String,
+    pub anchor: u64,
+    pub exit: Option<u64>,
+    pub members: Vec<u64>,
 }
 
 pub type Point3 = [f64; 3];
@@ -56,6 +82,8 @@ pub struct Molecule {
     pub auto_layout: bool,
     pub atoms: Vec<Atom>,
     pub bonds: Vec<Bond>,
+    pub attachments: Vec<Attachment>,
+    pub abbreviations: Vec<Abbreviation>,
     pub conformers: Vec<Conformer>,
     /// Content fingerprint of the pasted input, including geometry.
     pub revision: String,
@@ -166,7 +194,7 @@ impl Molecule {
             if a >= n
                 || b >= n
                 || a == b
-                || !(1..=4).contains(&order)
+                || !matches!(order, 1..=5 | 7)
                 || !seen.insert((a.min(b), a.max(b)))
             {
                 return Err("Invalid, duplicate or unsupported chemical bond".into());
@@ -176,8 +204,26 @@ impl Molecule {
                 self.atoms[b].aromatic = true;
             }
         }
+        for att in &self.attachments {
+            if att.members.is_empty() || att.members.iter().any(|&i| i >= n) {
+                return Err("Invalid, duplicate or unsupported chemical bond".into());
+            }
+            if let Some(ep) = att.endpoint
+                && (ep >= n || att.members.contains(&ep) || !matches!(att.order, 1..=5 | 7))
+            {
+                return Err("Invalid, duplicate or unsupported chemical bond".into());
+            }
+        }
         let graph = self.ligand_neighbors();
         let metal: Vec<_> = self.atoms.iter().map(|a| is_metal(&a.element)).collect();
+        let mut dative_donated = vec![0_i32; n];
+        let mut dative_accepted = vec![0_i32; n];
+        for b in &self.bonds {
+            if b.order == 5 {
+                dative_donated[b.a] += 1;
+                dative_accepted[b.b] += 1;
+            }
+        }
         let mut hydrides = Vec::new();
         for (i, atom) in self.atoms.iter_mut().enumerate() {
             let q = atom.charge as i32;
@@ -206,14 +252,45 @@ impl Molecule {
                 e => return Err(format!("Unsupported atom {e}")),
             };
             let edges = &graph[i];
-            let aromatic = edges.iter().any(|&(_, order)| order == 4);
+            if atom.element == "B" && q == 0 && dative_accepted[i] > 0 {
+                valence += dative_accepted[i];
+            }
+            let partial = edges.iter().any(|&(_, order)| matches!(order, 4 | 7));
+            let partial_o = atom.element == "O"
+                && q == 0
+                && !fixed[i]
+                && edges.iter().any(|&(_, order)| order == 7);
+            // Only atoms carrying a lone pair may donate via an order-5 dative bond.
+            let can_donate_dative = match (atom.element.as_str(), q) {
+                ("N" | "O" | "P" | "S" | "F" | "Cl" | "Br" | "I", q) if q <= 0 => true,
+                ("C" | "H", -1) => true,
+                _ => false,
+            };
+            if dative_donated[i] > 0 && !can_donate_dative {
+                return Err(format!("Invalid valence at {}{}", atom.element, atom.id));
+            }
             let mut used = edges
                 .iter()
-                .map(|&(_, order)| if order == 4 { 1 } else { order as i32 })
+                .map(|&(_, order)| match order {
+                    4 | 5 | 7 => 1,
+                    _ => order as i32,
+                })
                 .sum::<i32>()
+                - dative_donated[i]
                 + i32::from(
-                    aromatic && (atom.element == "C" || (atom.element == "N" && !fixed[i])),
+                    partial_o
+                        || (partial && (atom.element == "C" || (atom.element == "N" && !fixed[i]))),
                 );
+            // Bridging metal hydrides (M–H–M, μ₃-H) share one H across metals.
+            if atom.element == "H"
+                && q == 0
+                && edges.len() >= 2
+                && edges
+                    .iter()
+                    .all(|&(j, order)| metal[j] && matches!(order, 1 | 5))
+            {
+                valence = edges.len() as i32;
+            }
             // A saturated lone-pair donor may have one extra single bond to
             // a metal. In particular, a bound trialkylphosphine is still
             // trivalent. Keep the actual bond in the drawing and graph.

@@ -12,7 +12,7 @@ For the browser, use **Copy as → SMILES** or **MOL** in ReShiki. Paste the tex
 
 ## Build a separate macOS application
 
-With a sibling ReShiki checkout, Rust, the ReShiki native build prerequisites and Python 3.11 or later, run `scripts/build-reshiki-macos.sh` from the ReNMR root. An alternate ReShiki path can be passed as the first argument. The optional second argument selects a host commit. The script archives the same revision as the Cargo dependency by default (`590f0618d`), applies the patch in a temporary directory and builds `target/release/ReShiki-NMR.app`. Neither source edits nor lockfile changes are made in the original ReShiki checkout. This application has a separate bundle identifier and leaves file associations to the regular editor. It uses a local ad hoc signature and omits the optional xTB engine.
+With a sibling ReShiki checkout, Rust, the ReShiki native build prerequisites and Python 3.11 or later, run `scripts/build-reshiki-macos.sh` from the ReNMR root. An alternate ReShiki path can be passed as the first argument. The optional second argument selects a host commit. The script archives the tested ReShiki host revision by default (`590f0618d`), applies the patch in a temporary directory and builds `target/release/ReShiki-NMR.app`. Neither source edits nor lockfile changes are made in the original ReShiki checkout. This application has a separate bundle identifier and leaves file associations to the regular editor. It uses a local ad hoc signature and omits the optional xTB engine.
 
 ## Apply to a development checkout
 

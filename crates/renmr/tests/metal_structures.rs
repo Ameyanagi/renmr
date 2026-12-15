@@ -152,3 +152,341 @@ M  END";
         }
     }
 }
+
+#[test]
+fn reshiki_multicenter_dative_partial_and_bridging_hydride_parse_cleanly() {
+    // Diruthenium core with:
+    // - bridging hydride Ru1–H–Ru2 (order 1 on both sides)
+    // - η² π-bond from Ru1 to C=C via MultiCenter "*" anchor (dashed)
+    // - η⁵ Cp* MultiCenter abbreviation
+    // - dative ligand bond (order 5) from neutral N to Ru2
+    // - partial 1.5 bond (order 7) between two ring carbons
+    let drawing = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "Ru", "position": {"x": 0.0, "y": 0.0}, "no_implicit": true},
+            {"id": 2, "element": "Ru", "position": {"x": 2.0, "y": 0.0}, "no_implicit": true},
+            {"id": 3, "element": "H",  "position": {"x": 1.0, "y": 1.0}, "no_implicit": true},
+            {"id": 4, "element": "C",  "position": {"x": 1.5, "y": -1.2}},
+            {"id": 5, "element": "C",  "position": {"x": 0.5, "y": -1.5}},
+            {"id": 6, "element": "*",  "position": {"x": 1.0, "y": -1.35}, "centroid": [4, 5], "attachment": "multi_center", "no_implicit": true},
+            {"id": 7, "element": "N",  "position": {"x": 3.2, "y": 0.0}},
+            {"id": 8, "element": "C",  "position": {"x": 4.2, "y": 0.0}},
+            {"id": 9, "element": "C",  "position": {"x": 4.2, "y": 1.0}},
+            {"id": 10, "element": "C", "position": {"x": 4.2, "y": -1.0}},
+            {"id": 11, "element": "C", "position": {"x": -1.5, "y": -1.0}, "charge": -1, "explicit_h": 1, "no_implicit": true},
+            {"id": 12, "element": "C", "position": {"x": -2.0, "y": -0.3}, "explicit_h": 1, "no_implicit": true},
+            {"id": 13, "element": "C", "position": {"x": -1.7, "y": 0.5},  "explicit_h": 1, "no_implicit": true},
+            {"id": 14, "element": "C", "position": {"x": -0.8, "y": 0.4},  "explicit_h": 1, "no_implicit": true},
+            {"id": 15, "element": "C", "position": {"x": -0.7, "y": -0.5}, "explicit_h": 1, "no_implicit": true},
+            {"id": 16, "element": "*", "position": {"x": -1.34, "y": -0.18}, "centroid": [11, 12, 13, 14, 15], "attachment": "multi_center", "no_implicit": true}
+        ],
+        "bonds": [
+            {"a": 1, "b": 2, "order": 1},
+            {"a": 1, "b": 3, "order": 1},
+            {"a": 2, "b": 3, "order": 1},
+            {"a": 2, "b": 4, "order": 1},
+            {"a": 4, "b": 5, "order": 7},
+            {"a": 6, "b": 1, "order": 5, "display": "dashed"},
+            {"a": 7, "b": 2, "order": 5},
+            {"a": 7, "b": 8, "order": 1},
+            {"a": 7, "b": 9, "order": 1},
+            {"a": 7, "b": 10, "order": 1},
+            {"a": 11, "b": 12, "order": 1},
+            {"a": 12, "b": 13, "order": 2},
+            {"a": 13, "b": 14, "order": 1},
+            {"a": 14, "b": 15, "order": 2},
+            {"a": 15, "b": 11, "order": 1},
+            {"a": 1, "b": 16, "order": 1, "display": "hash"}
+        ],
+        "abbreviations": [
+            {"label": "Cp", "reverse_label": "Cp", "anchor": 16, "members": [16, 11, 12, 13, 14, 15]}
+        ]
+    }"#;
+    let m = parse(drawing).expect("organometallic ReShiki drawing should parse");
+    // Multi-center "*" anchors are stored in `attachments`, never as real atoms.
+    assert!(m.atoms.iter().all(|a| a.element != "*"));
+    assert_eq!(m.atoms.len(), 14);
+    assert_eq!(m.attachments.len(), 2);
+    assert_eq!(m.attachments[0].anchor, 6);
+    assert_eq!(m.attachments[0].order, 5);
+    assert_eq!(m.attachments[0].display, "dashed");
+    assert!(m.attachments[0].from_anchor);
+    assert_eq!(m.attachments[1].anchor, 16);
+    assert_eq!(m.attachments[1].display, "hash");
+    assert_eq!(m.attachments[1].members.len(), 5);
+    assert_eq!(m.abbreviations.len(), 1);
+    assert_eq!(m.abbreviations[0].label, "Cp");
+    // Neutral N donating a lone pair via order=5 keeps 0 implicit H (3 C bonds = valence 3).
+    let n_atom = m.atoms.iter().find(|a| a.id == 7).unwrap();
+    assert_eq!(n_atom.hydrogens, 0);
+    // Bridging hydride H is preserved with zero charge and 0 extra implicit H.
+    let h_atom = m.atoms.iter().find(|a| a.id == 3).unwrap();
+    assert_eq!(h_atom.element, "H");
+    assert_eq!(h_atom.hydrogens, 0);
+}
+
+#[test]
+fn reshiki_rejects_variable_attachment_and_bare_star() {
+    let variable = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "C", "position": {"x": 0.0, "y": 0.0}},
+            {"id": 2, "element": "C", "position": {"x": 1.0, "y": 0.0}},
+            {"id": 3, "element": "*", "position": {"x": 0.5, "y": 0.5}, "centroid": [1, 2], "attachment": "variable", "no_implicit": true},
+            {"id": 4, "element": "Cl", "position": {"x": 0.5, "y": 1.5}}
+        ],
+        "bonds": [
+            {"a": 1, "b": 2, "order": 2},
+            {"a": 3, "b": 4, "order": 1}
+        ]
+    }"#;
+    assert!(
+        parse(variable)
+            .unwrap_err()
+            .contains("Variable attachment points")
+    );
+
+    let bare_star = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "*", "position": {"x": 0.0, "y": 0.0}}
+        ],
+        "bonds": []
+    }"#;
+    assert!(parse(bare_star).unwrap_err().contains("Unsupported atom *"));
+
+    let plain_centroid = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "C", "position": {"x": 0.0, "y": 0.0}},
+            {"id": 2, "element": "C", "position": {"x": 1.0, "y": 0.0}},
+            {"id": 3, "element": "*", "position": {"x": 0.5, "y": 0.0}, "centroid": [1, 2], "no_implicit": true}
+        ],
+        "bonds": [{"a": 1, "b": 2, "order": 2}]
+    }"#;
+    assert!(
+        parse(plain_centroid)
+            .unwrap_err()
+            .contains("Unsupported atom *")
+    );
+}
+
+#[test]
+fn v2000_mol_rejects_query_bond_orders_5_and_7() {
+    for order in [5, 7] {
+        let mol = format!(
+            "\n\n\n  2  1  0  0  0  0  0  0  0  0999 V2000\n\
+             {:>10.4}{:>10.4}{:>10.4} C   0  0  0  0  0  0  0  0  0  0  0  0\n\
+             {:>10.4}{:>10.4}{:>10.4} C   0  0  0  0  0  0  0  0  0  0  0  0\n\
+             {:>3}{:>3}{:>3}  0  0  0  0\n\
+             M  END\n",
+            0.0, 0.0, 0.0, 1.4, 0.0, 0.0, 1, 2, order
+        );
+        assert!(
+            parse(&mol)
+                .unwrap_err()
+                .contains("Unsupported V2000 bond order"),
+            "V2000 query bond order {order} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn dative_valence_rejects_non_donors_and_accepts_lewis_adducts_and_partial_carboxylate() {
+    // CH4 -> Ru (carbon has no lone pair) must be rejected.
+    let bad_c = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "C", "position": {"x": 0.0, "y": 0.0}, "explicit_h": 4, "no_implicit": true},
+            {"id": 2, "element": "Ru", "position": {"x": 1.5, "y": 0.0}, "no_implicit": true}
+        ],
+        "bonds": [{"a": 1, "b": 2, "order": 5}]
+    }"#;
+    assert!(parse(bad_c).is_err());
+
+    // Et2O -> BF3 Lewis adduct must parse with 0 implicit H on O and B.
+    let bf3 = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "C", "position": {"x": -2.0, "y": 0.0}},
+            {"id": 2, "element": "O", "position": {"x": -1.0, "y": 0.0}},
+            {"id": 3, "element": "C", "position": {"x": -1.0, "y": 1.0}},
+            {"id": 4, "element": "B", "position": {"x": 0.5, "y": 0.0}},
+            {"id": 5, "element": "F", "position": {"x": 1.5, "y": 0.0}},
+            {"id": 6, "element": "F", "position": {"x": 0.5, "y": 1.0}},
+            {"id": 7, "element": "F", "position": {"x": 0.5, "y": -1.0}}
+        ],
+        "bonds": [
+            {"a": 1, "b": 2, "order": 1},
+            {"a": 2, "b": 3, "order": 1},
+            {"a": 2, "b": 4, "order": 5},
+            {"a": 4, "b": 5, "order": 1},
+            {"a": 4, "b": 6, "order": 1},
+            {"a": 4, "b": 7, "order": 1}
+        ]
+    }"#;
+    let m = parse(bf3).expect("Me2O->BF3 should parse");
+    assert_eq!(m.atoms[1].hydrogens, 0);
+    assert_eq!(m.atoms[3].hydrogens, 0);
+
+    // Partial-bond carboxylate C(~O)(~O-) must not add a false OH.
+    let carb = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "C", "position": {"x": -1.0, "y": 0.0}},
+            {"id": 2, "element": "C", "position": {"x": 0.0, "y": 0.0}},
+            {"id": 3, "element": "O", "position": {"x": 1.0, "y": 0.8}},
+            {"id": 4, "element": "O", "position": {"x": 1.0, "y": -0.8}, "charge": -1}
+        ],
+        "bonds": [
+            {"a": 1, "b": 2, "order": 1},
+            {"a": 2, "b": 3, "order": 7},
+            {"a": 2, "b": 4, "order": 7}
+        ]
+    }"#;
+    let m = parse(carb).expect("partial-bond carboxylate should parse");
+    assert_eq!(m.atoms[2].hydrogens, 0);
+    assert_eq!(m.atoms[3].hydrogens, 0);
+}
+
+#[test]
+fn heteronuclear_supports_dative_phosphine_and_rejects_haptically_bridged_dimetal() {
+    use renmr::structure::heteronuclear;
+    // Dative Me3P -> Ir–H should build a valid 1H hydride coupling model.
+    let ir_dative = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "P", "position": {"x": 0.0, "y": 0.0}},
+            {"id": 2, "element": "C", "position": {"x": -1.0, "y": 0.0}},
+            {"id": 3, "element": "C", "position": {"x": -0.5, "y": 1.0}},
+            {"id": 4, "element": "C", "position": {"x": -0.5, "y": -1.0}},
+            {"id": 5, "element": "Ir", "position": {"x": 1.5, "y": 0.0}, "no_implicit": true},
+            {"id": 6, "element": "H", "position": {"x": 2.5, "y": 0.0}, "no_implicit": true}
+        ],
+        "bonds": [
+            {"a": 1, "b": 2, "order": 1},
+            {"a": 1, "b": 3, "order": 1},
+            {"a": 1, "b": 4, "order": 1},
+            {"a": 1, "b": 5, "order": 5},
+            {"a": 5, "b": 6, "order": 1}
+        ]
+    }"#;
+    let m = parse(ir_dative).unwrap();
+    let ppm: Vec<f64> = (0..64).map(|i| -14.0 - i as f64 * 0.05).collect();
+    heteronuclear::model(&m, "1H", &ppm, 400.0).expect("dative P->Ir-H should be supported");
+
+    // Two Ru centers bridged only via an η² C=C MultiCenter attachment must still trigger the multi-metal guard.
+    let bridged_two_metal = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "P", "position": {"x": -1.5, "y": 0.0}},
+            {"id": 2, "element": "C", "position": {"x": -2.5, "y": 0.0}},
+            {"id": 3, "element": "C", "position": {"x": -2.0, "y": 1.0}},
+            {"id": 4, "element": "C", "position": {"x": -2.0, "y": -1.0}},
+            {"id": 5, "element": "Ru", "position": {"x": 0.0, "y": 0.0}, "no_implicit": true},
+            {"id": 6, "element": "H", "position": {"x": 0.0, "y": 1.0}, "no_implicit": true},
+            {"id": 7, "element": "C", "position": {"x": 1.0, "y": -0.5}},
+            {"id": 8, "element": "C", "position": {"x": 2.0, "y": -0.5}},
+            {"id": 9, "element": "*", "position": {"x": 1.5, "y": -0.5}, "centroid": [7, 8], "attachment": "multi_center", "no_implicit": true},
+            {"id": 10, "element": "Ru", "position": {"x": 3.0, "y": 0.0}, "no_implicit": true}
+        ],
+        "bonds": [
+            {"a": 1, "b": 2, "order": 1},
+            {"a": 1, "b": 3, "order": 1},
+            {"a": 1, "b": 4, "order": 1},
+            {"a": 1, "b": 5, "order": 5},
+            {"a": 5, "b": 6, "order": 1},
+            {"a": 5, "b": 7, "order": 1},
+            {"a": 7, "b": 8, "order": 2},
+            {"a": 9, "b": 10, "order": 5, "display": "dashed"}
+        ]
+    }"#;
+    let m = parse(bridged_two_metal).unwrap();
+    assert!(
+        heteronuclear::model(&m, "1H", &ppm, 400.0)
+            .unwrap_err()
+            .contains("Multiple metal centers")
+    );
+}
+
+#[test]
+fn organometallic_h_detection_pools_cp_star_tbu_and_detects_bridging_hydride() {
+    // 1. tert-butyl pools 3 equivalent CH3 carbons into one 9H singlet.
+    let tbu = parse("CC(C)(C)O").unwrap().predict("1H").unwrap();
+    let counts: Vec<usize> = tbu.system.spins.iter().map(|s| s.count).collect();
+    assert_eq!(counts, vec![9, 1]);
+
+    // 2. Haptic Cp* (15H) + tBu (9H) + bridging μ-H (1H) + η²-C2H4 (2×2H) = 29H across 5 sites.
+    let drawing = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "Ru", "position": {"x": 0.0, "y": 0.0}, "no_implicit": true},
+            {"id": 2, "element": "Ru", "position": {"x": 2.0, "y": 0.0}, "no_implicit": true},
+            {"id": 3, "element": "H",  "position": {"x": 1.0, "y": 1.0}, "no_implicit": true},
+            {"id": 4, "element": "C",  "position": {"x": -1.5, "y": -0.8}, "charge": -1, "explicit_h": 0, "no_implicit": true},
+            {"id": 5, "element": "C",  "position": {"x": -2.0, "y": -0.1}, "explicit_h": 0, "no_implicit": true},
+            {"id": 6, "element": "C",  "position": {"x": -1.7, "y": 0.7},  "explicit_h": 0, "no_implicit": true},
+            {"id": 7, "element": "C",  "position": {"x": -0.8, "y": 0.6},  "explicit_h": 0, "no_implicit": true},
+            {"id": 8, "element": "C",  "position": {"x": -0.7, "y": -0.3}, "explicit_h": 0, "no_implicit": true},
+            {"id": 9, "element": "C",  "position": {"x": -1.6, "y": -1.8}, "explicit_h": 3, "no_implicit": true},
+            {"id": 10, "element": "C", "position": {"x": -3.0, "y": -0.1}, "explicit_h": 3, "no_implicit": true},
+            {"id": 11, "element": "C", "position": {"x": -2.2, "y": 1.6},  "explicit_h": 3, "no_implicit": true},
+            {"id": 12, "element": "C", "position": {"x": -0.3, "y": 1.5},  "explicit_h": 3, "no_implicit": true},
+            {"id": 13, "element": "C", "position": {"x": 0.2, "y": -0.8},  "explicit_h": 3, "no_implicit": true},
+            {"id": 14, "element": "*", "position": {"x": -1.34, "y": 0.02}, "centroid": [4, 5, 6, 7, 8], "attachment": "multi_center", "no_implicit": true},
+            {"id": 15, "element": "C", "position": {"x": 3.0, "y": -0.5}, "charge": -1, "explicit_h": 0, "no_implicit": true},
+            {"id": 16, "element": "N", "position": {"x": 4.0, "y": -0.5}, "charge": 1,  "explicit_h": 0, "no_implicit": true},
+            {"id": 17, "element": "C", "position": {"x": 5.0, "y": -0.5}, "explicit_h": 0, "no_implicit": true},
+            {"id": 18, "element": "C", "position": {"x": 5.8, "y": -0.5}, "explicit_h": 3, "no_implicit": true},
+            {"id": 19, "element": "C", "position": {"x": 5.0, "y": 0.5},  "explicit_h": 3, "no_implicit": true},
+            {"id": 20, "element": "C", "position": {"x": 5.0, "y": -1.5}, "explicit_h": 3, "no_implicit": true},
+            {"id": 21, "element": "C", "position": {"x": 2.0, "y": -1.5}, "explicit_h": 2, "no_implicit": true},
+            {"id": 22, "element": "C", "position": {"x": 3.0, "y": -1.5}, "explicit_h": 2, "no_implicit": true},
+            {"id": 23, "element": "*", "position": {"x": 2.5, "y": -1.5}, "centroid": [21, 22], "attachment": "multi_center", "no_implicit": true}
+        ],
+        "bonds": [
+            {"a": 1, "b": 3, "order": 1},
+            {"a": 2, "b": 3, "order": 1},
+            {"a": 4, "b": 5, "order": 1},
+            {"a": 5, "b": 6, "order": 2},
+            {"a": 6, "b": 7, "order": 1},
+            {"a": 7, "b": 8, "order": 2},
+            {"a": 8, "b": 4, "order": 1},
+            {"a": 4, "b": 9, "order": 1},
+            {"a": 5, "b": 10, "order": 1},
+            {"a": 6, "b": 11, "order": 1},
+            {"a": 7, "b": 12, "order": 1},
+            {"a": 8, "b": 13, "order": 1},
+            {"a": 1, "b": 14, "order": 1},
+            {"a": 15, "b": 2, "order": 5},
+            {"a": 15, "b": 16, "order": 3},
+            {"a": 16, "b": 17, "order": 1},
+            {"a": 17, "b": 18, "order": 1},
+            {"a": 17, "b": 19, "order": 1},
+            {"a": 17, "b": 20, "order": 1},
+            {"a": 21, "b": 22, "order": 2},
+            {"a": 23, "b": 2, "order": 5, "display": "dashed"}
+        ]
+    }"#;
+    let m = parse(drawing).unwrap();
+    let pred = m.predict("1H").unwrap();
+    let mut site_counts: Vec<usize> = pred.system.spins.iter().map(|s| s.count).collect();
+    site_counts.sort_unstable();
+    assert_eq!(site_counts, vec![1, 2, 2, 9, 15]);
+    assert_eq!(site_counts.iter().sum::<usize>(), 29);
+    // Bridging hydride site at id=3 starts in negative ppm hydride region
+    let h_idx = pred.spin_for_atom(3).expect("bridging hydride site");
+    assert!(pred.system.spins[h_idx].ppm < 0.0);
+    // Cp* 15H site maps all 5 methyl carbons to the same spin
+    let cp_idx = pred.spin_for_atom(9).expect("Cp* site");
+    assert_eq!(pred.system.spins[cp_idx].count, 15);
+    assert_eq!(pred.spin_for_atom(13), Some(cp_idx));
+    // tBu 9H site maps all 3 methyl carbons to the same spin
+    let tbu_idx = pred.spin_for_atom(18).expect("tBu site");
+    assert_eq!(pred.system.spins[tbu_idx].count, 9);
+    assert_eq!(pred.spin_for_atom(20), Some(tbu_idx));
+    // Coordinated η²-C2H4 uses broadened organometallic prior (< 4 ppm)
+    let eth_idx = pred.spin_for_atom(21).expect("ethylene site");
+    assert!(pred.system.spins[eth_idx].ppm < 3.5);
+}

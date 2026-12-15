@@ -19,4 +19,4 @@ opt-level = 3
 
 # ReShiki's text outlines use its SVG font-family extension.
 [patch.crates-io]
-usvg = { git = "https://github.com/Ameyanagi/ReShiki", rev = "590f0618d4bee968e4e95df8c7cc3dadf1500bff" }
+usvg = { git = "https://github.com/Ameyanagi/ReShiki", rev = "f68d9d0506f44b5b4a497b6a79d1221a3ea1cff9" }
