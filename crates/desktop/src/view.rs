@@ -377,6 +377,17 @@ impl Workspace {
                 ));
         } else {
             head = head.push(gap());
+            for (redo, icon, verb, msg) in [
+                (false, Icon::Undo, "Undo", Msg::Restore),
+                (true, Icon::Redo, "Redo", Msg::Redo),
+            ] {
+                if let Some(tip) = self.history_tip(redo) {
+                    head = head.push(hint(
+                        tool(icon, if size.width > 1210. { verb } else { "" }, msg, false),
+                        tip,
+                    ));
+                }
+            }
             if self.embedded {
                 head = head.push(tool(Icon::Edit, "Edit drawing", Msg::EditDrawing, false));
             }
@@ -1075,9 +1086,8 @@ impl Workspace {
                     ],
                 )
             }
-            Menu::Open => (
-                99.,
-                column![
+            Menu::Open => {
+                let mut items = column![
                     tool(
                         Icon::Folder,
                         "Open experiment folder…",
@@ -1091,9 +1101,37 @@ impl Workspace {
                         Msg::Pick(false),
                         false,
                     )
-                    .width(Fill)
-                ],
-            ),
+                    .width(Fill),
+                ];
+                let show_blank = current.is_some() || (self.molecule.is_some() && !self.embedded);
+                let show_demo = !self.demo && !self.embedded;
+                if show_blank || show_demo {
+                    items = items.push(hair());
+                }
+                if show_blank {
+                    items = items.push(
+                        tool(
+                            Icon::Remove,
+                            "New blank workspace",
+                            Msg::NewWorkspace,
+                            false,
+                        )
+                        .width(Fill),
+                    );
+                }
+                if show_demo {
+                    items = items.push(
+                        tool(
+                            Icon::Wave,
+                            "Explore example (BMRB 000944)",
+                            Msg::Demo,
+                            false,
+                        )
+                        .width(Fill),
+                    );
+                }
+                (99., items)
+            }
             Menu::Export => (
                 (size.width - 290.).max(0.),
                 column![

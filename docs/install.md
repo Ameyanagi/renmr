@@ -18,7 +18,7 @@ cd renmr
 cargo run --locked --release --bin renmr
 ```
 
-The app opens the example when no paths are supplied. To open an experiment directly, add a path after `--`.
+The app opens to a blank workspace when no paths are supplied (click **Explore the example** for the bundled ethyl acetoacetate study). To open an experiment directly, add a path after `--`.
 
 ```sh
 cargo run --locked --release --bin renmr -- fixtures/bmse000944/nmr/set01/1H

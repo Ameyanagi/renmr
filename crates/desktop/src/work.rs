@@ -2345,6 +2345,7 @@ pub enum Msg {
     Pick(bool),
     Picked(Result<Files>),
     Demo,
+    NewWorkspace,
     PickLevel(u8),
     ZeroFill(usize),
     RipplePage(usize),
@@ -3155,6 +3156,7 @@ pub(crate) fn baseline_name(method: BaselineMethod) -> &'static str {
 
 impl Workspace {
     pub fn boot() -> (Self, Task<Msg>) {
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut w = Self::default();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -3168,8 +3170,7 @@ impl Workspace {
                 return (w, task);
             }
         }
-        let task = w.update(Msg::Demo);
-        (w, task)
+        (w, Task::none())
     }
     pub fn subscription(&self) -> Subscription<Msg> {
         let keys =
@@ -3562,7 +3563,7 @@ impl Workspace {
     pub(crate) fn apply_study(&mut self, study: crate::project::RestoredStudy) {
         let count = study.docs.len();
         self.cancel();
-        if !self.demo && !self.docs.is_empty() {
+        if (!self.demo && !self.docs.is_empty()) || !self.snapshots.is_empty() {
             self.checkpoint("open study");
         } else {
             self.snapshots.clear();
@@ -4380,18 +4381,26 @@ impl Workspace {
                 }
                 if let Key::Character(ref k) = key
                     && mods.command()
-                    && k.eq_ignore_ascii_case("o")
                 {
-                    return self.update(Msg::Pick(mods.shift()));
+                    if k.eq_ignore_ascii_case("o") {
+                        return self.update(Msg::Pick(mods.shift()));
+                    }
+                    if k.eq_ignore_ascii_case("z") {
+                        return self.update(if mods.shift() {
+                            Msg::Redo
+                        } else {
+                            Msg::Restore
+                        });
+                    }
+                    if mods.control() && k.eq_ignore_ascii_case("y") {
+                        return self.update(Msg::Redo);
+                    }
                 }
                 if self.docs.is_empty() {
                     return Task::none();
                 }
                 let action = match key.as_ref() {
                     Key::Character(k) if mods.command() => match k.to_ascii_lowercase().as_str() {
-                        "z" if mods.shift() => Msg::Redo,
-                        "z" => Msg::Restore,
-                        "y" if mods.control() => Msg::Redo,
                         #[cfg(not(target_arch = "wasm32"))]
                         "v" => {
                             if self.tab == Tab::Si && !self.closed {
@@ -5068,11 +5077,59 @@ impl Workspace {
                 return self.run("Opening spectra", move |_| prepare(files));
             }
             Msg::Picked(Ok(_)) => {}
-            Msg::Demo if !self.docs.is_empty() || self.molecule.is_some() => {}
+            Msg::NewWorkspace => {
+                if self.docs.is_empty() && (self.molecule.is_none() || self.embedded) {
+                    return Task::none();
+                }
+                self.cancel();
+                if !self.docs.is_empty() {
+                    self.checkpoint("new blank workspace");
+                }
+                self.docs.clear();
+                self.active = 0;
+                self.demo = false;
+                self.overlays.clear();
+                self.stack_order.clear();
+                self.stack = StackSettings::default();
+                self.selected = None;
+                self.indirect_selected = None;
+                self.selected_volume_2d = None;
+                self.hover = None;
+                self.hover_atom = None;
+                self.atom = None;
+                self.assign_mode = false;
+                self.j_draft = None;
+                self.phase_preview = None;
+                self.results = None;
+                self.errors.clear();
+                self.compare = false;
+                self.choices.clear();
+                self.formula.clear();
+                self.component = None;
+                self.background = false;
+                self.si_check_input.clear();
+                self.si_checked = false;
+                self.tab = Tab::Structure;
+                self.sheet = Sheet::Signals;
+                self.set_structure(String::new());
+                self.cache.clear();
+                self.status.clear();
+            }
+            Msg::Demo if self.demo && !self.docs.is_empty() => {}
+            Msg::Demo if self.embedded && self.molecule.is_some() => {}
             Msg::Demo => match example_set() {
                 Ok(docs) => {
+                    self.cancel();
+                    self.checkpoint("open example");
                     self.docs = docs;
                     self.demo = true;
+                    self.overlays.clear();
+                    self.stack_order.clear();
+                    self.stack = StackSettings::default();
+                    self.phase_preview = None;
+                    self.si_check_input.clear();
+                    self.si_checked = false;
+                    self.closed = false;
                     self.select(0);
                     self.tab = Tab::Structure;
                     self.set_structure(
@@ -5081,6 +5138,7 @@ impl Workspace {
                     self.status = "Example data  /  BMRB 000944".into();
                     self.results = None;
                     self.errors.clear();
+                    self.cache.clear();
                 }
                 Err(e) => self.status = e,
             },
@@ -6563,6 +6621,14 @@ impl Workspace {
                         self.apply_study(*study);
                     }
                     Ok(Work::Load(docs, errors)) => {
+                        let keep_history =
+                            (self.demo || self.docs.is_empty()) && !self.snapshots.is_empty();
+                        if keep_history {
+                            self.checkpoint("open spectra");
+                        } else {
+                            self.snapshots.clear();
+                            self.redos.clear();
+                        }
                         if self.demo {
                             self.docs.clear();
                             self.demo = false;
@@ -6572,8 +6638,6 @@ impl Workspace {
                                 self.set_structure(String::new())
                             }
                         }
-                        self.snapshots.clear();
-                        self.redos.clear();
                         let index = self.docs.len();
                         self.docs.extend(docs);
                         self.stack_order.clear();
@@ -9886,5 +9950,101 @@ M  END\n";
             (mass - expected).abs() < 0.05,
             "mass={mass} expected={expected}"
         );
+    }
+
+    #[test]
+    fn boot_starts_blank_and_new_workspace_supports_undo_redo_and_demo() {
+        let w = Workspace::default();
+        assert!(w.docs.is_empty());
+        assert!(w.molecule.is_none());
+        assert!(!w.demo);
+
+        // Explore example loads the bundled ethyl acetoacetate dataset cleanly from blank.
+        let mut w = w;
+        let _ = w.update(Msg::Demo);
+        assert!(w.demo);
+        assert!(w.docs.len() >= 3);
+        assert!(w.molecule.is_some());
+
+        // Switching to a blank workspace clears spectra & structure and checkpoints Undo.
+        let _ = w.update(Msg::NewWorkspace);
+        assert!(w.docs.is_empty());
+        assert!(w.molecule.is_none());
+        assert!(!w.demo);
+        assert!(w.can_restore());
+        assert!(w.history_tip(false).is_some());
+
+        // Undo from the blank workspace restores the previous study & structure cleanly.
+        let _ = w.update(Msg::Restore);
+        assert!(w.demo);
+        assert!(w.docs.len() >= 3);
+        assert!(w.molecule.is_some());
+        assert!(w.history_tip(true).is_some());
+
+        // Redo returns cleanly to the blank workspace without panicking on empty docs.
+        let _ = w.update(Msg::Redo);
+        assert!(w.docs.is_empty());
+        assert!(w.molecule.is_none());
+        assert!(!w.demo);
+        assert!(w.history_tip(false).is_some());
+
+        // Opening the example over non-demo work checkpoints Undo too.
+        let _ = w.update(Msg::Restore);
+        w.demo = false;
+        w.si_check_input = "stale SI text".into();
+        w.si_checked = true;
+        w.stack.mode = StackMode::Staggered;
+        w.closed = true;
+        w.replace_structure("CCO".into());
+        let _ = w.update(Msg::Demo);
+        assert!(w.demo);
+        assert!(!w.closed);
+        assert!(w.si_check_input.is_empty() && !w.si_checked);
+        assert_eq!(w.stack, StackSettings::default());
+        assert_ne!(w.source, "CCO");
+        let _ = w.update(Msg::Restore);
+        assert!(!w.demo);
+        assert_eq!(w.source, "CCO");
+
+        // Blocker 1 & Important 3: analysis -> New blank -> Explore example preserves the blank step
+        // and the prior analysis across two Undos.
+        let _ = w.update(Msg::NewWorkspace);
+        assert!(w.docs.is_empty() && w.status.is_empty());
+        let _ = w.update(Msg::Demo);
+        assert_eq!(w.undo_name(), Some("open example"));
+        let _ = w.update(Msg::Restore);
+        assert!(
+            w.docs.is_empty(),
+            "first Undo must land on the blank workspace"
+        );
+        assert_eq!(w.undo_name(), Some("new blank workspace"));
+        let _ = w.update(Msg::Restore);
+        assert_eq!(
+            w.source, "CCO",
+            "second Undo must recover the prior analysis"
+        );
+
+        // Blocker 1 flow A: analysis -> New blank -> Work::Load preserves Undo back to prior analysis.
+        let loaded_doc = w.docs[0].clone();
+        let _ = w.update(Msg::NewWorkspace);
+        let job = w.job;
+        let _ = w.update(Msg::Finished(job, Ok(Work::Load(vec![loaded_doc], vec![]))));
+        assert_eq!(w.docs.len(), 1);
+        assert_eq!(w.undo_name(), Some("open spectra"));
+        let _ = w.update(Msg::Restore);
+        assert!(w.docs.is_empty());
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.source, "CCO");
+
+        // Blocker 1 flow B: analysis -> Explore example -> apply_study preserves Undo back to analysis.
+        let (_, study_bytes) = crate::project::save(&w).expect("save study");
+        let study = crate::project::load(&study_bytes).expect("load study");
+        let _ = w.update(Msg::Demo);
+        w.apply_study(study);
+        assert_eq!(w.undo_name(), Some("open study"));
+        let _ = w.update(Msg::Restore);
+        assert!(w.demo);
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.source, "CCO");
     }
 }
