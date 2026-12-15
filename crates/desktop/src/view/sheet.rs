@@ -112,6 +112,12 @@ impl Workspace {
         };
         if !one {
             tab(Signals, "Cross-peaks");
+            let vol_label = if d.volumes_2d.is_empty() {
+                "Volumes".to_owned()
+            } else {
+                format!("Volumes ({})", d.volumes_2d.len())
+            };
+            tab(Integrals, &vol_label);
         }
         if one {
             if proton {
@@ -157,7 +163,32 @@ impl Workspace {
             }
         }
         tabs = tabs.push(gap());
-        if !one {
+        if !one && self.sheet == Integrals {
+            if !d.raw.processed && !d.settings.signed_2d && w > 780. {
+                tabs = tabs.push(hint(
+                    txt("Magnitude · non-quantitative", 12., WARN).font(MED),
+                    "Magnitude 2D spectra discard phase and bias volumes. Enable Signed 2D in Process when quadrature pairs are available.",
+                ));
+            } else if !d.volumes_2d.is_empty() && d.volume_reference.is_none() && w > 880. {
+                tabs = tabs.push(sub("Auto-scaled to largest box"));
+            }
+            tabs = tabs.push(hint(
+                ghost("Auto-box picks", Msg::AutoVolumes2D),
+                "Place tight non-overlapping integration boxes around primary picked cross-peaks",
+            ));
+            for u in [1_usize, 2, 3] {
+                let active = d.volume_units == u;
+                tabs = tabs.push(
+                    button(txt(format!("{u}×"), 12., if active { BLUE } else { MUTED }).font(MED))
+                        .padding([3, 6])
+                        .style(flat(active))
+                        .on_press(Msg::VolumeUnits2D(u)),
+                );
+            }
+            if !d.volumes_2d.is_empty() {
+                tabs = tabs.push(ghost("Clear", Msg::ClearVolumes2D));
+            }
+        } else if !one {
             tabs = tabs
                 .push(sub(format!(
                     "{}{} picked at ≥ {}%",
@@ -436,7 +467,108 @@ impl Workspace {
                         .into(),
                 );
             };
-        if !one {
+        if !one && self.sheet == Integrals {
+            head = vec![
+                "Box",
+                "F2 range (ppm)",
+                "F1 range (ppm)",
+                "Volume",
+                "Relative",
+            ];
+            let scale = d.volume_scale();
+            if d.volumes_2d.is_empty() {
+                rows.push(
+                    container(sub(
+                        "Drag a box on the 2D plane (Volume tool · I) or click Auto-box picks to integrate cross-peak volumes.",
+                    ))
+                    .padding([12, 10])
+                    .width(Fill)
+                    .into(),
+                );
+            }
+            for (index, b) in d.volumes_2d.iter().enumerate() {
+                let (cx, cy) = b.center();
+                let active = self.selected_volume_2d == Some(index);
+                let manual_lbl = d.format_manual_atoms(cx, Some(cy), self.molecule.as_ref());
+                let box_name = if let Some(m) = manual_lbl {
+                    format!("#{} · {m}", index + 1)
+                } else if let Some(id) = self.linked_site(d, cx, Some(cy)) {
+                    format!("#{} · {}", index + 1, self.site_name(id))
+                } else {
+                    format!("Box #{}", index + 1)
+                };
+                let rel_cell: El<'_> = match scale {
+                    Some(sc) => {
+                        let txt_v = crate::work::area_number(b.volume * sc, 2);
+                        if b.caution() {
+                            let tip = match (b.mixed_sign, b.border_sensitive) {
+                                (true, true) => {
+                                    "Mixed positive/negative signals and perimeter intensity shift (>15%) inside box. Resize or split the box."
+                                }
+                                (true, false) => {
+                                    "Mixed positive and negative signals inside box partially cancel. Resize or split the box."
+                                }
+                                _ => {
+                                    "Perimeter intensity shifts this volume by >15% or flips its sign. Resize or re-draw the box."
+                                }
+                            };
+                            hint(
+                                num(format!("≈{txt_v}"))
+                                    .width(Fill)
+                                    .align_x(Right)
+                                    .color(WARN),
+                                tip,
+                            )
+                        } else {
+                            num(txt_v)
+                                .width(Fill)
+                                .align_x(Right)
+                                .color(if b.volume < 0. { RED } else { TEAL })
+                                .into()
+                        }
+                    }
+                    None => cell("—"),
+                };
+                let content = row![
+                    label(&box_name),
+                    cell(format!("{:.3}–{:.3}", b.x_ppm[0], b.x_ppm[1])),
+                    cell(format!("{:.2}–{:.2}", b.y_ppm[0], b.y_ppm[1])),
+                    cell(format!("{:.2e}", b.volume)),
+                    rel_cell,
+                ]
+                .spacing(14);
+                let body = button(content)
+                    .height(30)
+                    .padding([7, 10])
+                    .width(Fill)
+                    .style(flat(active))
+                    .on_press(Msg::SelectVolume2D(index));
+                rows.push(
+                    row![
+                        body,
+                        hint(
+                            tool(
+                                Icon::Target,
+                                "",
+                                Msg::VolumeReference2D(index),
+                                d.volume_reference == Some(index),
+                            ),
+                            "Use this box as the 2D volume reference",
+                        ),
+                        hint(
+                            tool(Icon::Focus, "", Msg::FocusPair(cx, cy), false),
+                            "Zoom to volume box",
+                        ),
+                        hint(
+                            tool(Icon::Remove, "", Msg::RemoveVolume2D(index), false),
+                            "Remove this 2D volume box",
+                        ),
+                    ]
+                    .align_y(Center)
+                    .into(),
+                );
+            }
+        } else if !one {
             let signed = d.raw.processed || d.settings.signed_2d;
             head = vec!["Observation", "F2 (ppm)", "F1 (ppm)", "Height (%)"];
             if signed {

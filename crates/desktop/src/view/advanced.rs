@@ -1506,6 +1506,13 @@ impl Workspace {
                             BLUE,
                         ));
                     }
+                } else if !d.volumes_2d.is_empty() {
+                    body = body.push(check(
+                        "2D volume boxes & values",
+                        fo.show_integrals,
+                        Msg::ToggleFigureIntegrals,
+                        TEAL,
+                    ));
                 }
                 if self.molecule.is_some() {
                     body = body.push(check(
@@ -1558,7 +1565,7 @@ impl Workspace {
                             "[  ]  or Alt+scroll"
                         },
                     ),
-                    ("Integrate a 1D region", "I · drag"),
+                    ("Integrate a 1D region or 2D volume", "I · drag"),
                     ("Full range", "F or double-click"),
                     ("Previous view", ","),
                     ("Previous / next row", "↑  ↓"),

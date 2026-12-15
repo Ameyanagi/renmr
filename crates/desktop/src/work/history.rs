@@ -14,6 +14,7 @@ pub(super) struct Snapshot {
     process: bool,
     tool: Tool,
     selected: Option<f64>,
+    selected_volume_2d: Option<usize>,
     source: String,
     active: usize,
     documents: Vec<Document>,
@@ -99,6 +100,7 @@ impl Workspace {
             process: self.tab == Tab::Process,
             tool: self.tool,
             selected: self.selected,
+            selected_volume_2d: self.selected_volume_2d,
             source: self.source.clone(),
             active: self.active,
             documents: self.docs.clone(),
@@ -137,6 +139,7 @@ impl Workspace {
         self.tool = s.tool;
         self.selected = s.selected;
         self.indirect_selected = s.indirect_selected;
+        self.selected_volume_2d = s.selected_volume_2d;
         self.j_draft = None;
         self.assign_mode = false;
         self.atom = s.atom;

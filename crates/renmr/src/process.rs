@@ -103,8 +103,8 @@ mod ringing;
 pub use carbon_reference::{CarbonReference, CarbonReferenceTier, carbon_reference};
 mod proton_reference;
 pub use integral::{
-    IntegralDiagnostics, IntegralReview, integral_diagnostics, integral_review, integrate,
-    signal_at_cut,
+    IntegralDiagnostics, IntegralReview, Volume2D, integral_diagnostics, integral_review,
+    integrate, integrate_2d, signal_at_cut,
 };
 pub use proton_reference::{ProtonReference, proton_reference};
 pub use ringing::{RingingCheck, RingingStatus, check_ringing, review_ringing};

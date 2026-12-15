@@ -11,7 +11,7 @@ use crate::{
     work::{Document, Workspace},
 };
 use iced::{Point, Rectangle, Size};
-use renmr::{Axis, process, spin::Multiplet, structure::Molecule};
+use renmr::{Axis, Dataset, process, spin::Multiplet, structure::Molecule};
 use reshiki_model::{
     document::Point as World,
     graphics::PathCommand as ReShikiCmd,
@@ -398,6 +398,8 @@ pub struct FigureScene {
 pub struct FigureInput<'a> {
     pub doc: &'a Document,
     pub molecule: Option<&'a Molecule>,
+    pub f2_trace: Option<&'a Dataset>,
+    pub f1_trace: Option<&'a Dataset>,
     pub assignments_1d: Vec<(f64, String, bool)>,
     pub manual_cross_2d: Vec<(f64, f64, String)>,
 }
@@ -468,9 +470,19 @@ impl<'a> FigureInput<'a> {
                 || doc.analysis.is_some()
                 || !doc.manual_assignments.is_empty()
         });
+        let (f2_trace, f1_trace) = if s.axes.len() == 2 {
+            (
+                ws.resolved_2d_trace(doc, 0).map(|(_, ds)| ds.as_ref()),
+                ws.resolved_2d_trace(doc, 1).map(|(_, ds)| ds.as_ref()),
+            )
+        } else {
+            (None, None)
+        };
         Some(Self {
             doc,
             molecule: linked_molecule,
+            f2_trace,
+            f1_trace,
             assignments_1d,
             manual_cross_2d,
         })
@@ -2096,44 +2108,108 @@ fn build_2d(
             }
         }
         let amp = direct.iter().copied().fold(0.0_f64, f64::max);
-        if amp > 0.0 {
-            let mut proj_items = Vec::new();
-            let f2_pts: Vec<(f32, f32)> = ix
-                .clone()
-                .zip(&direct)
-                .map(|(i, &v)| {
-                    (
-                        x.pixel(i as f64).clamp(area.x, right),
-                        area.y - 3.0 - (top_proj_h - 6.0) * (v / amp) as f32,
-                    )
+        let mut proj_items = Vec::new();
+        let build_ext_pts =
+            |ext: &Dataset, scale: AxisScale<'_>, horizontal: bool| -> Option<Vec<(f32, f32)>> {
+                let p_a = scale.ppm(scale.origin);
+                let p_b = scale.ppm(scale.origin + scale.length);
+                let (first, last, lo_v, hi_v) = crate::plot::external_trace_bounds(ext, p_a, p_b)?;
+                let ext_axis = &ext.axes[0];
+                let span = hi_v - lo_v;
+                let band = if horizontal {
+                    top_proj_h - 6.0
+                } else {
+                    right_proj_w - 6.0
+                };
+                let bins = (scale.length.abs() * 2.0).max(24.0) as usize;
+                let step = ((last - first) / bins).max(1);
+                let map_pt = |i: usize| {
+                    let t = scale.at_ppm(ext_axis.ppm(i));
+                    let off = (band * ((ext.data[i].re - lo_v) / span) as f32).clamp(0.0, band);
+                    if horizontal {
+                        (t.clamp(area.x, right), area.y - 3.0 - off)
+                    } else {
+                        (right + 3.0 + off, t.clamp(area.y, bottom))
+                    }
+                };
+                let mut pts = Vec::with_capacity(((last - first) / step) * 2 + 4);
+                pts.push(map_pt(first));
+                for i in (first + 1..last).step_by(step) {
+                    let (mut min_i, mut max_i) = (i, i);
+                    let mut min_v = ext.data[i].re;
+                    let mut max_v = min_v;
+                    for j in i + 1..(i + step).min(last) {
+                        let v = ext.data[j].re;
+                        if v < min_v {
+                            min_v = v;
+                            min_i = j;
+                        }
+                        if v > max_v {
+                            max_v = v;
+                            max_i = j;
+                        }
+                    }
+                    pts.push(map_pt(min_i.min(max_i)));
+                    if min_i != max_i {
+                        pts.push(map_pt(min_i.max(max_i)));
+                    }
+                }
+                pts.push(map_pt(last));
+                Some(pts)
+            };
+        let f2_pts = input
+            .f2_trace
+            .and_then(|ext| build_ext_pts(ext, x, true))
+            .or_else(|| {
+                (amp > 0.0).then(|| {
+                    ix.clone()
+                        .zip(&direct)
+                        .map(|(i, &v)| {
+                            (
+                                x.pixel(i as f64).clamp(area.x, right),
+                                area.y - 3.0 - (top_proj_h - 6.0) * (v / amp) as f32,
+                            )
+                        })
+                        .collect()
                 })
-                .collect();
+            });
+        if let Some(pts) = f2_pts {
             proj_items.push(Item::Polyline {
-                points: f2_pts,
+                points: pts,
                 closed: false,
                 fill: None,
                 stroke: Some(Rgb::INK),
                 stroke_width: 0.6,
                 dash: None,
             });
-            let f1_pts: Vec<(f32, f32)> = iy
-                .clone()
-                .zip(&indirect)
-                .map(|(j, &v)| {
-                    (
-                        right + 3.0 + (right_proj_w - 6.0) * (v / amp) as f32,
-                        y.pixel(j as f64).clamp(area.y, bottom),
-                    )
+        }
+        let f1_pts = input
+            .f1_trace
+            .and_then(|ext| build_ext_pts(ext, y, false))
+            .or_else(|| {
+                (amp > 0.0).then(|| {
+                    iy.clone()
+                        .zip(&indirect)
+                        .map(|(j, &v)| {
+                            (
+                                right + 3.0 + (right_proj_w - 6.0) * (v / amp) as f32,
+                                y.pixel(j as f64).clamp(area.y, bottom),
+                            )
+                        })
+                        .collect()
                 })
-                .collect();
+            });
+        if let Some(pts) = f1_pts {
             proj_items.push(Item::Polyline {
-                points: f1_pts,
+                points: pts,
                 closed: false,
                 fill: None,
                 stroke: Some(Rgb::INK),
                 stroke_width: 0.6,
                 dash: None,
             });
+        }
+        if !proj_items.is_empty() {
             out.push(Item::Group {
                 id: "projections",
                 items: proj_items,
@@ -2271,13 +2347,117 @@ fn build_2d(
         });
     }
 
+    // 2D volume integration boxes (when present and integrals enabled).
+    // Boxes stay unfilled so underlying contours remain fully visible in SVG/PDF/PNG.
+    let mut vol_label_boxes: Vec<Rectangle> = Vec::new();
+    if opts.show_integrals && !doc.volumes_2d.is_empty() {
+        let mut vol_items = Vec::new();
+        let vol_scale = doc.volume_scale();
+        let vol_font = (tick_font * 0.85).clamp(4.8, 6.0);
+        for box2d in &doc.volumes_2d {
+            let x0 = x.at_ppm(box2d.x_ppm[0].max(box2d.x_ppm[1]));
+            let x1 = x.at_ppm(box2d.x_ppm[0].min(box2d.x_ppm[1]));
+            let ya = y.at_ppm(box2d.y_ppm[0].max(box2d.y_ppm[1]));
+            let yb = y.at_ppm(box2d.y_ppm[0].min(box2d.y_ppm[1]));
+            let l = x0.min(x1).max(area.x);
+            let r = x0.max(x1).min(right);
+            let t = ya.min(yb).max(area.y);
+            let b = ya.max(yb).min(bottom);
+            if r <= l + 0.5 || b <= t + 0.5 {
+                continue;
+            }
+            let caution = box2d.caution();
+            let color = if caution {
+                Rgb::WARN
+            } else if box2d.volume < 0.0 {
+                Rgb::CORAL
+            } else {
+                Rgb::INTEGRAL
+            };
+            vol_items.push(Item::Rect {
+                x: l,
+                y: t,
+                w: r - l,
+                h: b - t,
+                rx: 0.5,
+                fill: None,
+                stroke: Some(color),
+                stroke_width: 0.65,
+            });
+            let txt = match vol_scale {
+                Some(sc) => {
+                    let s = crate::work::area_number(box2d.volume * sc, 2);
+                    if caution { format!("≈{s}") } else { s }
+                }
+                None => {
+                    if caution {
+                        format!("≈{:.2e}", box2d.volume)
+                    } else {
+                        format!("{:.2e}", box2d.volume)
+                    }
+                }
+            };
+            let tw = measure_text(&txt, vol_font) + 2.5;
+            let th = vol_font + 2.0;
+            if tw + 2.0 <= area.width && th + 2.0 <= area.height {
+                let min_cx = area.x + tw * 0.5 + 1.0;
+                let max_cx = (right - tw * 0.5 - 1.0).max(min_cx);
+                let min_cy = area.y + th * 0.5 + 1.0;
+                let max_cy = (bottom - th * 0.5 - 1.0).max(min_cy);
+                let candidates = [
+                    (r + tw * 0.5 + 1.5, t + th * 0.5),
+                    (l - tw * 0.5 - 1.5, t + th * 0.5),
+                    ((l + r) * 0.5, t - th * 0.5 - 1.5),
+                    ((l + r) * 0.5, b + th * 0.5 + 1.5),
+                    (r + tw * 0.5 + 1.5, b - th * 0.5),
+                    (l - tw * 0.5 - 1.5, b - th * 0.5),
+                ];
+                let mut placed = None;
+                for (cand_x, cand_y) in candidates {
+                    let cx = cand_x.clamp(min_cx, max_cx);
+                    let cy = cand_y.clamp(min_cy, max_cy);
+                    let rect =
+                        Rectangle::new(Point::new(cx - tw * 0.5, cy - th * 0.5), Size::new(tw, th));
+                    if !vol_label_boxes.iter().any(|o| o.intersects(&rect)) {
+                        placed = Some((cx, cy, rect));
+                        break;
+                    }
+                }
+                if let Some((cx, cy, rect)) = placed {
+                    vol_label_boxes.push(rect);
+                    vol_items.push(Item::Text {
+                        x: cx,
+                        y: cy + vol_font * 0.34,
+                        text: txt,
+                        size: vol_font,
+                        color,
+                        align: Align::Middle,
+                        bold: false,
+                    });
+                }
+            }
+        }
+        if !vol_items.is_empty() {
+            out.push(Item::Group {
+                id: "volumes-2d",
+                items: vec![Item::ClipRect {
+                    x: area.x,
+                    y: area.y,
+                    w: area.width,
+                    h: area.height,
+                    items: vol_items,
+                }],
+            });
+        }
+    }
+
     // Cross-peak labels (manual assignments + top picks, collision-free)
     if opts.show_labels && (!doc.cross.is_empty() || !input.manual_cross_2d.is_empty()) {
         let mut ann = Vec::new();
         let x_tol = (data.axes[0].step_ppm() * 2.0).max(1e-4);
         let y_tol = (data.axes[1].step_ppm() * 2.0).max(1e-3);
         let lbl_font = (tick_font * 0.9).clamp(5.2, 6.6);
-        let mut placed_boxes: Vec<Rectangle> = Vec::new();
+        let mut placed_boxes: Vec<Rectangle> = vol_label_boxes;
 
         // Build prioritized cross-peak list: manual first (including standalone pins),
         // then strongest picked cross-peaks (up to 10).
@@ -3569,7 +3749,7 @@ pub fn export_bytes(scene: &FigureScene, opts: &FigureOptions) -> Result<Vec<u8>
 mod tests {
     use super::*;
     use crate::work::Workspace;
-    use renmr::{C, Dataset};
+    use renmr::C;
 
     fn demo_workspace() -> Workspace {
         let mut ws = Workspace::default();
@@ -3729,6 +3909,8 @@ mod tests {
         let input = FigureInput {
             doc: &doc,
             molecule: ws.molecule.as_ref(),
+            f2_trace: None,
+            f1_trace: None,
             assignments_1d: Vec::new(),
             manual_cross_2d: vec![(
                 doc.spectrum.axes[0].ppm(20),
@@ -3806,6 +3988,8 @@ mod tests {
         let input = FigureInput {
             doc: &doc,
             molecule: ws.molecule.as_ref(),
+            f2_trace: None,
+            f1_trace: None,
             assignments_1d: Vec::new(),
             manual_cross_2d: vec![
                 (
@@ -3882,6 +4066,8 @@ mod tests {
         let input = FigureInput {
             doc: &doc,
             molecule: None,
+            f2_trace: None,
+            f1_trace: None,
             assignments_1d: Vec::new(),
             manual_cross_2d: Vec::new(),
         };
@@ -3904,6 +4090,8 @@ mod tests {
         let input_na = FigureInput {
             doc: input_base.doc,
             molecule: Some(&na),
+            f2_trace: None,
+            f1_trace: None,
             assignments_1d: Vec::new(),
             manual_cross_2d: Vec::new(),
         };
@@ -3918,6 +4106,8 @@ mod tests {
         let input_cp = FigureInput {
             doc: input_base.doc,
             molecule: Some(&cp),
+            f2_trace: None,
+            f1_trace: None,
             assignments_1d: Vec::new(),
             manual_cross_2d: Vec::new(),
         };
@@ -3944,5 +4134,42 @@ mod tests {
                 "expected {validated} near {mm}"
             );
         }
+    }
+
+    #[test]
+    fn volume_boxes_2d_leave_contours_unfilled_and_keep_labels_disjoint() {
+        let mut ws = demo_workspace();
+        let _ = ws.update(crate::work::Msg::Switch(2));
+        let _ = ws.update(crate::work::Msg::AutoVolumes2D);
+        assert!(!ws.docs[2].volumes_2d.is_empty());
+        let input = FigureInput::from_workspace(&ws).unwrap();
+        let scene = build_scene(&input, &FigureOptions::default());
+        let svg = render_svg(&scene, false);
+        let contours_pos = svg.find("id=\"contours-2d\"").expect("contours-2d group");
+        let vol_start = svg.find("id=\"volumes-2d\"").expect("volumes-2d group");
+        assert!(vol_start > contours_pos);
+        let vol_end = svg[vol_start..].find("</g>").expect("end of volumes-2d") + vol_start;
+        let vol_block = &svg[vol_start..vol_end];
+        // Strip <clipPath>...</clipPath> definitions and check every drawn volume box <rect> has fill="none".
+        let mut drawn_rects = 0_usize;
+        let mut cursor = vol_block;
+        while let Some(pos) = cursor.find("<rect ") {
+            let before = &cursor[..pos];
+            let inside_clip = before
+                .rfind("<clipPath")
+                .is_some_and(|c| before.rfind("</clipPath>").is_none_or(|e| e < c));
+            let rest = &cursor[pos + 6..];
+            let tag = rest.split('>').next().unwrap_or("");
+            if !inside_clip {
+                drawn_rects += 1;
+                assert!(
+                    tag.contains("fill=\"none\""),
+                    "2D volume rect must stay unfilled to avoid occluding contours: <rect {tag}>"
+                );
+            }
+            cursor = rest;
+        }
+        assert!(drawn_rects >= 4, "expected drawn 2D volume box rects");
+        assert!(render_pdf(&scene).starts_with(b"%PDF-1.4\n"));
     }
 }
