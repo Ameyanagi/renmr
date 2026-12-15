@@ -88,7 +88,7 @@ pub fn workspace_report(w: &Workspace) -> (String, Vec<u8>) {
     (filename(d, "report.txt"), report.into_bytes())
 }
 
-fn filename(d: &Document, suffix: &str) -> String {
+pub(crate) fn filename(d: &Document, suffix: &str) -> String {
     let stem: String = d
         .name
         .trim_end_matches(['/', '\\'])
@@ -317,7 +317,7 @@ fn linked_experiments(out: &mut String, w: &Workspace) {
         .docs
         .iter()
         .enumerate()
-        .filter(|(i, d)| w.demo || d.include || *i == w.active)
+        .filter(|(i, d)| w.is_linked(d) || *i == w.active)
         .collect::<Vec<_>>();
     if docs.len() < 2 || !docs.iter().any(|(_, d)| d.hsqc()) {
         return;
@@ -326,8 +326,7 @@ fn linked_experiments(out: &mut String, w: &Workspace) {
     // unavailable. Resolve links from the HSQC side with that same selection.
     // Document clones share the acquisition, spectrum and fit through Arc.
     let mut selection;
-    let links = if !w.demo && !w.docs[w.active].include && w.docs[w.active].spectrum.axes.len() == 1
-    {
+    let links = if !w.is_linked(&w.docs[w.active]) && w.docs[w.active].spectrum.axes.len() == 1 {
         selection = Workspace::default();
         selection.docs.clone_from(&w.docs);
         selection.docs[w.active].include = true;
@@ -1836,6 +1835,7 @@ mod tests {
             view: Default::default(),
             analysis: None,
             include: false,
+            linked: false,
         };
         let (name, bytes) = encode(&d, false, "", None);
         assert_eq!(name, "HSQC-spectrum.csv");

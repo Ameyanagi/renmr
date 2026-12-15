@@ -803,7 +803,11 @@ impl Workspace {
                     INK
                 )
                 .font(MED),
-                txt("Drop an experiment folder, file or ZIP here.", 15., MUTED),
+                txt(
+                    "Drop an experiment folder, file, ZIP or .renmr study here.",
+                    15.,
+                    MUTED,
+                ),
                 row![
                     primary("Open folder", Msg::Pick(true)).width(135),
                     ghost("Open files…", Msg::Pick(false))
@@ -875,14 +879,21 @@ impl Workspace {
                         false
                     )
                     .width(Fill),
-                    tool(Icon::Spectra, "Open files or ZIP…", Msg::Pick(false), false).width(Fill)
+                    tool(
+                        Icon::Spectra,
+                        "Open files, ZIP or .renmr…",
+                        Msg::Pick(false),
+                        false,
+                    )
+                    .width(Fill)
                 ],
             ),
             Menu::Export => (
                 (size.width - 270.).max(0.),
                 column![
                     tool(Icon::Upload, "Spectrum CSV…", Msg::Export(false), false).width(Fill),
-                    tool(Icon::Upload, "Analysis report…", Msg::Export(true), false).width(Fill)
+                    tool(Icon::Upload, "Analysis report…", Msg::Export(true), false).width(Fill),
+                    tool(Icon::Upload, "Save study (.renmr)…", Msg::SaveStudy, false).width(Fill)
                 ],
             ),
         };
@@ -1026,7 +1037,7 @@ impl Workspace {
                             if tms {
                                 "Assumed TMS"
                             } else if let Some(m) = proposal {
-                                match m.standard {
+                                match m.standard.as_ref() {
                                     "DSS candidate" => "Check DSS",
                                     "TMS candidate" => "Check TMS",
                                     "CDCl₃" => "Check CDCl₃",

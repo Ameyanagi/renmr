@@ -748,7 +748,7 @@ impl Workspace {
                             format!("{:+.5} ppm", m.target - m.observed),
                         ))
                         .push(sub(&m.evidence))
-                        .push(warning(m.reason));
+                        .push(warning(&m.reason));
                     if !applied {
                         let staged = self.selected == Some(m.observed)
                             && self.reference.parse().ok() == Some(m.target);

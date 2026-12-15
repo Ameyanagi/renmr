@@ -17,7 +17,8 @@ fn canonical_nucleus(label: &str) -> &str {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Axis {
     /// Canonical isotope label such as `1H` or `13C`, or the unrecognized input.
     pub nucleus: String,
@@ -30,7 +31,7 @@ pub struct Axis {
     /// Conjugate before forward FFT to get descending ppm.
     pub conjugate: bool,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Mode {
     #[default]
     Direct,
@@ -65,6 +66,7 @@ pub mod extra;
 pub mod jcamp;
 pub mod jeol;
 pub mod process;
+pub mod project;
 pub mod reference;
 pub mod shiftdb;
 pub mod spin;

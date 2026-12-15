@@ -116,6 +116,9 @@ impl Picks {
     pub fn kept(&self, p: Peak) -> bool {
         self.edits.get(&p.index).is_some_and(Option::is_some)
     }
+    pub(crate) fn raw_edits(&self) -> &BTreeMap<usize, Option<Peak>> {
+        &self.edits
+    }
     pub fn edited(&self) -> bool {
         !self.edits.is_empty()
     }
@@ -368,6 +371,132 @@ impl Document {
             .filter(|ppm| (lo..=hi).contains(ppm));
         let first = values.next()?;
         values.next().is_none().then_some(first)
+    }
+}
+
+pub(crate) struct SavedMeasurements {
+    pub edits: BTreeMap<usize, Option<Peak>>,
+    pub custom_ranges: bool,
+    pub adjusted_signals: bool,
+    pub adjusted_groups: Vec<(f64, f64, f64, f64)>,
+    pub regions: Vec<(f64, f64, f64)>,
+    pub area_units: usize,
+    pub area_basis: AreaBasis,
+    pub area_reference: Option<f64>,
+    pub integral_units: Option<usize>,
+    pub integral_basis: AreaBasis,
+    pub region_reference: Option<usize>,
+}
+
+impl Document {
+    pub(crate) fn refresh_region_checks(&mut self) {
+        self.region_checks = self
+            .regions
+            .iter()
+            .map(|&(hi, lo, _)| self.assess_range(hi, lo))
+            .collect();
+        // A sloping background and unequal neighboring peaks can hide a cut
+        // from the per-window check. Mark the same edge in both ranges.
+        for i in 0..self.regions.len() {
+            let (hi, _, _) = self.regions[i];
+            let cuts: Vec<_> = self.cuts_with_signal(i).collect();
+            for cut in cuts {
+                if let Some(check) = &mut self.region_checks[i] {
+                    check.high_edges[usize::from(cut != hi)] = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn restore_measurements(&mut self, saved: SavedMeasurements) -> Option<String> {
+        let mut notes = Vec::new();
+        if !saved.edits.is_empty() {
+            self.picks.edits = saved.edits;
+            self.regroup();
+        }
+        if saved.adjusted_signals {
+            let tol = self
+                .spectrum
+                .axes
+                .first()
+                .map_or(1e-5, |a| a.step_ppm().max(1e-5));
+            let mut matched = Vec::with_capacity(self.groups.len());
+            let mut used = vec![false; saved.adjusted_groups.len()];
+            let ok = saved.adjusted_groups.len() == self.groups.len()
+                && self.groups.iter().all(|g| {
+                    let mut best: Option<(usize, f64)> = None;
+                    for (j, &(ppm, _, _, _)) in saved.adjusted_groups.iter().enumerate() {
+                        if used[j] {
+                            continue;
+                        }
+                        let dist = (ppm - g.ppm).abs();
+                        if dist <= tol && best.is_none_or(|(_, d)| dist < d) {
+                            best = Some((j, dist));
+                        }
+                    }
+                    if let Some((j, _)) = best {
+                        used[j] = true;
+                        matched.push(saved.adjusted_groups[j]);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if ok {
+                for (g, (_, lo, hi, area)) in self.groups.iter_mut().zip(matched) {
+                    g.interval_ppm = [lo, hi];
+                    g.area = area;
+                }
+                self.refresh_signal_checks();
+                self.adjusted_signals = true;
+            } else {
+                self.adjusted_signals = false;
+                notes.push("edited signal bounds reverted to automatic windows");
+            }
+        } else {
+            self.adjusted_signals = false;
+        }
+        self.area_units = saved.area_units;
+        self.area_basis = saved.area_basis;
+        if let Some(target_ppm) = saved.area_reference {
+            if self
+                .groups
+                .iter()
+                .any(|g| g.ppm == target_ppm && g.area > 0.)
+            {
+                self.area_reference = Some(target_ppm);
+            } else {
+                let tol = self
+                    .spectrum
+                    .axes
+                    .first()
+                    .map_or(1e-4, |a| a.step_ppm().max(1e-4));
+                let near: Vec<_> = self
+                    .groups
+                    .iter()
+                    .filter(|g| g.area > 0. && (g.ppm - target_ppm).abs() <= tol)
+                    .collect();
+                if near.len() == 1 {
+                    self.area_reference = Some(near[0].ppm);
+                } else {
+                    self.reset_area();
+                    notes.push("area reference could not be re-anchored");
+                }
+            }
+        } else {
+            self.area_reference = None;
+        }
+        if saved.custom_ranges {
+            self.custom_ranges = true;
+            self.regions = saved.regions;
+            self.refresh_region_checks();
+            self.integral_units = saved.integral_units;
+            self.integral_basis = saved.integral_basis;
+            self.region_reference = saved.region_reference.filter(|&i| i < self.regions.len());
+        } else {
+            self.load_signal_ranges();
+        }
+        (!notes.is_empty()).then(|| notes.join("; "))
     }
 
     fn load_signal_ranges(&mut self) {
@@ -1003,22 +1132,7 @@ impl Workspace {
             d.line_review = None;
         }
         d.regions = regions;
-        d.region_checks = d
-            .regions
-            .iter()
-            .map(|&(hi, lo, _)| d.assess_range(hi, lo))
-            .collect();
-        // A sloping background and unequal neighboring peaks can hide a cut
-        // from the per-window check. Mark the same edge in both ranges.
-        for i in 0..d.regions.len() {
-            let (hi, _, _) = d.regions[i];
-            let cuts: Vec<_> = d.cuts_with_signal(i).collect();
-            for cut in cuts {
-                if let Some(check) = &mut d.region_checks[i] {
-                    check.high_edges[usize::from(cut != hi)] = true;
-                }
-            }
-        }
+        d.refresh_region_checks();
         d.region_reference = reference;
         d.integral_units = units;
         if let Some(i) = focus

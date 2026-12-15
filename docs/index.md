@@ -54,7 +54,9 @@ The extra correlation is evidence worth investigating. The deposited drawing sho
 
 ## 5. Save the analysis
 
-Use **Export** to save the study report or a CSV. Check the report for applied processing settings and unresolved evidence. The active session lives in memory. Export before closing or trying a different model.
+Use **Export → Save study (.renmr)…** to save the open experiments, raw acquisitions, processing settings, reference evidence, manual peak edits, integral ranges, edited signal bounds, excluded heteronuclear coupling partners, zoom views and linked structure in a single versioned `.renmr` archive. Reopen a saved study through **Open → Open files, ZIP or .renmr…** or by dropping it onto the workspace; opening a study over existing work can be undone with **Cmd/Ctrl+Z**. Active spin fits, mixture fits, simulation drafts and formula search rankings are not saved in v1—export the **Analysis report** before closing if you need to archive fitted parameters and residuals. Use **Export** as well for a spectrum CSV.
+
+[![Export menu showing Save study (.renmr) alongside Spectrum CSV and Analysis report](images/study-export.png)](images/study-export.png)
 
 ### Identify the input behind a report
 
