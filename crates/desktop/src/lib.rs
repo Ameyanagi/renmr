@@ -2,6 +2,7 @@
 mod clipboard;
 mod depiction;
 mod export;
+pub(crate) mod figure;
 mod molecule;
 pub mod platform;
 pub mod plot;

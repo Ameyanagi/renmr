@@ -949,7 +949,14 @@ impl Workspace {
                     tool(Icon::Upload, "Spectrum CSV…", Msg::Export(false), false).width(Fill),
                     tool(Icon::Upload, "Analysis report…", Msg::Export(true), false).width(Fill),
                     tool(Icon::Upload, "Save study (.renmr)…", Msg::SaveStudy, false).width(Fill),
-                    tool(Icon::Upload, "Journal SI text…", Msg::Tab(Tab::Si), false).width(Fill)
+                    tool(Icon::Upload, "Journal SI text…", Msg::Tab(Tab::Si), false).width(Fill),
+                    tool(
+                        Icon::Upload,
+                        "Publication figure…",
+                        Msg::Tab(Tab::Figure),
+                        false,
+                    )
+                    .width(Fill)
                 ],
             ),
         };

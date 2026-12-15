@@ -2,13 +2,13 @@
 use iced::{Point, Rectangle, Size};
 
 #[derive(Clone, Copy)]
-pub(super) struct Caption {
+pub(crate) struct Caption {
     pub anchor: Point,
     pub half: f32,
     pub height: f32,
 }
 
-pub(super) struct Placement {
+pub(crate) struct Placement {
     pub index: usize,
     pub rect: Rectangle,
     pub leader: [Point; 4],
@@ -100,14 +100,24 @@ fn centers(items: &[Caption], order: &[usize], width: f32, stagger: bool) -> Vec
 /// diagonal band. With both endpoints in spectral
 /// order the diagonals cannot cross, even for very different peak heights.
 /// The segments outside the band are vertical.
-pub(super) fn layout(
+pub(crate) fn layout(
     items: &[Caption],
     room: Size,
     below: bool,
     trace_top: impl Fn(f32, f32) -> f32,
 ) -> Vec<Placement> {
-    let stagger = room.height >= if below { 38. } else { 49. };
     let clearance = if below { 6. } else { 12. };
+    layout_with_clearance(items, room, below, clearance, trace_top)
+}
+
+pub(crate) fn layout_with_clearance(
+    items: &[Caption],
+    room: Size,
+    below: bool,
+    clearance: f32,
+    trace_top: impl Fn(f32, f32) -> f32,
+) -> Vec<Placement> {
+    let stagger = room.height >= if below { 38. } else { 49. };
     let mut order = Vec::<usize>::new();
     for (i, c) in items.iter().enumerate() {
         if c.height + clearance > room.height {

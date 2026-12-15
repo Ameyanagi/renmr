@@ -166,6 +166,52 @@ fn vertices(m: &Molecule) -> Vec<Site> {
     sites
 }
 
+/// Scaled 2D atom coordinates suitable for `depiction::scene_primitives` at
+/// standard ACS bond length, hiding implicit C–H vertices.
+pub(crate) fn depiction_positions(m: &Molecule) -> Vec<Option<Point>> {
+    let sites = vertices(m);
+    let mut length = 0_f32;
+    let mut count = 0_usize;
+    for bond in &m.bonds {
+        if !sites[bond.a].visible() || !sites[bond.b].visible() {
+            continue;
+        }
+        let len = sites[bond.b].point.distance(sites[bond.a].point);
+        if len > 0. {
+            length += len;
+            count += 1;
+        }
+    }
+    for att in &m.attachments {
+        let Some(ep) = att.endpoint else {
+            continue;
+        };
+        if !sites[ep].visible()
+            || att.members.is_empty()
+            || att.members.iter().any(|&i| !sites[i].in_doc())
+        {
+            continue;
+        }
+        let n = att.members.len() as f32;
+        let cx = att.members.iter().map(|&i| sites[i].point.x).sum::<f32>() / n;
+        let cy = att.members.iter().map(|&i| sites[i].point.y).sum::<f32>() / n;
+        let len = Point::new(cx, cy).distance(sites[ep].point);
+        if len > 0. {
+            length += len;
+            count += 1;
+        }
+    }
+    let nominal = if count > 0 { length / count as f32 } else { 1. };
+    let scale = crate::depiction::MAX_BOND / nominal;
+    sites
+        .into_iter()
+        .map(|s| {
+            s.in_doc()
+                .then(|| Point::new(s.point.x * scale, s.point.y * scale))
+        })
+        .collect()
+}
+
 /// Connected parts in drawing order. Include collapsed hydrogens and
 /// multi-center haptic ligands so every original bond stays together.
 pub(crate) fn parts(m: &Molecule) -> Vec<Vec<usize>> {
