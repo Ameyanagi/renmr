@@ -1479,6 +1479,84 @@ impl Workspace {
                                 ));
                             }
                             items = items.push(hair()).push(sub("Type")).push(tags.wrap());
+                            if d.spectrum.axes[0]
+                                .nucleus
+                                .trim_start_matches('^')
+                                .eq_ignore_ascii_case("13C")
+                                && current_tag.is_none()
+                            {
+                                let edit_sources = self.carbon_edit_sources(self.active);
+                                let typing = self.carbon_typing_from_sources(
+                                    self.active,
+                                    tag_anchor,
+                                    &edit_sources,
+                                );
+                                let manual_ty = d.manual_carbon_type(tag_anchor);
+                                let summary_txt = match &typing {
+                                    Some(t) if t.manual => format!("{} · manual", t.kind.code()),
+                                    Some(t) => t.kind.code().to_owned(),
+                                    None if edit_sources.is_empty() => {
+                                        "No linked DEPT / HSQC".into()
+                                    }
+                                    None => "Out of sweep / untyped".into(),
+                                };
+                                let summary_col = match &typing {
+                                    Some(t) if t.kind.is_unambiguous() => TEAL,
+                                    Some(_) => WARN,
+                                    None => MUTED,
+                                };
+                                items = items.push(hair()).push(
+                                    row![
+                                        sub("Carbon multiplicity"),
+                                        gap(),
+                                        txt(summary_txt, 12.5, summary_col).font(MED)
+                                    ]
+                                    .align_y(Center),
+                                );
+                                if let Some(t) = &typing {
+                                    if !t.evidence.is_empty() {
+                                        items = items.push(sub(t.evidence.join(" · ")));
+                                    }
+                                    if let Some(caution) = &t.caution {
+                                        items = items.push(sub(caution).color(WARN));
+                                    }
+                                }
+                                let mut type_chips = row![chip(
+                                    "Auto",
+                                    Msg::SetCarbonType(tag_anchor, None),
+                                    manual_ty.is_none()
+                                )]
+                                .spacing(4)
+                                .align_y(Center);
+                                for ct in renmr::process::CarbonType::EXPLICIT {
+                                    type_chips = type_chips.push(chip(
+                                        ct.code(),
+                                        Msg::SetCarbonType(tag_anchor, Some(ct)),
+                                        manual_ty == Some(ct),
+                                    ));
+                                }
+                                items = items.push(type_chips.wrap());
+                                let pol_warns =
+                                    Workspace::carbon_polarity_warnings_from_sources(&edit_sources);
+                                for &(src_idx, ref src) in &edit_sources {
+                                    if src.kind.is_signed_edited() {
+                                        if let Some((_, warn)) =
+                                            pol_warns.iter().find(|(idx, _)| *idx == src_idx)
+                                        {
+                                            items = items.push(sub(warn).color(WARN));
+                                        }
+                                        let label = if src.inverted {
+                                            format!("{} signs inverted (±180°)", src.kind.label())
+                                        } else {
+                                            format!("Invert {} signs (±180°)", src.kind.label())
+                                        };
+                                        items = items.push(hint(
+                                            ghost(label, Msg::ToggleEditPolarity(src_idx)),
+                                            "Flip ±180° polarity for this edited experiment",
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         if self.hover.is_none()
                             && self.sheet == Sheet::Signals

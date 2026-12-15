@@ -1144,6 +1144,68 @@ fn text_report(
             }
         }
     }
+    if d.spectrum.axes.len() == 1
+        && d.spectrum.axes[0]
+            .nucleus
+            .trim_start_matches('^')
+            .eq_ignore_ascii_case("13C")
+    {
+        let doc_idx = workspace.and_then(|w| w.docs.iter().position(|doc| std::ptr::eq(doc, d)));
+        let sources = workspace
+            .zip(doc_idx)
+            .map(|(w, idx)| w.carbon_edit_sources(idx))
+            .unwrap_or_default();
+        if !sources.is_empty() || !d.carbon_types.is_empty() {
+            out.push_str("\nCarbon multiplicity (DEPT / APT / HSQC)\n");
+            if !sources.is_empty() {
+                let list = sources
+                    .iter()
+                    .map(|(_, src)| {
+                        if src.inverted {
+                            format!("{} ({}, inverted ±180°)", src.name, src.kind.label())
+                        } else {
+                            format!("{} ({})", src.name, src.kind.label())
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                writeln!(out, "Sources   {list}").unwrap();
+                for (_, warn) in Workspace::carbon_polarity_warnings_from_sources(&sources) {
+                    writeln!(out, "Warning   {warn}").unwrap();
+                }
+            }
+            out.push_str("Shift (ppm)\tType\tStatus\tEvidence\tNote\n");
+            for &p in &d.peaks {
+                let info = if let Some((w, idx)) = workspace.zip(doc_idx) {
+                    w.carbon_typing_from_sources(idx, p, &sources)
+                } else {
+                    d.manual_carbon_type(p)
+                        .map(|kind| crate::work::CarbonTypingInfo {
+                            kind,
+                            manual: true,
+                            evidence: vec!["Confirmed manually".into()],
+                            caution: None,
+                        })
+                };
+                if let Some(t) = info {
+                    let status = if t.manual {
+                        "Manual"
+                    } else if t.kind.is_unambiguous() {
+                        "Inferred"
+                    } else {
+                        "Ambiguous"
+                    };
+                    let ev = if t.evidence.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        t.evidence.join(" · ")
+                    };
+                    let note = t.caution.as_deref().unwrap_or("—");
+                    writeln!(out, "{p:.2}\t{}\t{status}\t{ev}\t{note}", t.kind.code()).unwrap();
+                }
+            }
+        }
+    }
     if let Some(a) = &d.analysis {
         let fit = &a.fit;
         let pred = &a.prediction;
@@ -1954,6 +2016,9 @@ mod tests {
             volumes_2d: vec![],
             volume_reference: None,
             volume_units: 1,
+            carbon_types: vec![],
+            invert_edit_sign: false,
+            edit_role: renmr::process::CarbonEditRole::Auto,
         };
         let (name, bytes) = encode(&d, false, "", None);
         assert_eq!(name, "HSQC-spectrum.csv");

@@ -384,6 +384,9 @@ pub struct Document {
     pub volumes_2d: Vec<VolumeBox2D>,
     pub volume_reference: Option<usize>,
     pub volume_units: usize,
+    pub(crate) carbon_types: Vec<(f64, process::CarbonType)>,
+    pub(crate) invert_edit_sign: bool,
+    pub(crate) edit_role: process::CarbonEditRole,
 }
 impl Document {
     fn defaults(raw: &Dataset) -> Options {
@@ -465,6 +468,9 @@ impl Document {
             volumes_2d: Vec::new(),
             volume_reference: None,
             volume_units: 1,
+            carbon_types: Vec::new(),
+            invert_edit_sign: false,
+            edit_role: process::CarbonEditRole::Auto,
         };
         doc.regroup();
         doc.repick();
@@ -558,6 +564,14 @@ pub(crate) struct AreaReading {
     pub expected_ratio: Option<f64>,
     pub combined: bool,
     pub origin: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CarbonTypingInfo {
+    pub kind: process::CarbonType,
+    pub manual: bool,
+    pub evidence: Vec<String>,
+    pub caution: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -897,6 +911,118 @@ impl Document {
             .iter()
             .filter(|o| (o.ppm - ppm).abs() <= tol)
             .min_by(|a, b| (a.ppm - ppm).abs().total_cmp(&(b.ppm - ppm).abs()))
+    }
+    /// Effective carbon-editing role of this experiment (manual role if compatible, else inferred).
+    pub fn effective_edit_kind(&self) -> Option<process::CarbonEditKind> {
+        let dim = self.spectrum.axes.len();
+        if dim == 1 {
+            let is_13c = self.spectrum.axes[0]
+                .nucleus
+                .trim_start_matches('^')
+                .eq_ignore_ascii_case("13C");
+            if !is_13c {
+                return None;
+            }
+            return match self.edit_role {
+                process::CarbonEditRole::Standard => None,
+                process::CarbonEditRole::Auto => {
+                    process::CarbonEditKind::classify_1d(&self.spectrum.experiment, &self.name)
+                }
+                role => role
+                    .as_kind()
+                    .filter(|k| process::CarbonEditKind::ALL_1D.contains(k)),
+            };
+        }
+        if dim == 2 {
+            let f2 = self.spectrum.axes[0].nucleus.trim_start_matches('^');
+            let f1 = self.spectrum.axes[1].nucleus.trim_start_matches('^');
+            if !(f2.eq_ignore_ascii_case("1H") && f1.eq_ignore_ascii_case("13C")) {
+                return None;
+            }
+            // Use raw.processed || settings.signed_2d (never spectrum.processed, which is always true).
+            let signed = self.raw.processed || self.settings.signed_2d;
+            return match self.edit_role {
+                process::CarbonEditRole::Standard => None,
+                process::CarbonEditRole::Auto => {
+                    process::CarbonEditKind::classify_2d(&self.spectrum, &self.name, signed)
+                }
+                process::CarbonEditRole::EditedHsqc if signed => {
+                    Some(process::CarbonEditKind::EditedHsqc)
+                }
+                process::CarbonEditRole::EditedHsqc | process::CarbonEditRole::Hsqc => {
+                    Some(process::CarbonEditKind::Hsqc)
+                }
+                _ => None,
+            };
+        }
+        None
+    }
+    /// Build a `CarbonEditSource` from this document if it plays an editing role and has picks.
+    pub fn carbon_edit_source(&self) -> Option<process::CarbonEditSource> {
+        let kind = self.effective_edit_kind()?;
+        if self.spectrum.axes.len() == 1 {
+            // For signed 1D roles (DEPT-135, DEPTQ-135, APT), if standard picking only kept
+            // positive lines (e.g. empty pulse-program metadata or manual role override),
+            // run signed peak detection directly so negative CH2/C peaks are never missed.
+            if kind.is_signed_edited() && !process::phase_sensitive(&self.spectrum) {
+                let det = process::detect_signed_peaks(&self.spectrum);
+                if det.peaks.is_empty() {
+                    return None;
+                }
+                let ppms: Vec<f64> = det.peaks.iter().map(|p| p.ppm).collect();
+                return process::CarbonEditSource::from_1d(
+                    self.name.clone(),
+                    kind,
+                    &self.spectrum,
+                    &ppms,
+                    self.invert_edit_sign,
+                    det.threshold,
+                    false,
+                );
+            }
+            if self.peaks.is_empty() {
+                return None;
+            }
+            let absence_unreliable =
+                self.picks.total > 500 || self.picks.missing_notice().is_some();
+            process::CarbonEditSource::from_1d(
+                self.name.clone(),
+                kind,
+                &self.spectrum,
+                &self.peaks,
+                self.invert_edit_sign,
+                self.picks.threshold,
+                absence_unreliable,
+            )
+        } else if self.spectrum.axes.len() == 2 {
+            let split = self.secondary_start.min(self.cross.len());
+            let primary = &self.cross[..split];
+            let secondary = &self.cross[split..];
+            if primary.is_empty() {
+                return None;
+            }
+            let capped = self.cross.len() >= 500;
+            process::CarbonEditSource::from_2d(
+                self.name.clone(),
+                kind,
+                &self.spectrum,
+                (primary, secondary),
+                self.invert_edit_sign,
+                self.pick_percent,
+                capped,
+            )
+        } else {
+            None
+        }
+    }
+    /// User-confirmed carbon multiplicity override at `ppm`, if any.
+    pub fn manual_carbon_type(&self, ppm: f64) -> Option<process::CarbonType> {
+        let tol = self.annotation_tol();
+        self.carbon_types
+            .iter()
+            .filter(|(p, _)| (*p - ppm).abs() <= tol)
+            .min_by(|a, b| (a.0 - ppm).abs().total_cmp(&(b.0 - ppm).abs()))
+            .map(|(_, ty)| *ty)
     }
     pub fn display_multiplet_code<'a>(&'a self, g: &'a spin::Multiplet) -> &'a str {
         self.multiplet_override(g.ppm)
@@ -1942,6 +2068,7 @@ pub enum Msg {
     ToggleSiExcludeTagged,
     ToggleSiHideTrace,
     ToggleSiAssignments,
+    ToggleSiCarbonTypes,
     ToggleSiAllLinked,
     CopySiText,
     CopiedSiText(Result<()>),
@@ -1976,6 +2103,9 @@ pub enum Msg {
     VolumeUnits2D(usize),
     AutoVolumes2D,
     ClearVolumes2D,
+    SetCarbonType(f64, Option<process::CarbonType>),
+    ToggleEditPolarity(usize),
+    SetEditRole(usize, process::CarbonEditRole),
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Tab {
@@ -2250,6 +2380,19 @@ fn merge_reprocessed_doc(old: &mut Document, mut d: Document, undo: bool) -> Rep
     d.volumes_2d = old.volumes_2d.clone();
     d.volume_reference = old.volume_reference;
     d.volume_units = old.volume_units;
+    d.carbon_types = old.carbon_types.clone();
+    d.edit_role = old.edit_role;
+    // Clear ±180° polarity override if phase0 moved by ~180° or if the role is no longer signed.
+    let phase_flipped_180 = old.estimated_phase.is_some() && d.estimated_phase.is_some() && {
+        let [a, _] = old.applied_phase();
+        let [u, _] = d.applied_phase();
+        ((u - a).rem_euclid(360.0) - 180.0).abs() < 45.0
+    };
+    let still_signed = d
+        .effective_edit_kind()
+        .is_some_and(process::CarbonEditKind::is_signed_edited);
+    let cleared_invert_on_phase = old.invert_edit_sign && phase_flipped_180;
+    d.invert_edit_sign = old.invert_edit_sign && still_signed && !phase_flipped_180;
     let indirect_offset = if d.spectrum.axes.len() == 2 && old.spectrum.axes.len() == 2 {
         Some(d.spectrum.axes[1].center_ppm - old.spectrum.axes[1].center_ppm)
     } else {
@@ -2258,6 +2401,9 @@ fn merge_reprocessed_doc(old: &mut Document, mut d: Document, undo: bool) -> Rep
     let dropped_volumes = indirect_offset.map_or(0, |y_off| d.recompute_volumes_2d(offset, y_off));
     let mut annotation_notes =
         d.reanchor_annotations(offset, indirect_offset, &old.groups, &old.peaks);
+    if cleared_invert_on_phase {
+        annotation_notes.push("edit sign inversion cleared after ~180° phase change".to_owned());
+    }
     if dropped_volumes > 0 {
         annotation_notes.push(format!(
             "{dropped_volumes} 2D volume box{} outside sweep dropped",
@@ -2648,6 +2794,183 @@ impl Workspace {
             Some(folder) => format!("{folder} · {base}"),
             None => base,
         }
+    }
+    /// All linked or same-sample carbon-editing sources (DEPT, APT, HSQC) for a 1D ¹³C document.
+    /// Prefers explicit `include`/`linked` links; falls back to `sample_folder` only when no
+    /// explicit links exist and the folder holds at most one broadband ¹³C sample. Deduplicates
+    /// raw/vendor-processed pairs from the same Bruker experiment directory.
+    pub(crate) fn carbon_edit_sources(
+        &self,
+        doc_idx: usize,
+    ) -> Vec<(usize, process::CarbonEditSource)> {
+        let Some(doc) = self.docs.get(doc_idx) else {
+            return Vec::new();
+        };
+        if doc.spectrum.axes.len() != 1
+            || !doc.spectrum.axes[0]
+                .nucleus
+                .trim_start_matches('^')
+                .eq_ignore_ascii_case("13C")
+        {
+            return Vec::new();
+        }
+        let has_explicit_links = self.demo || self.docs.iter().any(|d| d.include || d.linked);
+        let doc_in_explicit_set = self.is_linked(doc) || doc_idx == self.active;
+        let doc_folder = sample_folder(&doc.name);
+        let single_sample_folder = !has_explicit_links
+            && !doc_folder.is_empty()
+            && self
+                .docs
+                .iter()
+                .filter(|other| {
+                    sample_folder(&other.name) == doc_folder
+                        && other.spectrum.axes.len() == 1
+                        && other.spectrum.axes[0]
+                            .nucleus
+                            .trim_start_matches('^')
+                            .eq_ignore_ascii_case("13C")
+                        && other.effective_edit_kind().is_none()
+                })
+                .count()
+                <= 1;
+        let mut candidates: Vec<(usize, process::CarbonEditSource)> = Vec::new();
+        for (j, other) in self.docs.iter().enumerate() {
+            let same_study = if j == doc_idx {
+                true
+            } else if has_explicit_links {
+                doc_in_explicit_set && self.is_linked(other)
+            } else {
+                single_sample_folder && sample_folder(&other.name) == doc_folder
+            };
+            if !same_study {
+                continue;
+            }
+            if let Some(src) = other.carbon_edit_source() {
+                candidates.push((j, src));
+            }
+        }
+        // Deduplicate raw vs. vendor-processed pairs from the same experiment directory
+        // (e.g. `Sample/12` raw + `Sample/12/pdata/1` processed): prefer explicitly included, else processed.
+        fn exp_base(name: &str) -> &str {
+            name.rsplit_once("/pdata/")
+                .or_else(|| name.rsplit_once("\\pdata\\"))
+                .map_or(name, |(a, _)| a)
+        }
+        let mut sources: Vec<(usize, process::CarbonEditSource)> = Vec::new();
+        for (j, src) in candidates {
+            let base_j = exp_base(&self.docs[j].name);
+            if let Some(pos) = sources.iter().position(|(k, existing)| {
+                existing.kind == src.kind && exp_base(&self.docs[*k].name) == base_j
+            }) {
+                let k = sources[pos].0;
+                let prefer_j = (self.docs[j].include && !self.docs[k].include)
+                    || (self.docs[j].include == self.docs[k].include
+                        && self.docs[j].raw.processed
+                        && !self.docs[k].raw.processed);
+                if prefer_j {
+                    sources[pos] = (j, src);
+                }
+            } else {
+                sources.push((j, src));
+            }
+        }
+        // Order 1D DEPT/APT sources ahead of 2D HSQC so evidence strings read cleanly.
+        sources.sort_by_key(|(j, s)| {
+            (
+                usize::from(matches!(
+                    s.kind,
+                    process::CarbonEditKind::EditedHsqc | process::CarbonEditKind::Hsqc
+                )),
+                *j,
+            )
+        });
+        sources
+    }
+    /// Polarity sanity warnings (both single-source and cross-source DEPT-90 vs DEPT-135)
+    /// mapped back to workspace document indices.
+    pub(crate) fn carbon_polarity_warnings_from_sources(
+        sources: &[(usize, process::CarbonEditSource)],
+    ) -> Vec<(usize, String)> {
+        let refs: Vec<&process::CarbonEditSource> = sources.iter().map(|(_, s)| s).collect();
+        process::cross_source_polarity_warnings(&refs)
+            .into_iter()
+            .filter_map(|(pos, msg)| sources.get(pos).map(|(doc_idx, _)| (*doc_idx, msg)))
+            .collect()
+    }
+    /// True when a 1D ¹³C shift matches a known deuterated solvent carbon or TMS reference.
+    pub(crate) fn is_carbon_solvent_or_tms(doc: &Document, ppm: f64) -> bool {
+        if doc.origin(ppm) != "Unexplained" {
+            return true;
+        }
+        let sol_key = renmr::reference::solvent_key(&doc.spectrum.solvent);
+        if sol_key != "d2o" && ppm.abs() <= 0.15 {
+            return true;
+        }
+        renmr::reference::solvent_targets(&doc.spectrum.solvent, "13C")
+            .iter()
+            .any(|&t| (ppm - t).abs() <= 1.1)
+    }
+    /// Classify a 1D ¹³C peak at `ppm` using pre-collected auxiliary sources plus any manual override.
+    pub(crate) fn carbon_typing_from_sources(
+        &self,
+        doc_idx: usize,
+        ppm: f64,
+        sources: &[(usize, process::CarbonEditSource)],
+    ) -> Option<CarbonTypingInfo> {
+        let doc = self.docs.get(doc_idx)?;
+        if doc.spectrum.axes.len() != 1
+            || !doc.spectrum.axes[0]
+                .nucleus
+                .trim_start_matches('^')
+                .eq_ignore_ascii_case("13C")
+        {
+            return None;
+        }
+        if doc.signal_tag(ppm).is_some() {
+            return None;
+        }
+        let step_ppm = doc.spectrum.axes[0].step_ppm();
+        let is_weak = doc.carbon_height(ppm).abs() < 10.0 || doc.picks.below_cutoff([ppm, ppm]);
+        let src_refs: Vec<&process::CarbonEditSource> = sources.iter().map(|(_, s)| s).collect();
+        let auto =
+            if Self::is_carbon_solvent_or_tms(doc, ppm) || doc.weak_flank_parent(ppm).is_some() {
+                None
+            } else {
+                process::classify_carbon_peak(ppm, step_ppm, is_weak, &doc.peaks, &src_refs)
+            };
+        if let Some(manual) = doc.manual_carbon_type(ppm) {
+            let mut evidence = Vec::new();
+            let mut caution = None;
+            if let Some(a) = auto {
+                evidence = a.evidence;
+                if a.kind.is_unambiguous() && a.kind != manual {
+                    caution = Some(format!(
+                        "Manual {} differs from inferred {} — verify before reporting",
+                        manual.code(),
+                        a.kind.code()
+                    ));
+                }
+            }
+            evidence.push("Confirmed manually".into());
+            return Some(CarbonTypingInfo {
+                kind: manual,
+                manual: true,
+                evidence,
+                caution,
+            });
+        }
+        auto.map(|a| CarbonTypingInfo {
+            kind: a.kind,
+            manual: false,
+            evidence: a.evidence,
+            caution: a.caution,
+        })
+    }
+    /// Convenience wrapper classifying a single ¹³C peak at `ppm`.
+    #[cfg(test)]
+    pub(crate) fn carbon_typing_for(&self, doc_idx: usize, ppm: f64) -> Option<CarbonTypingInfo> {
+        let sources = self.carbon_edit_sources(doc_idx);
+        self.carbon_typing_from_sources(doc_idx, ppm, &sources)
     }
     /// Stable palette slot for `doc_idx` derived from its fixed position in `self.stack_order`.
     pub(crate) fn overlay_color_slot(&self, doc_idx: usize) -> usize {
@@ -5988,6 +6311,9 @@ impl Workspace {
             Msg::ToggleSiAssignments => {
                 self.si_options.include_assignments = !self.si_options.include_assignments;
             }
+            Msg::ToggleSiCarbonTypes => {
+                self.si_options.include_carbon_types = !self.si_options.include_carbon_types;
+            }
             Msg::ToggleSiAllLinked => {
                 self.si_options.all_linked_1d = !self.si_options.all_linked_1d;
             }
@@ -6271,6 +6597,86 @@ impl Workspace {
                     self.status = "Cleared 2D volume boxes.".into();
                     self.cache.clear();
                 }
+            }
+            Msg::SetCarbonType(ppm, ty) => {
+                let Some(d) = self.docs.get(self.active) else {
+                    return Task::none();
+                };
+                if !ppm.is_finite()
+                    || d.spectrum.axes.len() != 1
+                    || !d.spectrum.axes[0]
+                        .nucleus
+                        .trim_start_matches('^')
+                        .eq_ignore_ascii_case("13C")
+                {
+                    return Task::none();
+                }
+                if let Some(t) = ty
+                    && !t.is_unambiguous()
+                {
+                    return Task::none();
+                }
+                let tol = d.annotation_tol();
+                let anchor = d
+                    .peaks
+                    .iter()
+                    .copied()
+                    .filter(|&p| (p - ppm).abs() <= tol * 2.0)
+                    .min_by(|a, b| (a - ppm).abs().total_cmp(&(b - ppm).abs()))
+                    .unwrap_or(ppm);
+                if d.manual_carbon_type(anchor) == ty {
+                    return Task::none();
+                }
+                self.checkpoint("carbon multiplicity");
+                let d = &mut self.docs[self.active];
+                d.carbon_types.retain(|(p, _)| (*p - anchor).abs() > tol);
+                if let Some(t) = ty {
+                    d.carbon_types.push((anchor, t));
+                    self.status = format!("Set {anchor:.2} ppm to {}", t.code());
+                } else {
+                    self.status = format!("Restored automatic carbon type at {anchor:.2} ppm");
+                }
+                self.cache.clear();
+            }
+            Msg::ToggleEditPolarity(idx) => {
+                let Some(d) = self.docs.get(idx) else {
+                    return Task::none();
+                };
+                if !d
+                    .effective_edit_kind()
+                    .is_some_and(process::CarbonEditKind::is_signed_edited)
+                {
+                    return Task::none();
+                }
+                self.checkpoint("edit polarity");
+                let d = &mut self.docs[idx];
+                d.invert_edit_sign = !d.invert_edit_sign;
+                let state = if d.invert_edit_sign {
+                    "inverted (±180°)"
+                } else {
+                    "standard"
+                };
+                self.status = format!("{} sign convention set to {state}", d.name);
+                self.cache.clear();
+            }
+            Msg::SetEditRole(idx, role) => {
+                let Some(d) = self.docs.get(idx) else {
+                    return Task::none();
+                };
+                if d.edit_role == role {
+                    return Task::none();
+                }
+                self.checkpoint("experiment role");
+                let d = &mut self.docs[idx];
+                d.edit_role = role;
+                if !d
+                    .effective_edit_kind()
+                    .is_some_and(process::CarbonEditKind::is_signed_edited)
+                {
+                    d.invert_edit_sign = false;
+                }
+                self.status = format!("{} role set to {}", d.name, role.label());
+                self.cache.clear();
             }
         }
         Task::none()
@@ -7727,5 +8133,334 @@ mod tests {
         assert_eq!(w.trace_label_for(2), "SampleB · 10 · processed 1");
         let implicit_targets = w.batch_processing_targets();
         assert!(!implicit_targets.contains(&3));
+    }
+
+    fn make_synthetic_13c_doc(
+        name: &str,
+        experiment: &str,
+        peaks: &[(f64, f64)],
+        mixed_sign: bool,
+    ) -> Document {
+        let points = 4096usize;
+        let freq_mhz = 125.77;
+        let center_ppm = 110.0;
+        let width_ppm = 220.0;
+        let width_hz = width_ppm * freq_mhz;
+        let axis = renmr::Axis {
+            nucleus: "13C".into(),
+            points,
+            width_hz,
+            frequency_mhz: freq_mhz,
+            center_ppm,
+            mode: renmr::Mode::Direct,
+            delay: 0.0,
+            conjugate: false,
+        };
+        let mut data = vec![renmr::C::new(0.0, 0.0); points];
+        let step = axis.step_ppm();
+        let gamma = 0.08;
+        for (i, slot) in data.iter_mut().enumerate() {
+            let ppm = axis.ppm(i);
+            let mut val = 0.0;
+            for &(pos, amp) in peaks {
+                let d = (ppm - pos) / gamma;
+                val += amp / (1.0 + d * d);
+            }
+            slot.re = val;
+        }
+        assert!(step > 0.0);
+        let ds = Dataset {
+            vendor: "Synthetic".into(),
+            experiment: experiment.into(),
+            solvent: "CDCl3".into(),
+            processed: true,
+            mixed_sign: Some(mixed_sign),
+            axes: vec![axis],
+            data,
+            ..Default::default()
+        };
+        let opts = Options {
+            auto_phase: false,
+            baseline: false,
+            mixed_sign: Some(mixed_sign),
+            ..Default::default()
+        };
+        Document::new(name.into(), Arc::new(ds), opts).expect("synthetic 13C doc")
+    }
+
+    #[test]
+    fn dept_carbon_typing_si_report_polarity_override_and_persistence() {
+        let c13 = make_synthetic_13c_doc(
+            "SampleA/13C",
+            "zgpg30",
+            &[
+                (172.0, 40.0), // C (carbonyl)
+                (68.5, 80.0),  // CH
+                (42.0, 85.0),  // CH2
+                (14.2, 100.0), // CH3
+            ],
+            false,
+        );
+        // Intentionally inverted DEPT-135 (CH/CH3 negative, CH2 positive -> triggers polarity warning!)
+        let dept135_inv = make_synthetic_13c_doc(
+            "SampleA/DEPT135",
+            "deptsp135",
+            &[(68.5, -80.0), (42.0, 85.0), (14.2, -100.0)],
+            true,
+        );
+        let dept90 = make_synthetic_13c_doc("SampleA/DEPT90", "deptsp90", &[(68.5, 75.0)], false);
+        // Unrelated foreign-sample DEPT-135 must NOT leak into SampleA
+        let foreign = make_synthetic_13c_doc(
+            "OtherSample/DEPT135",
+            "deptsp135",
+            &[(172.0, 90.0), (42.0, 90.0)],
+            true,
+        );
+
+        let mut w = Workspace {
+            docs: vec![c13, dept135_inv, dept90, foreign],
+            active: 0,
+            ..Default::default()
+        };
+
+        // 1. Only SampleA's DEPT-135 & DEPT-90 are associated (foreign sample excluded!)
+        let sources = w.carbon_edit_sources(0);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].0, 1);
+        assert_eq!(sources[1].0, 2);
+
+        // 2. Inverted DEPT-135 triggers a polarity warning
+        let warns = Workspace::carbon_polarity_warnings_from_sources(&sources);
+        assert_eq!(warns.len(), 1);
+        assert_eq!(warns[0].0, 1);
+
+        // 3. Flip polarity via undoable Msg::ToggleEditPolarity(1)
+        let _ = w.update(Msg::ToggleEditPolarity(1));
+        assert!(w.docs[1].invert_edit_sign);
+        assert!(
+            Workspace::carbon_polarity_warnings_from_sources(&w.carbon_edit_sources(0)).is_empty()
+        );
+
+        // 4. All four carbon types resolve cleanly!
+        let t_c = w.carbon_typing_for(0, 172.0).unwrap();
+        let t_ch = w.carbon_typing_for(0, 68.5).unwrap();
+        let t_ch2 = w.carbon_typing_for(0, 42.0).unwrap();
+        let t_ch3 = w.carbon_typing_for(0, 14.2).unwrap();
+        assert_eq!(t_c.kind, process::CarbonType::C);
+        assert_eq!(t_ch.kind, process::CarbonType::CH);
+        assert_eq!(t_ch2.kind, process::CarbonType::CH2);
+        assert_eq!(t_ch3.kind, process::CarbonType::CH3);
+
+        // 5. Journal SI text includes unambiguous multiplicities in ACS and LaTeX
+        let acs = crate::si::generate(&w, crate::si::SiOptions::default());
+        assert!(acs.text.contains("172.0 (C)"), "ACS text: {}", acs.text);
+        assert!(acs.text.contains("68.5 (CH)"), "ACS text: {}", acs.text);
+        assert!(acs.text.contains("42.0 (CH₂)"), "ACS text: {}", acs.text);
+        assert!(acs.text.contains("14.2 (CH₃)"), "ACS text: {}", acs.text);
+
+        let latex = crate::si::generate(
+            &w,
+            crate::si::SiOptions {
+                style: crate::si::SiStyle::Latex,
+                ..Default::default()
+            },
+        );
+        assert!(
+            latex.text.contains("42.0 (CH$_2$)"),
+            "LaTeX: {}",
+            latex.text
+        );
+        assert!(
+            latex.text.contains("14.2 (CH$_3$)"),
+            "LaTeX: {}",
+            latex.text
+        );
+
+        // All linked 1D skips redundant DEPT-135/DEPT-90 paragraphs when broadband 13C is present
+        w.docs[1].include = true;
+        w.docs[2].include = true;
+        let all_si = crate::si::generate(
+            &w,
+            crate::si::SiOptions {
+                all_linked_1d: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(all_si.text.matches("NMR (").count(), 1);
+
+        // 6. Without DEPT-90, CH & CH3 stay ambiguous (CH/CH₃) and SI omits them with explicit warning
+        let saved_dept90 = w.docs.remove(2);
+        let ambig_ch = w.carbon_typing_for(0, 68.5).unwrap();
+        assert_eq!(ambig_ch.kind, process::CarbonType::ChOrCh3);
+        let acs_ambig = crate::si::generate(&w, crate::si::SiOptions::default());
+        assert!(!acs_ambig.text.contains("68.5 (CH)"));
+        assert!(!acs_ambig.text.contains("14.2 (CH₃)"));
+        assert!(acs_ambig.text.contains("42.0 (CH₂)"));
+        assert!(
+            acs_ambig
+                .warnings
+                .iter()
+                .any(|m| m.contains("CH/CH₃ ambiguity")),
+            "warnings: {:?}",
+            acs_ambig.warnings
+        );
+
+        // 7. Manual override resolves 68.5 ppm to CH, supports undo/redo, and survives .renmr round-trip
+        let _ = w.update(Msg::SetCarbonType(68.5, Some(process::CarbonType::CH)));
+        let ov = w.carbon_typing_for(0, 68.5).unwrap();
+        assert_eq!(ov.kind, process::CarbonType::CH);
+        assert!(ov.manual);
+
+        // Analysis report includes Carbon multiplicity TSV table
+        let (_, report_bytes) = crate::export::workspace_report(&w);
+        let report = String::from_utf8(report_bytes).unwrap();
+        assert!(report.contains("Carbon multiplicity (DEPT / APT / HSQC)"));
+        assert!(report.contains("68.50\tCH\tManual"));
+        assert!(report.contains("42.00\tCH₂\tInferred"));
+
+        // .renmr save/load preserves manual carbon_types, invert_edit_sign, and edit_role
+        let _ = w.update(Msg::SetEditRole(1, process::CarbonEditRole::Dept135));
+        let (_, archive) = crate::project::save(&w).expect("save study");
+        let restored = crate::project::load(&archive).expect("load study");
+        assert_eq!(
+            restored.docs[0].manual_carbon_type(68.5),
+            Some(process::CarbonType::CH)
+        );
+        assert!(restored.docs[1].invert_edit_sign);
+        assert_eq!(restored.docs[1].edit_role, process::CarbonEditRole::Dept135);
+
+        // Re-anchoring shifts manual carbon_types when referencing changes by +0.5 ppm
+        let mut shifted_doc = w.docs[0].clone();
+        let mut opts = shifted_doc.settings.clone();
+        opts.shift_ppm = 0.5;
+        let reprocessed =
+            Document::new(shifted_doc.name.clone(), shifted_doc.raw.clone(), opts).unwrap();
+        let _ = merge_reprocessed_doc(&mut shifted_doc, reprocessed, false);
+        assert_eq!(
+            shifted_doc.manual_carbon_type(69.0),
+            Some(process::CarbonType::CH)
+        );
+
+        // Undo reverts edit_role, then reverts manual carbon type
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[1].edit_role, process::CarbonEditRole::Auto);
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.docs[0].manual_carbon_type(68.5), None);
+        let _ = saved_dept90;
+    }
+
+    #[test]
+    fn dept_edge_cases_magnitude_hsqc_manual_role_negative_peaks_flat_folder_and_dmso() {
+        // B1: Raw 2D hsqcedetgp loaded via Document::new in default magnitude mode MUST NOT classify as EditedHsqc
+        let mut demo = Workspace::default();
+        let _ = demo.update(Msg::Demo);
+        let mut raw_hsqc = (*demo.docs[2].raw).clone();
+        raw_hsqc.experiment = "hsqcedetgpsisp2.3".into();
+        let mag_doc = Document::new(
+            "Sample/hsqc".into(),
+            Arc::new(raw_hsqc.clone()),
+            Options {
+                auto_phase: false,
+                baseline: false,
+                signed_2d: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            mag_doc.effective_edit_kind(),
+            Some(process::CarbonEditKind::Hsqc),
+            "Raw magnitude edited HSQC must stay standard Hsqc"
+        );
+        let signed_doc = Document::new(
+            "Sample/hsqc".into(),
+            Arc::new(raw_hsqc),
+            Options {
+                auto_phase: false,
+                baseline: false,
+                signed_2d: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            signed_doc.effective_edit_kind(),
+            Some(process::CarbonEditKind::EditedHsqc),
+            "Signed 2D edited HSQC classifies as EditedHsqc"
+        );
+
+        // B2: Manual DEPT-135 role on a spectrum with empty experiment string & positive-only picking
+        // MUST still detect negative CH2 peaks rather than misclassifying CH2 as quaternary C!
+        let c13 = make_synthetic_13c_doc(
+            "Sample/13C",
+            "zgpg30",
+            &[(172.0, 50.0), (42.0, 85.0), (14.2, 100.0)],
+            false,
+        );
+        let dept_no_meta = make_synthetic_13c_doc(
+            "Sample/exp2",
+            "",
+            &[(42.0, -85.0), (14.2, 100.0)],
+            false, // positive-only picking!
+        );
+        let mut w = Workspace {
+            docs: vec![c13, dept_no_meta],
+            active: 0,
+            ..Default::default()
+        };
+        let _ = w.update(Msg::SetEditRole(1, process::CarbonEditRole::Dept135));
+        let ch2 = w.carbon_typing_for(0, 42.0).unwrap();
+        let c_q = w.carbon_typing_for(0, 172.0).unwrap();
+        assert_eq!(ch2.kind, process::CarbonType::CH2);
+        assert_eq!(c_q.kind, process::CarbonType::C);
+
+        // M3: Manual override disagreeing with unambiguous inferred CH2 keeps override AND warns
+        let _ = w.update(Msg::SetCarbonType(42.0, Some(process::CarbonType::CH3)));
+        let disagreed = w.carbon_typing_for(0, 42.0).unwrap();
+        assert_eq!(disagreed.kind, process::CarbonType::CH3);
+        assert!(disagreed.manual);
+        assert!(
+            disagreed
+                .caution
+                .as_deref()
+                .unwrap_or("")
+                .contains("differs from inferred CH₂")
+        );
+
+        // I4: Two samples sharing one flat folder (`data/`) must NOT auto-mix when nothing is linked
+        let sample_a = make_synthetic_13c_doc("data/A_13C", "zgpg30", &[(172.0, 50.0)], false);
+        let sample_b = make_synthetic_13c_doc("data/B_13C", "zgpg30", &[(14.2, 100.0)], false);
+        let sample_b_dept =
+            make_synthetic_13c_doc("data/B_DEPT135", "deptsp135", &[(14.2, 100.0)], true);
+        let w_flat = Workspace {
+            docs: vec![sample_a, sample_b, sample_b_dept],
+            active: 0,
+            ..Default::default()
+        };
+        assert!(
+            w_flat.carbon_edit_sources(0).is_empty(),
+            "Flat folder with two 13C samples must not auto-mix"
+        );
+
+        // I7: DMSO-d6 solvent carbon (~39.52 ppm) must NOT be typed as quaternary C when absent in DEPT
+        let mut dmso_c13 =
+            make_synthetic_13c_doc("DMSO/13C", "zgpg30", &[(39.52, 100.0), (14.2, 90.0)], false);
+        let mut dmso_ds = (*dmso_c13.spectrum).clone();
+        dmso_ds.solvent = "DMSO-d6".into();
+        dmso_c13.spectrum = Arc::new(dmso_ds);
+        let dmso_dept = make_synthetic_13c_doc("DMSO/DEPT135", "deptsp135", &[(14.2, 90.0)], true);
+        let w_dmso = Workspace {
+            docs: vec![dmso_c13, dmso_dept],
+            active: 0,
+            ..Default::default()
+        };
+        assert!(
+            w_dmso.carbon_typing_for(0, 39.52).is_none(),
+            "DMSO-d6 solvent peak must not be falsely typed as quaternary C"
+        );
+        assert_eq!(
+            w_dmso.carbon_typing_for(0, 14.2).unwrap().kind,
+            process::CarbonType::ChOrCh3
+        );
     }
 }

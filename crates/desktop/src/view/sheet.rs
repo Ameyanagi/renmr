@@ -926,7 +926,73 @@ impl Workspace {
                 Signals | Peaks
                     if self.tool != Tool::Pick && d.spectrum.axes[0].nucleus == "13C" =>
                 {
-                    head = vec!["Observation", "Shift (ppm)", "Height (%)"];
+                    let edit_sources = self.carbon_edit_sources(self.active);
+                    let polarity_warnings =
+                        Workspace::carbon_polarity_warnings_from_sources(&edit_sources);
+                    let show_types = !edit_sources.is_empty() || !d.carbon_types.is_empty();
+                    if show_types {
+                        let mut bar = row![].spacing(6).align_y(Center);
+                        if !edit_sources.is_empty() {
+                            let names = edit_sources
+                                .iter()
+                                .map(|(_, s)| {
+                                    if s.inverted {
+                                        format!("{} (±180°)", s.kind.label())
+                                    } else {
+                                        s.kind.label().to_owned()
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            bar = bar.push(sub(format!("Multiplicity · {names}")));
+                        } else {
+                            bar = bar.push(sub("Multiplicity · manual overrides"));
+                        }
+                        for &(src_idx, ref src) in &edit_sources {
+                            if src.kind.is_signed_edited() {
+                                let warn = polarity_warnings
+                                    .iter()
+                                    .find(|(idx, _)| *idx == src_idx)
+                                    .map(|(_, m)| m.as_str());
+                                let (label_txt, color, tip) = if let Some(w_msg) = warn {
+                                    (
+                                        format!(
+                                            "Verify {} polarity · Invert ±180°",
+                                            src.kind.label()
+                                        ),
+                                        WARN,
+                                        w_msg.to_owned(),
+                                    )
+                                } else if src.inverted {
+                                    (
+                                        format!("{} inverted ±180°", src.kind.label()),
+                                        WARN,
+                                        "Flip ±180° sign convention back to standard".to_owned(),
+                                    )
+                                } else {
+                                    (
+                                        format!("Invert {}", src.kind.label()),
+                                        BLUE,
+                                        "Flip ±180° sign convention for this edited spectrum"
+                                            .to_owned(),
+                                    )
+                                };
+                                bar = bar.push(hint(
+                                    button(txt(label_txt, 11.5, color).font(MED))
+                                        .padding([3, 7])
+                                        .style(flat(src.inverted || warn.is_some()))
+                                        .on_press(Msg::ToggleEditPolarity(src_idx)),
+                                    tip,
+                                ));
+                            }
+                        }
+                        sheet = sheet.push(container(bar.wrap()).padding([2, 16]).width(Fill));
+                    }
+                    head = if show_types {
+                        vec!["Observation", "Type", "Shift (ppm)", "Height (%)"]
+                    } else {
+                        vec!["Observation", "Shift (ppm)", "Height (%)"]
+                    };
 
                     let solvent = d.carbon_solvent();
                     for &p in &d.peaks {
@@ -973,17 +1039,38 @@ impl Workspace {
                         } else {
                             label(&note)
                         };
-                        record(
-                            p,
-                            None,
-                            row![
-                                mini(d, p, self.sheet),
-                                obs,
-                                cell(shift(p)),
-                                cell(format!("{:.1}", d.carbon_height(p)))
-                            ],
-                            None,
-                        );
+                        let mut content = row![mini(d, p, self.sheet), obs];
+                        if show_types {
+                            let type_cell: El<'_> = if let Some(t) =
+                                self.carbon_typing_from_sources(self.active, p, &edit_sources)
+                            {
+                                let color = if t.kind.is_unambiguous() { TEAL } else { WARN };
+                                let mut tip = t.evidence.join(" · ");
+                                if let Some(c) = &t.caution {
+                                    if !tip.is_empty() {
+                                        tip.push('\n');
+                                    }
+                                    tip.push_str(c);
+                                }
+                                let mut badge =
+                                    txt(t.kind.code(), 12.5, color).width(Fill).align_x(Right);
+                                if t.kind.is_unambiguous() {
+                                    badge = badge.font(MED);
+                                }
+                                if tip.is_empty() {
+                                    badge.into()
+                                } else {
+                                    hint(badge, tip)
+                                }
+                            } else {
+                                cell("—")
+                            };
+                            content = content.push(type_cell);
+                        }
+                        content = content
+                            .push(cell(shift(p)))
+                            .push(cell(format!("{:.1}", d.carbon_height(p))));
+                        record(p, None, content, None);
                     }
                 }
                 Residual => {

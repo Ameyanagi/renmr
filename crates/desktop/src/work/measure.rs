@@ -359,6 +359,33 @@ impl Document {
         } else if dropped_manual > 1 {
             notes.push(format!("{dropped_manual} manual assignments cleared"));
         }
+
+        let mut next_carbon_types: Vec<(f64, process::CarbonType)> = Vec::new();
+        let mut dropped_carbon_types = 0usize;
+        for &(ppm, ty) in &self.carbon_types {
+            let shifted = ppm + offset;
+            let anchor = self
+                .peaks
+                .iter()
+                .copied()
+                .filter(|&p| (p - shifted).abs() <= tol * 2.0)
+                .min_by(|a, b| (a - shifted).abs().total_cmp(&(b - shifted).abs()));
+            if let Some(a) = anchor {
+                if !next_carbon_types.iter().any(|&(p, _)| (p - a).abs() <= tol) {
+                    next_carbon_types.push((a, ty));
+                }
+            } else {
+                dropped_carbon_types += 1;
+            }
+        }
+        self.carbon_types = next_carbon_types;
+        if dropped_carbon_types == 1 {
+            notes.push("1 carbon multiplicity override cleared".to_owned());
+        } else if dropped_carbon_types > 1 {
+            notes.push(format!(
+                "{dropped_carbon_types} carbon multiplicity overrides cleared"
+            ));
+        }
         notes
     }
 

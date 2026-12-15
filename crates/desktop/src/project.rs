@@ -125,6 +125,12 @@ struct SavedDoc {
     volume_reference: Option<usize>,
     #[serde(default = "default_volume_units")]
     volume_units: usize,
+    #[serde(default)]
+    carbon_types: Vec<(f64, renmr::process::CarbonType)>,
+    #[serde(default)]
+    invert_edit_sign: bool,
+    #[serde(default)]
+    edit_role: renmr::process::CarbonEditRole,
     integral_units: Option<usize>,
     integral_basis: SavedAreaBasis,
     region_reference: Option<usize>,
@@ -281,6 +287,9 @@ pub(crate) fn prepare_save(w: &Workspace) -> Result<PendingSave> {
             volumes_2d: d.volumes_2d.clone(),
             volume_reference: d.volume_reference,
             volume_units: d.volume_units,
+            carbon_types: d.carbon_types.clone(),
+            invert_edit_sign: d.invert_edit_sign,
+            edit_role: d.edit_role,
             integral_units: d.integral_units,
             integral_basis: d.integral_basis.into(),
             region_reference: d.region_reference,
@@ -462,6 +471,18 @@ pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
         if saved.volume_units == 0 || saved.volume_units > 999 {
             return Err(format!("Invalid 2D volume units in experiment {label}."));
         }
+        if saved.carbon_types.len() > 2048 {
+            return Err(format!(
+                "Too many carbon multiplicity overrides in experiment {label}."
+            ));
+        }
+        for &(ppm, ty) in &saved.carbon_types {
+            if !ppm.is_finite() || !ty.is_unambiguous() {
+                return Err(format!(
+                    "Invalid carbon multiplicity override in experiment {label}."
+                ));
+            }
+        }
     }
 
     let datasets = read_datasets(bytes, manifest.docs.len())?;
@@ -546,6 +567,42 @@ pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
         }) {
             notes.push(format!("{}: {note}", doc.name));
         }
+        let is_1d_13c = !is_2d
+            && doc.spectrum.axes[0]
+                .nucleus
+                .trim_start_matches('^')
+                .eq_ignore_ascii_case("13C");
+        let is_2d_hc = is_2d
+            && doc.spectrum.axes[0]
+                .nucleus
+                .trim_start_matches('^')
+                .eq_ignore_ascii_case("1H")
+            && doc.spectrum.axes[1]
+                .nucleus
+                .trim_start_matches('^')
+                .eq_ignore_ascii_case("13C");
+        if !saved.carbon_types.is_empty() && !is_1d_13c {
+            return Err(format!(
+                "Carbon multiplicity overrides can only belong to a 1D ¹³C experiment (experiment {label})."
+            ));
+        }
+        let role_valid = match saved.edit_role {
+            renmr::process::CarbonEditRole::Auto | renmr::process::CarbonEditRole::Standard => true,
+            renmr::process::CarbonEditRole::Dept135
+            | renmr::process::CarbonEditRole::Dept90
+            | renmr::process::CarbonEditRole::Dept45
+            | renmr::process::CarbonEditRole::DeptQ135
+            | renmr::process::CarbonEditRole::Apt => is_1d_13c,
+            renmr::process::CarbonEditRole::EditedHsqc | renmr::process::CarbonEditRole::Hsqc => {
+                is_2d_hc
+            }
+        };
+        if !role_valid {
+            return Err(format!(
+                "Incompatible carbon editing role '{}' for experiment {label}.",
+                saved.edit_role.label()
+            ));
+        }
         if is_2d {
             doc.f2_trace = saved.f2_trace;
             doc.f1_trace = saved.f1_trace;
@@ -553,7 +610,14 @@ pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
             doc.volumes_2d = saved.volumes_2d;
             doc.volume_reference = saved.volume_reference;
             doc.recompute_volumes_2d(0.0, 0.0);
+        } else if is_1d_13c {
+            doc.carbon_types = saved.carbon_types;
         }
+        doc.edit_role = saved.edit_role;
+        doc.invert_edit_sign = saved.invert_edit_sign
+            && doc
+                .effective_edit_kind()
+                .is_some_and(renmr::process::CarbonEditKind::is_signed_edited);
 
         if saved.view.x[0].is_finite()
             && saved.view.x[1].is_finite()

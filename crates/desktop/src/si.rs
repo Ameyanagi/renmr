@@ -42,6 +42,7 @@ pub struct SiOptions {
     pub exclude_tagged: bool,
     pub hide_trace: bool,
     pub include_assignments: bool,
+    pub include_carbon_types: bool,
     pub all_linked_1d: bool,
 }
 
@@ -52,6 +53,7 @@ impl Default for SiOptions {
             exclude_tagged: true,
             hide_trace: false,
             include_assignments: true,
+            include_carbon_types: true,
             all_linked_1d: false,
         }
     }
@@ -113,6 +115,7 @@ struct ProtonEntry {
 #[derive(Clone, Debug)]
 struct HeteroEntry {
     ppm: f64,
+    carbon_type: Option<renmr::process::CarbonType>,
     assignment: Option<String>,
 }
 
@@ -122,18 +125,27 @@ pub fn generate(w: &Workspace, opts: SiOptions) -> SiOutput {
     let Some(active) = w.docs.get(w.active) else {
         return SiOutput::default();
     };
-    let docs: Vec<&Document> = if opts.all_linked_1d {
-        let mut list: Vec<&Document> = w
+    let docs: Vec<(usize, &Document)> = if opts.all_linked_1d {
+        let mut list: Vec<(usize, &Document)> = w
             .docs
             .iter()
             .enumerate()
             .filter(|(i, d)| d.spectrum.axes.len() == 1 && (*i == w.active || w.is_linked(d)))
-            .map(|(_, d)| d)
             .collect();
-        list.sort_by_key(|d| nucleus_order(&d.spectrum.axes[0].nucleus));
+        let has_broadband_13c = list.iter().any(|(_, d)| {
+            d.spectrum.axes[0]
+                .nucleus
+                .trim_start_matches('^')
+                .eq_ignore_ascii_case("13C")
+                && d.effective_edit_kind().is_none()
+        });
+        if has_broadband_13c {
+            list.retain(|(i, d)| *i == w.active || d.effective_edit_kind().is_none());
+        }
+        list.sort_by_key(|(_, d)| nucleus_order(&d.spectrum.axes[0].nucleus));
         list
     } else if active.spectrum.axes.len() == 1 {
-        vec![active]
+        vec![(w.active, active)]
     } else {
         let mut out = SiOutput::default();
         out.warnings.push(
@@ -145,8 +157,8 @@ pub fn generate(w: &Workspace, opts: SiOptions) -> SiOutput {
 
     let mut out = SiOutput::default();
     let mut paragraphs = Vec::new();
-    for doc in docs {
-        let single = generate_document(doc, w.molecule.as_ref(), opts);
+    for (doc_idx, doc) in docs {
+        let single = generate_document(doc, Some((w, doc_idx)), w.molecule.as_ref(), opts);
         if !single.text.is_empty() {
             paragraphs.push(single.text);
         }
@@ -215,7 +227,12 @@ fn is_proton_decoupled(d: &Document) -> bool {
     .any(|k| exp.contains(k))
 }
 
-pub fn generate_document(d: &Document, molecule: Option<&Molecule>, opts: SiOptions) -> SiOutput {
+fn generate_document(
+    d: &Document,
+    ws: Option<(&Workspace, usize)>,
+    molecule: Option<&Molecule>,
+    opts: SiOptions,
+) -> SiOutput {
     let mut out = SiOutput::default();
     if d.spectrum.axes.len() != 1 {
         out.warnings
@@ -476,6 +493,22 @@ pub fn generate_document(d: &Document, molecule: Option<&Molecule>, opts: SiOpti
                 "Heteronuclear-coupled {nuc} multiplets (e.g. C–F / P–F) are listed as individual peaks — group split doublets manually."
             ));
         }
+        let carbon_sources = if nuc == "13C" && opts.include_carbon_types {
+            ws.map(|(w, idx)| w.carbon_edit_sources(idx))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if nuc == "13C" && opts.include_carbon_types && !carbon_sources.is_empty() {
+            for (_, warn) in Workspace::carbon_polarity_warnings_from_sources(&carbon_sources) {
+                out.warnings.push(warn);
+            }
+        }
+        let mut ch_ch3_ambiguous = 0usize;
+        let mut c_ch2_ambiguous = 0usize;
+        let mut other_ambiguous = 0usize;
+        let mut out_of_sweep = 0usize;
+        let mut cautioned_typed = 0usize;
         let mut entries = Vec::new();
         for &p in &d.peaks {
             let tagged = d.signal_tag(p);
@@ -485,12 +518,82 @@ pub fn generate_document(d: &Document, molecule: Option<&Molecule>, opts: SiOpti
                 out.excluded_count += 1;
                 continue;
             }
+            let carbon_type = if nuc == "13C" && opts.include_carbon_types {
+                let info = if let Some((w, idx)) = ws {
+                    w.carbon_typing_from_sources(idx, p, &carbon_sources)
+                } else {
+                    d.manual_carbon_type(p)
+                        .map(|kind| crate::work::CarbonTypingInfo {
+                            kind,
+                            manual: true,
+                            evidence: vec!["Confirmed manually".into()],
+                            caution: None,
+                        })
+                };
+                match info {
+                    Some(t) if t.kind.is_unambiguous() => {
+                        if t.caution.is_some() {
+                            cautioned_typed += 1;
+                        }
+                        Some(t.kind)
+                    }
+                    Some(t) => {
+                        match t.kind {
+                            renmr::process::CarbonType::ChOrCh3 => ch_ch3_ambiguous += 1,
+                            renmr::process::CarbonType::COrCh2 => c_ch2_ambiguous += 1,
+                            _ => other_ambiguous += 1,
+                        }
+                        None
+                    }
+                    None => {
+                        if !carbon_sources.is_empty()
+                            && !is_solvent_or_tms(d, p)
+                            && tagged.is_none()
+                            && d.weak_flank_parent(p).is_none()
+                        {
+                            out_of_sweep += 1;
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let assignment = if opts.include_assignments {
                 d.format_manual_atoms(p, None, molecule)
             } else {
                 None
             };
-            entries.push(HeteroEntry { ppm: p, assignment });
+            entries.push(HeteroEntry {
+                ppm: p,
+                carbon_type,
+                assignment,
+            });
+        }
+        if ch_ch3_ambiguous > 0 {
+            out.warnings.push(format!(
+                "{ch_ch3_ambiguous} ¹³C peak(s) have unresolved CH/CH₃ ambiguity from DEPT-135 / edited HSQC — multiplicity label omitted; add DEPT-90 or confirm manually."
+            ));
+        }
+        if c_ch2_ambiguous > 0 {
+            out.warnings.push(format!(
+                "{c_ch2_ambiguous} ¹³C peak(s) have unresolved C/CH₂ ambiguity from APT / DEPTQ — multiplicity label omitted; add DEPT-135 or HSQC."
+            ));
+        }
+        if other_ambiguous > 0 {
+            out.warnings.push(format!(
+                "{other_ambiguous} ¹³C peak(s) have ambiguous or unseparated carbon multiplicity — multiplicity label omitted until resolved."
+            ));
+        }
+        if out_of_sweep > 0 {
+            out.warnings.push(format!(
+                "{out_of_sweep} ¹³C peak(s) lie outside the linked DEPT / HSQC carbon sweep — multiplicity label omitted."
+            ));
+        }
+        if cautioned_typed > 0 {
+            out.warnings.push(format!(
+                "{cautioned_typed} typed ¹³C peak(s) carry a caution (overlap, weak line, or manual/inferred disagreement) — verify before submission."
+            ));
         }
         entries.sort_by(|a, b| b.ppm.total_cmp(&a.ppm));
         out.included_count = entries.len();
@@ -690,13 +793,24 @@ fn format_hetero_si(
         }
         let dec = if two_dec[idx] { 2 } else { 1 };
         s.push_str(&format_shift(e.ppm, dec, style));
+        let mut paren = Vec::new();
+        if let Some(ct) = e.carbon_type {
+            let ct_lbl = match style {
+                SiStyle::Latex => ct.latex_code(),
+                _ => ct.code(),
+            };
+            paren.push(ct_lbl.to_owned());
+        }
         if let Some(a) = &e.assignment {
             let lbl = if style == SiStyle::Latex {
                 escape_latex_text(a)
             } else {
                 a.clone()
             };
-            write!(s, " ({lbl})").unwrap();
+            paren.push(lbl);
+        }
+        if !paren.is_empty() {
+            write!(s, " ({})", paren.join(", ")).unwrap();
         }
     }
     s.push('.');

@@ -52,6 +52,13 @@ pub fn detect_peaks(s: &Dataset) -> PeakDetection {
     detect(s, phase_sensitive(s))
 }
 
+/// Detect both positive and negative 1D extrema regardless of pulse-program metadata.
+/// Used for signed carbon-editing roles (DEPT-135, DEPTQ-135, APT) when `experiment`
+/// metadata did not trigger automatic mixed-sign picking.
+pub fn detect_signed_peaks(s: &Dataset) -> PeakDetection {
+    detect(s, true)
+}
+
 impl PeakDetection {
     /// Return the usual automatic list and sorted sample indices passing the
     /// same filtered height and prominence checks in either polarity. A user
