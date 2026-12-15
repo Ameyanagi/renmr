@@ -65,6 +65,7 @@ pub mod case;
 pub mod extra;
 pub mod jcamp;
 pub mod jeol;
+pub mod nmredata;
 pub mod process;
 pub mod project;
 pub mod reference;

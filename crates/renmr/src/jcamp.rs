@@ -315,6 +315,241 @@ pub fn read(text: &str) -> Result<Dataset> {
     })
 }
 
+/// Sanitize a single-line JCAMP-DX header value so embedded newlines, `##` label
+/// prefixes, or `$$` comment markers (even `$$$`) cannot corrupt the exported file.
+fn sanitize_header(text: &str, max_chars: usize) -> String {
+    let mut s = text.replace(['\r', '\n'], " ");
+    while s.contains("##") {
+        s = s.replace("##", "# #");
+    }
+    while s.contains("$$") {
+        s = s.replace("$$", "$ $");
+    }
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        trimmed.chars().take(max_chars).collect()
+    }
+}
+
+fn fmt_affn_exp(v: f64, decimals: usize) -> String {
+    format!("{v:.decimals$e}").replace('e', "E")
+}
+
+fn channel_scale(values: &[f64]) -> (f64, f64, f64) {
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    let mut max_abs = 0.0_f64;
+    for &v in values {
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+        max_abs = max_abs.max(v.abs());
+    }
+    // Map peak amplitude near 1e8 so scaled samples fit comfortably within signed 32-bit
+    // integers (for full TopSpin / Mnova / NMRium compatibility) with ~8 significant digits.
+    let y_factor = if max_abs > 0.0 {
+        max_abs / 100_000_000.0
+    } else {
+        1.0
+    };
+    (y_factor, min_v, max_v)
+}
+
+fn write_affn_table(out: &mut String, first_hz: f64, step_hz: f64, values: &[f64], y_factor: f64) {
+    use std::fmt::Write as _;
+    let x_decimals = if step_hz.abs() < 1e-2 { 6 } else { 4 };
+    let inv = 1.0 / y_factor;
+    // 5 values per row keeps every AFFN data line within the IUPAC JCAMP-DX 80-character limit.
+    const PER_ROW: usize = 5;
+    for (row_idx, chunk) in values.chunks(PER_ROW).enumerate() {
+        let start = row_idx * PER_ROW;
+        let x = first_hz - start as f64 * step_hz;
+        let _ = write!(out, "{x:.x_decimals$}");
+        for &v in chunk {
+            let q = (v * inv).round() as i64;
+            let _ = write!(out, " {q}");
+        }
+        out.push('\n');
+    }
+}
+
+/// Export a processed 1D NMR spectrum in IUPAC JCAMP-DX 5.00 format (HZ abscissa +
+/// `.SHIFT REFERENCE` per JCAMP-DX for NMR §5.3.1, <= 80-character AFFN lines).
+///
+/// Writes standard `##XYDATA=(X++(Y..Y))` for real-only spectra and
+/// `##NTUPLES=NMR SPECTRUM` with declared page variable `N` and `(X++(R..R))` /
+/// `(X++(I..I))` tables when non-zero imaginary data are present.
+pub fn write(dataset: &Dataset, title: &str) -> Result<String> {
+    use std::fmt::Write as _;
+    if dataset.axes.len() != 1 {
+        return Err("JCAMP-DX export supports 1D spectra only.".into());
+    }
+    if !dataset.processed {
+        return Err("JCAMP-DX export requires a processed 1D spectrum.".into());
+    }
+    let axis = &dataset.axes[0];
+    let n = axis.points;
+    if n < 2 || dataset.data.len() < n {
+        return Err("Insufficient points for JCAMP-DX export.".into());
+    }
+    if !axis.frequency_mhz.is_finite()
+        || axis.frequency_mhz <= 0.0
+        || !axis.width_hz.is_finite()
+        || axis.width_hz <= 0.0
+        || !axis.center_ppm.is_finite()
+    {
+        return Err("Invalid axis calibration for JCAMP-DX export.".into());
+    }
+    let nuc_raw = sanitize_header(axis.nucleus.trim_start_matches('^'), 16);
+    if nuc_raw.is_empty() {
+        return Err("Cannot export JCAMP-DX: observe nucleus is unknown.".into());
+    }
+    let nuc = format!("^{nuc_raw}");
+
+    let slice = &dataset.data[..n];
+    if slice.iter().any(|z| !z.re.is_finite() || !z.im.is_finite()) {
+        return Err("Non-finite sample values cannot be exported to JCAMP-DX.".into());
+    }
+
+    let first_ppm = axis.ppm(0);
+    let last_ppm = axis.ppm(n - 1);
+    let first_hz = first_ppm * axis.frequency_mhz;
+    let last_hz = last_ppm * axis.frequency_mhz;
+    let step_hz = axis.step_ppm() * axis.frequency_mhz;
+    let x_decimals = if step_hz.abs() < 1e-2 { 6 } else { 4 };
+
+    let clean_title = sanitize_header(
+        if title.trim().is_empty() {
+            "ReNMR 1D NMR Spectrum"
+        } else {
+            title
+        },
+        68,
+    );
+
+    let real_vals: Vec<f64> = slice.iter().map(|z| z.re).collect();
+    let has_imag = slice.iter().any(|z| z.im != 0.0);
+
+    let mut out = String::with_capacity(n * 14 + 1024);
+    writeln!(out, "##TITLE={clean_title}").unwrap();
+    writeln!(out, "##JCAMP-DX=5.00").unwrap();
+    writeln!(out, "##DATA TYPE=NMR SPECTRUM").unwrap();
+    writeln!(
+        out,
+        "##DATA CLASS={}",
+        if has_imag { "NTUPLES" } else { "XYDATA" }
+    )
+    .unwrap();
+    writeln!(out, "##ORIGIN=ReNMR {}", env!("CARGO_PKG_VERSION")).unwrap();
+    writeln!(out, "##OWNER=Exported by ReNMR").unwrap();
+    writeln!(out, "##.OBSERVE NUCLEUS={nuc}").unwrap();
+    writeln!(out, "##.OBSERVE FREQUENCY={:.8}", axis.frequency_mhz).unwrap();
+    let exp = sanitize_header(&dataset.experiment, 56);
+    if !exp.is_empty() {
+        writeln!(out, "##.PULSE SEQUENCE={exp}").unwrap();
+    }
+    let sol = sanitize_header(&dataset.solvent, 56);
+    if !sol.is_empty() {
+        writeln!(out, "##.SOLVENT NAME={sol}").unwrap();
+    }
+    let ref_name = if sol.is_empty() {
+        "TMS".to_owned()
+    } else {
+        sol.clone()
+    };
+    writeln!(
+        out,
+        "##.SHIFT REFERENCE=INTERNAL, {ref_name}, 1, {first_ppm:.6}"
+    )
+    .unwrap();
+    if let Some(ns) = dataset.scans {
+        writeln!(out, "##.AVERAGES={ns}").unwrap();
+        writeln!(out, "##$NS={ns}").unwrap();
+    }
+    if let Some(rg) = dataset.receiver_gain
+        && rg.is_finite()
+        && rg > 0.0
+    {
+        writeln!(out, "##$RG={rg:.6}").unwrap();
+    }
+
+    if has_imag {
+        let imag_vals: Vec<f64> = slice.iter().map(|z| z.im).collect();
+        let (r_fac, r_min, r_max) = channel_scale(&real_vals);
+        let (i_fac, i_min, i_max) = channel_scale(&imag_vals);
+        writeln!(out, "##NTUPLES=NMR SPECTRUM").unwrap();
+        writeln!(
+            out,
+            "##VAR_NAME=FREQUENCY, SPECTRUM/REAL, SPECTRUM/IMAG, PAGE NUMBER"
+        )
+        .unwrap();
+        writeln!(out, "##SYMBOL=X, R, I, N").unwrap();
+        writeln!(out, "##VAR_TYPE=INDEPENDENT, DEPENDENT, DEPENDENT, PAGE").unwrap();
+        writeln!(out, "##VAR_FORM=AFFN, AFFN, AFFN, AFFN").unwrap();
+        writeln!(out, "##VAR_DIM={n}, {n}, {n}, 2").unwrap();
+        writeln!(out, "##UNITS=HZ, ARBITRARY UNITS, ARBITRARY UNITS,").unwrap();
+        writeln!(
+            out,
+            "##FIRST={first_hz:.x_decimals$}, {}, {}, 1",
+            fmt_affn_exp(real_vals[0], 8),
+            fmt_affn_exp(imag_vals[0], 8)
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "##LAST={last_hz:.x_decimals$}, {}, {}, 2",
+            fmt_affn_exp(real_vals[n - 1], 8),
+            fmt_affn_exp(imag_vals[n - 1], 8)
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "##MIN={last_hz:.x_decimals$}, {}, {}, 1",
+            fmt_affn_exp(r_min, 8),
+            fmt_affn_exp(i_min, 8)
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "##MAX={first_hz:.x_decimals$}, {}, {}, 2",
+            fmt_affn_exp(r_max, 8),
+            fmt_affn_exp(i_max, 8)
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "##FACTOR=1.0, {}, {}, 1",
+            fmt_affn_exp(r_fac, 10),
+            fmt_affn_exp(i_fac, 10)
+        )
+        .unwrap();
+        writeln!(out, "##PAGE=N=1").unwrap();
+        writeln!(out, "##DATA TABLE=(X++(R..R)), XYDATA").unwrap();
+        write_affn_table(&mut out, first_hz, step_hz, &real_vals, r_fac);
+        writeln!(out, "##PAGE=N=2").unwrap();
+        writeln!(out, "##DATA TABLE=(X++(I..I)), XYDATA").unwrap();
+        write_affn_table(&mut out, first_hz, step_hz, &imag_vals, i_fac);
+        writeln!(out, "##END NTUPLES=NMR SPECTRUM").unwrap();
+    } else {
+        let (y_fac, y_min, y_max) = channel_scale(&real_vals);
+        writeln!(out, "##XUNITS=HZ").unwrap();
+        writeln!(out, "##YUNITS=ARBITRARY UNITS").unwrap();
+        writeln!(out, "##FIRSTX={first_hz:.x_decimals$}").unwrap();
+        writeln!(out, "##LASTX={last_hz:.x_decimals$}").unwrap();
+        writeln!(out, "##NPOINTS={n}").unwrap();
+        writeln!(out, "##XFACTOR=1.0").unwrap();
+        writeln!(out, "##YFACTOR={}", fmt_affn_exp(y_fac, 10)).unwrap();
+        writeln!(out, "##FIRSTY={}", fmt_affn_exp(real_vals[0], 8)).unwrap();
+        writeln!(out, "##MAXY={}", fmt_affn_exp(y_max, 8)).unwrap();
+        writeln!(out, "##MINY={}", fmt_affn_exp(y_min, 8)).unwrap();
+        writeln!(out, "##XYDATA=(X++(Y..Y))").unwrap();
+        write_affn_table(&mut out, first_hz, step_hz, &real_vals, y_fac);
+    }
+    writeln!(out, "##END=").unwrap();
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,5 +714,100 @@ mod tests {
             assert!(decode(rows, 3, 0., 1., 1.).is_err(), "{rows:?}");
         }
         assert!(read(&SPECTRUM.replace("NMR SPECTRUM", "NMR FID")).is_err());
+    }
+
+    #[test]
+    fn write_real_and_complex_1d_round_trips_losslessly() {
+        let n = 1024usize;
+        let axis = Axis {
+            nucleus: "13C".into(),
+            points: n,
+            width_hz: 220.0 * 125.77,
+            frequency_mhz: 125.77,
+            center_ppm: 110.0,
+            ..Axis::default()
+        };
+        let mut real_data = vec![C::new(0.0, 0.0); n];
+        for (i, slot) in real_data.iter_mut().enumerate() {
+            let p = axis.ppm(i);
+            slot.re = 500.0 / (1.0 + ((p - 172.0) / 0.2).powi(2))
+                - 320.0 / (1.0 + ((p - 42.0) / 0.2).powi(2));
+        }
+        let ds_real = Dataset {
+            vendor: "Bruker".into(),
+            experiment: "deptsp135\n##END=".into(),
+            solvent: "CDCl3".into(),
+            scans: Some(256),
+            receiver_gain: Some(128.5),
+            axes: vec![axis.clone()],
+            data: real_data.clone(),
+            processed: true,
+            ..Default::default()
+        };
+        let text = write(&ds_real, "My\n##FAKE=1 $$$ title").expect("write real jcamp");
+        assert!(text.contains("##DATA CLASS=XYDATA"));
+        assert!(text.contains("##XUNITS=HZ"));
+        assert!(text.contains("##.SHIFT REFERENCE=INTERNAL, CDCl3, 1,"));
+        assert!(text.contains("##.AVERAGES=256"));
+        assert!(!text.contains("\n##FAKE="));
+        assert!(!text.contains("$$"));
+        assert!(
+            text.lines().all(|l| l.len() <= 80),
+            "every JCAMP line must be <= 80 chars"
+        );
+        let back = read(&text).expect("read back real jcamp");
+        assert!(back.processed);
+        assert_eq!(back.axes[0].nucleus, "13C");
+        assert_eq!(back.axes[0].points, n);
+        assert!((back.axes[0].center_ppm - axis.center_ppm).abs() < 1e-5);
+        assert!((back.axes[0].width_hz - axis.width_hz).abs() < 1e-2);
+        assert_eq!(back.scans, Some(256));
+        assert_eq!(back.solvent, "CDCl3");
+        for (a, b) in ds_real.data.iter().zip(&back.data) {
+            assert!(
+                (a.re - b.re).abs() < 1e-4,
+                "re mismatch: {} vs {}",
+                a.re,
+                b.re
+            );
+        }
+
+        // Complex 1D spectrum round-trips BOTH real and imaginary channels via NTUPLES with declared N
+        let mut cplx_data = real_data;
+        for (i, slot) in cplx_data.iter_mut().enumerate() {
+            let p = axis.ppm(i);
+            slot.im = 200.0 * ((p - 172.0) / 0.2) / (1.0 + ((p - 172.0) / 0.2).powi(2));
+        }
+        let ds_cplx = Dataset {
+            data: cplx_data,
+            ..ds_real.clone()
+        };
+        let cplx_text = write(&ds_cplx, "Complex 13C").expect("write complex jcamp");
+        assert!(cplx_text.contains("##DATA CLASS=NTUPLES"));
+        assert!(cplx_text.contains("##SYMBOL=X, R, I, N"));
+        assert!(cplx_text.contains("##DATA TABLE=(X++(R..R)), XYDATA"));
+        assert!(
+            cplx_text.lines().all(|l| l.len() <= 80),
+            "every NTUPLES line must be <= 80 chars"
+        );
+        let back_cplx = read(&cplx_text).expect("read back complex jcamp");
+        for (a, b) in ds_cplx.data.iter().zip(&back_cplx.data) {
+            assert!((a.re - b.re).abs() < 1e-4);
+            assert!((a.im - b.im).abs() < 1e-4);
+        }
+
+        // Reject raw FID, 2D, unknown nucleus, and NaN
+        let mut raw = ds_real.clone();
+        raw.processed = false;
+        assert!(write(&raw, "raw").is_err());
+        let mut no_nuc = ds_real.clone();
+        no_nuc.axes[0].nucleus.clear();
+        assert!(write(&no_nuc, "nonuc").is_err());
+        let mut two_d = ds_real.clone();
+        two_d.axes.push(axis);
+        assert!(write(&two_d, "2d").is_err());
+        let mut bad = ds_real;
+        bad.data[10].re = f64::NAN;
+        assert!(write(&bad, "nan").is_err());
     }
 }
