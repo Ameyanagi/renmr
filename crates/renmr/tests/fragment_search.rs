@@ -16,6 +16,7 @@ fn find_inequivalent_pair_in_the_presence_of_a_dominant_singlet() {
                 count: 1,
                 sigma_ppm: 0.,
                 pinned: false,
+                copies: 1,
             })
             .to_vec(),
         couplings: [(0, 1, 8.5), (0, 2, 3.8), (1, 2, -13.)]
@@ -73,6 +74,7 @@ fn five_spin_trace() -> (System, Vec<f64>, Vec<f64>) {
                 count: 1,
                 sigma_ppm: 0.,
                 pinned: false,
+                copies: 1,
             })
             .to_vec(),
         couplings: [
@@ -185,6 +187,7 @@ fn strongly_coupled_abx_in_two_envelopes() {
                 count: 1,
                 sigma_ppm: 0.,
                 pinned: false,
+                copies: 1,
             })
             .to_vec(),
         couplings: [(0, 1, 5.8), (0, 2, 10.2), (1, 2, -13.2)]

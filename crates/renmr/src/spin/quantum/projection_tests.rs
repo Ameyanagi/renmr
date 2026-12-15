@@ -10,6 +10,7 @@ fn system(sites: &[(f64, usize)], edges: &[(usize, usize, f64)]) -> System {
                 count,
                 sigma_ppm: 0.,
                 pinned: true,
+                copies: 1,
             })
             .collect(),
         couplings: edges

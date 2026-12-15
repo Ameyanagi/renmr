@@ -50,10 +50,16 @@ impl Prediction {
         // on the pooled prediction. The a/b labels have no stereochemical meaning.
         start.spins[i].ppm -= 0.02;
         start.spins[b].ppm += 0.02;
+        // Both halves keep the parent of every symmetry copy.
         let ids = &mut self.atom_ids[i];
         let parent = ids[0];
-        let explicit = ids.split_off(1);
-        self.atom_ids.push(vec![parent]);
+        let size = (ids.len() / self.system.spins[i].copies).max(1);
+        let (parents, explicit): (Vec<_>, Vec<_>) =
+            ids.iter().enumerate().partition(|(k, _)| k % size == 0);
+        let [parents, explicit] =
+            [parents, explicit].map(|v| v.into_iter().map(|(_, &id)| id).collect::<Vec<_>>());
+        *ids = parents.clone();
+        self.atom_ids.push(parents);
         let mut warning = format!(
             "Split parent {parent} into two proton sites. Labels a/b do not assign stereochemistry."
         );
@@ -66,10 +72,27 @@ impl Prediction {
 }
 
 impl Molecule {
-    /// Generate one site per parent atom. Attached protons are pooled,
-    /// including potentially diastereotopic pairs. The carbon model assumes
-    /// proton decoupling and ignores isotope satellites and relaxation.
+    /// Generate empirical starting spin parameters for ¹H or ¹³C. For ¹H,
+    /// neutral sp³ CH₂ carbons inside diastereotopic 5–8 membered saturated
+    /// rings (or 4–8 membered single-face haptic-coordinated rings with at most
+    /// 8 ring protons) are automatically split into individual proton sites with
+    /// geminal and per-H 3D Karplus priors; other attached protons remain pooled.
+    /// Symmetry-equivalent groups in separate, mutually uncoupled spin systems
+    /// with identical priors share one site with a copy count.
+    /// The carbon model assumes proton decoupling and ignores isotope
+    /// satellites and relaxation.
     pub fn predict(&self, nucleus: &str) -> Result<Prediction> {
+        self.predict_inner(nucleus, true)
+    }
+
+    /// Generate one pooled site per parent atom (without automatic ring CH₂
+    /// splitting or symmetry copies). Used by structure screens and
+    /// parent-level merges.
+    pub fn predict_pooled(&self, nucleus: &str) -> Result<Prediction> {
+        self.predict_inner(nucleus, false)
+    }
+
+    fn predict_inner(&self, nucleus: &str, auto_split_rings: bool) -> Result<Prediction> {
         let nucleus = crate::canonical_nucleus(nucleus);
         let proton = match nucleus {
             "1H" => true,
@@ -94,6 +117,8 @@ impl Molecule {
         let mut spins = vec![];
         let mut atom_ids = vec![];
         let mut parents = vec![];
+        let mut implicit_h_index: Vec<Option<usize>> = vec![];
+        let mut split_ordinal: Vec<Option<u8>> = vec![];
         let mut exchange = false;
         let mut pooled = vec![false; self.atoms.len()];
         let mut haptic_cp_ring = vec![false; self.atoms.len()];
@@ -170,9 +195,12 @@ impl Molecule {
                             sigma_ppm: 1.0,
                             count: 15,
                             pinned: false,
+                            copies: 1,
                         });
                         parents.push(methyls[0]);
                         atom_ids.push(ids);
+                        implicit_h_index.push(None);
+                        split_ordinal.push(None);
                         continue;
                     }
                     let all_ch = att.members.iter().all(|&c| {
@@ -194,9 +222,12 @@ impl Molecule {
                             sigma_ppm: 1.5,
                             count: 5,
                             pinned: false,
+                            copies: 1,
                         });
                         parents.push(att.members[0]);
                         atom_ids.push(ids);
+                        implicit_h_index.push(None);
+                        split_ordinal.push(None);
                         continue;
                     }
                     for &c in &att.members {
@@ -245,9 +276,12 @@ impl Molecule {
                         sigma_ppm,
                         count: 3 * methyls.len(),
                         pinned: false,
+                        copies: 1,
                     });
                     parents.push(methyls[0]);
                     atom_ids.push(ids);
+                    implicit_h_index.push(None);
+                    split_ordinal.push(None);
                 }
             }
         }
@@ -258,6 +292,12 @@ impl Molecule {
                     .into(),
             );
         }
+        let split_ring_ch2 = if proton && auto_split_rings {
+            self.diastereotopic_ring_methylenes(&graph, &pooled)
+        } else {
+            vec![false; self.atoms.len()]
+        };
+        let mut auto_split = 0usize;
         let mut bridging_hydride = false;
         for (i, atom) in self.atoms.iter().enumerate() {
             if proton && pooled[i] {
@@ -276,12 +316,15 @@ impl Molecule {
                 bridging_hydride = true;
                 spins.push(Spin {
                     ppm: -12.0,
-                    sigma_ppm: 8.0,
+                    sigma_ppm: 3.2,
                     count: 1,
                     pinned: false,
+                    copies: 1,
                 });
                 parents.push(i);
                 atom_ids.push(ids);
+                implicit_h_index.push(None);
+                split_ordinal.push(None);
                 continue;
             }
             let count = if proton {
@@ -309,25 +352,87 @@ impl Molecule {
                 if haptic_cp_ring[i] {
                     (4.8, 1.5)
                 } else if haptic_pi2[i] {
-                    (2.2, 2.0)
+                    (1.8, 1.0)
                 } else {
                     h
                 }
             } else {
                 c
             };
+            if proton
+                && split_ring_ch2[i]
+                && count == 2
+                && (ids.len() == 3 || (ids.len() == 1 && atom.hydrogens == 2))
+            {
+                let split_sigma = sigma_ppm.hypot(0.25);
+                let explicit = ids.len() == 3;
+                let (d_a, d_b) = if explicit {
+                    let ja = self.max_ring_vicinal_j(i, Some(ids[1]), None, &graph);
+                    let jb = self.max_ring_vicinal_j(i, Some(ids[2]), None, &graph);
+                    match (ja, jb) {
+                        (Some(a), Some(b)) if a - b >= 2.0 => (-0.25, 0.25),
+                        (Some(a), Some(b)) if b - a >= 2.0 => (0.25, -0.25),
+                        _ => (-0.12, 0.12),
+                    }
+                } else {
+                    let ja = self.max_ring_vicinal_j(i, None, Some(0), &graph);
+                    let jb = self.max_ring_vicinal_j(i, None, Some(1), &graph);
+                    match (ja, jb) {
+                        (Some(a), Some(b)) if a - b >= 2.0 => (-0.25, 0.25),
+                        (Some(a), Some(b)) if b - a >= 2.0 => (0.25, -0.25),
+                        _ => (-0.15, 0.15),
+                    }
+                };
+                let ids_a = if explicit {
+                    vec![atom.id, ids[1]]
+                } else {
+                    vec![atom.id]
+                };
+                let ids_b = if explicit {
+                    vec![atom.id, ids[2]]
+                } else {
+                    vec![atom.id]
+                };
+                spins.push(Spin {
+                    ppm: ppm + d_a,
+                    sigma_ppm: split_sigma,
+                    count: 1,
+                    pinned: false,
+                    copies: 1,
+                });
+                parents.push(i);
+                atom_ids.push(ids_a);
+                implicit_h_index.push((!explicit).then_some(0));
+                split_ordinal.push(Some(0));
+                spins.push(Spin {
+                    ppm: ppm + d_b,
+                    sigma_ppm: split_sigma,
+                    count: 1,
+                    pinned: false,
+                    copies: 1,
+                });
+                parents.push(i);
+                atom_ids.push(ids_b);
+                implicit_h_index.push((!explicit).then_some(1));
+                split_ordinal.push(Some(1));
+                auto_split += 1;
+                continue;
+            }
             spins.push(Spin {
                 ppm,
                 sigma_ppm,
                 count,
                 pinned: false,
+                copies: 1,
             });
             parents.push(i);
             atom_ids.push(ids);
+            implicit_h_index.push(None);
+            split_ordinal.push(None);
         }
         if bridging_hydride {
             warnings.push(
-                "Bridging metal hydrides (M–H–M) start at −12 ± 8 ppm; verify assignment and couplings."
+                "Bridging metal hydrides (M–H–M) start at −12 ± 3.2 ppm (−23.2 to −0.8 ppm search window); verify assignment and couplings."
                     .into(),
             );
         }
@@ -338,14 +443,33 @@ impl Molecule {
         }
         let mut couplings = vec![];
         if proton {
-            warnings.push("Empirical ¹H shifts start with one site per parent. The initial model omits most long-range couplings.".into());
+            if auto_split > 0 {
+                warnings.push(format!(
+                    "Empirical ¹H shifts automatically split {auto_split} diastereotopic ring CH₂ site(s) into individual proton spins with geminal coupling; other parents stay pooled."
+                ));
+            } else {
+                warnings.push("Empirical ¹H shifts start with one site per parent. The initial model omits most long-range couplings.".into());
+            }
             if exchange {
                 warnings.push("Exchangeable OH/NH/SH positions and integrals can vary. Their couplings are omitted.".into());
             }
             let mut geometric = 0;
+            let mut w_couplings = 0;
             for (b, &j) in parents.iter().enumerate() {
                 for (a, &i) in parents[..b].iter().enumerate() {
                     if self.atoms[i].element != "C" || self.atoms[j].element != "C" {
+                        continue;
+                    }
+                    if i == j {
+                        let alpha_o = graph[i]
+                            .iter()
+                            .any(|&(k, o)| o == 1 && self.atoms[k].element == "O");
+                        couplings.push(Coupling {
+                            a,
+                            b,
+                            hz: if alpha_o { -10.0 } else { -13.0 },
+                            sigma_hz: 3.5,
+                        });
                         continue;
                     }
                     let aromatic = self.atoms[i].aromatic && self.atoms[j].aromatic;
@@ -363,17 +487,26 @@ impl Molecule {
                                 .iter()
                                 .all(|&k| graph[k].iter().all(|&(_, o)| o == 1));
                             if saturated
-                                && let Some(hz) = self.vicinal(
+                                && let Some(hz) = self.vicinal_indexed(
                                     &atom_ids[a],
                                     &atom_ids[b],
                                     spins[a].count,
                                     spins[b].count,
+                                    implicit_h_index[a],
+                                    implicit_h_index[b],
                                 )
                             {
                                 geometric += 1;
                                 (hz, 1.8)
                             } else {
-                                (7., 2.)
+                                match (split_ordinal[a], split_ordinal[b]) {
+                                    (Some(x), Some(y)) if x == y => (9.5, 3.0),
+                                    (Some(_), Some(_)) => (5.5, 3.0),
+                                    // Ordinal 0 starts upfield (axial-like, larger ³J), matching the 3D rule.
+                                    (Some(0), None) | (None, Some(0)) => (9.5, 3.0),
+                                    (Some(1), None) | (None, Some(1)) => (5.5, 3.0),
+                                    _ => (7., 2.),
+                                }
                             }
                         }
                         None if aromatic
@@ -382,6 +515,41 @@ impl Molecule {
                             }) =>
                         {
                             (1.7, 0.8)
+                        }
+                        None if !self.conformers.is_empty()
+                            && spins[a].count == 1
+                            && spins[b].count == 1
+                            && split_ring_ch2[i].max(split_ring_ch2[j])
+                            && !self.atoms[i].aromatic
+                            && !self.atoms[j].aromatic
+                            && graph[i].iter().all(|&(_, o)| o == 1)
+                            && graph[j].iter().all(|&(_, o)| o == 1) =>
+                        {
+                            // Detect rigid 3D all-trans W-coupling (⁴J_W ≈ 1.8 Hz) across a
+                            // shared saturated ring carbon C_i–C_m–C_j when both H–C–C–C
+                            // dihedrals exceed 145° in every populated conformer.
+                            let shared_mid = graph[i].iter().find_map(|&(m, o1)| {
+                                (o1 == 1
+                                    && self.atoms[m].element == "C"
+                                    && !self.atoms[m].aromatic
+                                    && graph[m].iter().all(|&(_, o)| o == 1)
+                                    && graph[j].iter().any(|&(l, o2)| l == m && o2 == 1))
+                                .then_some(m)
+                            });
+                            if let Some(mid) = shared_mid
+                                && self.is_planar_w_path(
+                                    &atom_ids[a],
+                                    &atom_ids[b],
+                                    self.atoms[mid].id,
+                                    implicit_h_index[a],
+                                    implicit_h_index[b],
+                                )
+                            {
+                                w_couplings += 1;
+                                (1.8, 1.0)
+                            } else {
+                                continue;
+                            }
                         }
                         _ => continue,
                     };
@@ -393,17 +561,31 @@ impl Molecule {
             } else if !couplings.is_empty() {
                 warnings.push("Empirical couplings. No complete sp³ H–C–C–H geometry used.".into());
             }
+            if w_couplings > 0 {
+                warnings.push(format!(
+                    "Included {w_couplings} four-bond 3D W-coupling prior(s) (1.8 ± 1.0 Hz) for rigid trans-coplanar H–C–C–C–H paths."
+                ));
+            }
         } else {
             warnings.push(
                 "Broad ¹³C priors assume ¹H decoupling. Equal intensities are schematic.".into(),
             );
         }
+        let mut system = System {
+            spins,
+            couplings,
+            linewidth_hz: 1.,
+        };
+        if proton && auto_split_rings {
+            let pooled = self.pool_copies(&mut system, &mut atom_ids);
+            if pooled > 0 {
+                warnings.push(format!(
+                    "Pooled {pooled} symmetry-equivalent site(s) from separate, uncoupled spin systems into shared sites with a copy count. Equivalent groups are assumed isochronous."
+                ));
+            }
+        }
         Ok(Prediction {
-            system: System {
-                spins,
-                couplings,
-                linewidth_hz: 1.,
-            },
+            system,
             atom_ids,
             warnings,
             revision: self.revision.clone(),
@@ -494,6 +676,17 @@ impl Molecule {
                 }
             }
         }
+        let metal_bound = |idx: usize| -> bool {
+            g[idx]
+                .iter()
+                .any(|&(m, _)| is_metal(&self.atoms[m].element))
+                || self.attachments.iter().any(|att| {
+                    att.endpoint
+                        .is_some_and(|e| is_metal(&self.atoms[e].element))
+                        && att.members.contains(&idx)
+                })
+        };
+        let mut sigma_override: Option<f64> = None;
         let (h, c) = if carbonyl(i) {
             let ester = attached(i, "O", 1) || attached(i, "N", 1);
             (
@@ -548,7 +741,20 @@ impl Molecule {
                 },
             )
         } else if attached(i, "N", 1) {
-            (2.8, 46.)
+            if let Some(im_n) = g[i].iter().find_map(|&(j, o)| {
+                (o == 1
+                    && self.atoms[j].element == "N"
+                    && !self.atoms[j].aromatic
+                    && g[j]
+                        .iter()
+                        .any(|&(k, o2)| o2 == 2 && self.atoms[k].element == "C"))
+                .then_some(j)
+            }) {
+                sigma_override = Some(if metal_bound(im_n) { 0.65 } else { 0.55 });
+                (3.5, 52.)
+            } else {
+                (2.8, 46.)
+            }
         } else if attached(i, "F", 1) {
             (4.5, 82.)
         } else if attached(i, "Cl", 1) || attached(i, "Br", 1) || attached(i, "I", 1) {
@@ -565,6 +771,17 @@ impl Molecule {
                     self.atoms[j].element == "C" && !self.atoms[j].aromatic && attached(j, "C", 2)
                 })
                 .count();
+            let imine_pair = g[i].iter().find_map(|&(j, _)| {
+                (self.atoms[j].element == "C" && !self.atoms[j].aromatic)
+                    .then(|| {
+                        g[j].iter()
+                            .find(|&&(k, o)| {
+                                o == 2 && self.atoms[k].element == "N" && !self.atoms[k].aromatic
+                            })
+                            .map(|&(k, _)| (j, k))
+                    })
+                    .flatten()
+            });
             if acyl >= 2 {
                 (3.4, 50.)
             } else if acyl == 1 {
@@ -582,18 +799,35 @@ impl Molecule {
                     2 => (2.05, 30.),
                     _ => (2.2, 35.),
                 }
+            } else if let Some((im_c, im_n)) = imine_pair {
+                sigma_override = Some(if metal_bound(im_c) || metal_bound(im_n) {
+                    0.65
+                } else {
+                    0.55
+                });
+                (if heavy == 1 { 2.05 } else { 2.35 }, 32.)
             } else if heavy == 1 {
                 let beta = g[i]
                     .iter()
                     .any(|&(j, _)| attached(j, "O", 1) || attached(j, "N", 1));
                 (if beta { 1.25 } else { 0.95 }, 14.)
             } else if heavy == 2 {
-                (1.4, 28.)
+                let beta_carbonyl = g[i].iter().any(|&(j, _)| {
+                    self.atoms[j].element == "C"
+                        && !self.atoms[j].aromatic
+                        && g[j].iter().any(|&(k, _)| k != i && carbonyl(k))
+                });
+                (if beta_carbonyl { 1.65 } else { 1.4 }, 28.)
             } else {
                 (1.7, 35.)
             }
         };
-        ((h, if atom.charge == 0 { 0.45 } else { 1. }), (c, 10.))
+        let sigma_h = if atom.charge == 0 {
+            sigma_override.unwrap_or(0.45)
+        } else {
+            1.
+        };
+        ((h, sigma_h), (c, 10.))
     }
 
     // Traverse within a ring, accounting for the position of aza sites,
@@ -687,19 +921,33 @@ impl Molecule {
 
     /// Average J, never the angle. Every populated conformer must supply
     /// every proton of both sites or the empirical fallback applies.
-    fn vicinal(&self, a: &[u64], b: &[u64], na: usize, nb: usize) -> Option<f64> {
+    /// `idx_a` / `idx_b` select a single proton from `c.hydrogens` when an
+    /// implicit-H ring CH₂ has been split into individual sites.
+    fn vicinal_indexed(
+        &self,
+        a: &[u64],
+        b: &[u64],
+        na: usize,
+        nb: usize,
+        idx_a: Option<usize>,
+        idx_b: Option<usize>,
+    ) -> Option<f64> {
         let mut sum = 0.;
         let mut total = 0.;
         for c in self.conformers.iter().filter(|c| c.weight > 0.) {
-            let protons = |ids: &[u64]| -> Option<Vec<Point3>> {
+            let protons = |ids: &[u64], implicit_idx: Option<usize>| -> Option<Vec<Point3>> {
+                if let Some(k) = implicit_idx {
+                    let pts = c.hydrogens.get(&ids[0])?;
+                    return pts.get(k).copied().map(|p| vec![p]);
+                }
                 let mut points = c.hydrogens.get(&ids[0]).cloned().unwrap_or_default();
                 for id in &ids[1..] {
                     points.push(*c.xyz.get(id)?);
                 }
                 Some(points)
             };
-            let ha = protons(a)?;
-            let hb = protons(b)?;
+            let ha = protons(a, idx_a)?;
+            let hb = protons(b, idx_b)?;
             if ha.len() != na || hb.len() != nb {
                 return None;
             }
@@ -714,18 +962,393 @@ impl Molecule {
             .then_some(sum / total)
             .filter(|x| x.is_finite())
     }
+
+    fn is_planar_w_path(
+        &self,
+        a: &[u64],
+        b: &[u64],
+        mid_id: u64,
+        idx_a: Option<usize>,
+        idx_b: Option<usize>,
+    ) -> bool {
+        let mut seen = false;
+        for c in self.conformers.iter().filter(|c| c.weight > 0.) {
+            let single_h = |ids: &[u64], implicit_idx: Option<usize>| -> Option<Point3> {
+                if let Some(k) = implicit_idx {
+                    return c.hydrogens.get(&ids[0])?.get(k).copied();
+                }
+                if ids.len() == 2 {
+                    return c.xyz.get(&ids[1]).copied();
+                }
+                let pts = c.hydrogens.get(&ids[0])?;
+                (pts.len() == 1).then(|| pts[0])
+            };
+            let (Some(ha), Some(hb), Some(ca), Some(cm), Some(cb)) = (
+                single_h(a, idx_a),
+                single_h(b, idx_b),
+                c.xyz.get(&a[0]).copied(),
+                c.xyz.get(&mid_id).copied(),
+                c.xyz.get(&b[0]).copied(),
+            ) else {
+                return false;
+            };
+            let (Some(cos1), Some(cos2)) =
+                (dihedral_cos(ha, ca, cm, cb), dihedral_cos(ca, cm, cb, hb))
+            else {
+                return false;
+            };
+            // Both H_a–C_a–C_m–C_b and C_a–C_m–C_b–H_b must be nearly antiperiplanar (> 145°).
+            if cos1 > -0.82 || cos2 > -0.82 {
+                return false;
+            }
+            seen = true;
+        }
+        seen
+    }
+
+    /// Identify neutral sp³ CH₂ carbons belonging to either:
+    /// 1. a 5–8 membered saturated ring (all ring bonds single, non-aromatic;
+    ///    excludes O–CH₂–O acetals, fast-flipping symmetric rings like
+    ///    cyclohexane/piperidine/dioxane, and symmetric cages such as
+    ///    bicyclo[2.2.2]octane, quinuclidine, adamantane, or norbornane C7)
+    ///    whose two ring faces are topologically diastereotopic because the
+    ///    ring contains a tetrahedral stereocenter or a ring carbon carrying
+    ///    two distinct exocyclic substituents; or
+    /// 2. a 4–8 membered non-aromatic ring (bonds of order 1 or 2) coordinated
+    ///    on one face by a single metal haptic `Attachment` touching at least
+    ///    two ring atoms, with at most 8 total protons in the ring.
+    fn diastereotopic_ring_methylenes(&self, graph: &Neighbors, pooled: &[bool]) -> Vec<bool> {
+        let n = self.atoms.len();
+        let mut flags = vec![false; n];
+        if n < 4 {
+            return flags;
+        }
+        let total_h = |idx: usize| -> usize {
+            self.atoms[idx].hydrogens
+                + graph[idx]
+                    .iter()
+                    .filter(|&&(j, _)| self.atoms[j].element == "H" && self.atoms[j].isotope <= 1)
+                    .count()
+        };
+        let heavy_neighbors = |idx: usize| -> Vec<(usize, u8)> {
+            graph[idx]
+                .iter()
+                .copied()
+                .filter(|&(j, _)| self.atoms[j].element != "H")
+                .collect()
+        };
+        let in_metal_attachment = |idx: usize| -> bool {
+            self.attachments.iter().any(|att| {
+                att.endpoint
+                    .is_some_and(|e| is_metal(&self.atoms[e].element))
+                    && att.members.contains(&idx)
+            })
+        };
+
+        // 5-round Weisfeiler-Lehman topological equivalence refinement on heavy atoms.
+        let mut classes: Vec<u64> = (0..n)
+            .map(|i| {
+                let a = &self.atoms[i];
+                let mut h = 14695981039346656037_u64;
+                let mix = |acc: &mut u64, v: u64| {
+                    *acc ^= v;
+                    *acc = acc.wrapping_mul(1099511628211);
+                };
+                for b in a.element.bytes() {
+                    mix(&mut h, b as u64);
+                }
+                mix(&mut h, (a.charge as i64 as u64).wrapping_add(16));
+                mix(&mut h, u64::from(a.aromatic));
+                mix(&mut h, u64::from(in_metal_attachment(i)));
+                mix(&mut h, total_h(i) as u64);
+                mix(&mut h, heavy_neighbors(i).len() as u64);
+                h
+            })
+            .collect();
+        for _ in 0..5 {
+            let mut next = vec![0u64; n];
+            for i in 0..n {
+                if self.atoms[i].element == "H" {
+                    continue;
+                }
+                let mut nbr_tags: Vec<(u8, u64)> = heavy_neighbors(i)
+                    .into_iter()
+                    .map(|(j, order)| (order, classes[j]))
+                    .collect();
+                nbr_tags.sort_unstable();
+                let mut h = classes[i].wrapping_mul(1099511628211);
+                for (order, c) in nbr_tags {
+                    h ^= (order as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ c;
+                    h = h.wrapping_mul(1099511628211);
+                }
+                next[i] = h;
+            }
+            classes = next;
+        }
+
+        let is_stereocenter = |c: usize| -> bool {
+            let a = &self.atoms[c];
+            if a.element != "C" || a.aromatic || a.charge != 0 {
+                return false;
+            }
+            let th = total_h(c);
+            if th > 1 {
+                return false;
+            }
+            let heavies = heavy_neighbors(c);
+            if heavies.len() + th != 4 || heavies.iter().any(|&(_, o)| o != 1) {
+                return false;
+            }
+            let mut seen: Vec<u64> = heavies.iter().map(|&(j, _)| classes[j]).collect();
+            seen.sort_unstable();
+            seen.dedup();
+            seen.len() == heavies.len()
+        };
+        let stereocenter: Vec<bool> = (0..n).map(is_stereocenter).collect();
+
+        // A ring carbon `node` breaks face symmetry of `excluded` when its two exocyclic
+        // substituents (heavy neighbors outside `excluded`, plus any attached H) are distinct.
+        let has_distinct_exocyclic = |node: usize, excluded: &[usize]| -> bool {
+            let a = &self.atoms[node];
+            if a.element != "C" || a.aromatic || a.charge != 0 {
+                return false;
+            }
+            let th = total_h(node);
+            let heavies = heavy_neighbors(node);
+            if heavies.len() + th != 4 || heavies.iter().any(|&(_, o)| o != 1) {
+                return false;
+            }
+            let mut exo_tags: Vec<u64> = heavies
+                .iter()
+                .filter(|&&(j, _)| !excluded.contains(&j))
+                .map(|&(j, _)| classes[j].max(1))
+                .collect();
+            exo_tags.extend(std::iter::repeat_n(0, th)); // sentinel for hydrogen
+            exo_tags.len() == 2 && exo_tags[0] != exo_tags[1]
+        };
+
+        let is_haptic_ring = |path: &[usize]| -> bool {
+            if !(4..=8).contains(&path.len()) {
+                return false;
+            }
+            let ring_protons: usize = path.iter().map(|&node| total_h(node)).sum();
+            if ring_protons > 8 {
+                return false;
+            }
+            let mut metals = Vec::new();
+            for att in &self.attachments {
+                let Some(endpoint) = att.endpoint else {
+                    continue;
+                };
+                if !is_metal(&self.atoms[endpoint].element) {
+                    continue;
+                }
+                let hits = path
+                    .iter()
+                    .filter(|&&node| att.members.contains(&node))
+                    .count();
+                if hits >= 2 && !metals.contains(&endpoint) {
+                    metals.push(endpoint);
+                }
+            }
+            metals.len() == 1
+        };
+
+        for i in 0..n {
+            if pooled[i] {
+                continue;
+            }
+            let a = &self.atoms[i];
+            if a.element != "C"
+                || a.aromatic
+                || a.charge != 0
+                || total_h(i) != 2
+                || graph[i].iter().any(|&(_, o)| o != 1)
+            {
+                continue;
+            }
+            let heavies = heavy_neighbors(i);
+            if heavies.len() != 2 {
+                continue;
+            }
+            // Exclude O–CH₂–O acetals whose geminal J is near 0 to -1.5 Hz.
+            if heavies.iter().all(|&(j, _)| self.atoms[j].element == "O") {
+                continue;
+            }
+            let (u, v) = (heavies[0].0, heavies[1].0);
+            let mut cycles: Vec<(Vec<usize>, bool)> = Vec::new();
+            let mut stack: Vec<(usize, Vec<usize>, bool)> = vec![(u, vec![i, u], true)];
+            let mut expanded = 0usize;
+            while let Some((cur, path, all_single)) = stack.pop() {
+                if cur == v {
+                    if (4..=8).contains(&path.len()) {
+                        cycles.push((path, all_single));
+                        if cycles.len() >= 64 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if path.len() >= 8 || expanded >= 4096 {
+                    continue;
+                }
+                expanded += 1;
+                for &(nxt, order) in &graph[cur] {
+                    if !matches!(order, 1 | 2)
+                        || self.atoms[nxt].element == "H"
+                        || self.atoms[nxt].aromatic
+                        || is_metal(&self.atoms[nxt].element)
+                        || nxt == i
+                        || path.contains(&nxt)
+                    {
+                        continue;
+                    }
+                    let mut next_path = path.clone();
+                    next_path.push(nxt);
+                    stack.push((nxt, next_path, all_single && order == 1));
+                }
+            }
+            if cycles.is_empty() {
+                continue;
+            }
+            // Symmetric-cage guard: if two shortest cycles through (u, i, v) share the
+            // same WL atom-class multiset and no atom on their shared spine carries
+            // distinct exocyclic substituents outside their union, reflection swaps the
+            // two cycles and renders the CH₂ protons equivalent (e.g. bicyclo[2.2.2]octane,
+            // quinuclidine, adamantane, norbornane C7).
+            let min_len = cycles.iter().map(|(p, _)| p.len()).min().unwrap();
+            let shortest: Vec<&Vec<usize>> = cycles
+                .iter()
+                .filter(|(p, _)| p.len() == min_len)
+                .map(|(p, _)| p)
+                .collect();
+            if shortest.len() >= 2 {
+                let multisets: Vec<Vec<u64>> = shortest
+                    .iter()
+                    .map(|p| {
+                        let mut m: Vec<u64> = p.iter().map(|&idx| classes[idx]).collect();
+                        m.sort_unstable();
+                        m
+                    })
+                    .collect();
+                let mut symmetric_cage = false;
+                'cage: for a_idx in 0..shortest.len() {
+                    for b_idx in (a_idx + 1)..shortest.len() {
+                        if multisets[a_idx] != multisets[b_idx] {
+                            continue;
+                        }
+                        let mut union = shortest[a_idx].clone();
+                        for &node in shortest[b_idx] {
+                            if !union.contains(&node) {
+                                union.push(node);
+                            }
+                        }
+                        let spine_asymmetric = shortest[a_idx]
+                            .iter()
+                            .filter(|&&node| shortest[b_idx].contains(&node))
+                            .any(|&node| has_distinct_exocyclic(node, &union));
+                        if !spine_asymmetric {
+                            symmetric_cage = true;
+                            break 'cage;
+                        }
+                    }
+                }
+                if symmetric_cage {
+                    continue;
+                }
+            }
+
+            let face_asymmetric = cycles.iter().any(|(path, all_single)| {
+                let saturated_diastereotopic = *all_single
+                    && (5..=8).contains(&path.len())
+                    && path
+                        .iter()
+                        .any(|&node| stereocenter[node] || has_distinct_exocyclic(node, path));
+                saturated_diastereotopic || is_haptic_ring(path)
+            });
+            if face_asymmetric {
+                flags[i] = true;
+            }
+        }
+        flags
+    }
+
+    fn max_ring_vicinal_j(
+        &self,
+        parent: usize,
+        h_id: Option<u64>,
+        implicit_idx: Option<usize>,
+        graph: &Neighbors,
+    ) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        let a_ids: Vec<u64> = match h_id {
+            Some(id) => vec![self.atoms[parent].id, id],
+            None => vec![self.atoms[parent].id],
+        };
+        for &(nbr, order) in &graph[parent] {
+            if order != 1 || self.atoms[nbr].element != "C" || self.atoms[nbr].aromatic {
+                continue;
+            }
+            let nbr_hs: Vec<u64> = graph[nbr]
+                .iter()
+                .filter_map(|&(k, _)| {
+                    let h = &self.atoms[k];
+                    (h.element == "H" && h.isotope <= 1).then_some(h.id)
+                })
+                .collect();
+            if !nbr_hs.is_empty() {
+                for &nh in &nbr_hs {
+                    if let Some(j) = self.vicinal_indexed(
+                        &a_ids,
+                        &[self.atoms[nbr].id, nh],
+                        1,
+                        1,
+                        implicit_idx,
+                        None,
+                    ) {
+                        best = Some(best.map_or(j, |b| b.max(j)));
+                    }
+                }
+            } else if self.atoms[nbr].hydrogens > 0 {
+                for nh_idx in 0..self.atoms[nbr].hydrogens {
+                    if let Some(j) = self.vicinal_indexed(
+                        &a_ids,
+                        &[self.atoms[nbr].id],
+                        1,
+                        1,
+                        implicit_idx,
+                        Some(nh_idx),
+                    ) {
+                        best = Some(best.map_or(j, |b| b.max(j)));
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+fn dihedral_cos(h: Point3, a: Point3, b: Point3, k: Point3) -> Option<f64> {
+    let sub = |p: Point3, q: Point3| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+    let dot = |p: Point3, q: Point3| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let axis = sub(b, a);
+    let aa = dot(axis, axis);
+    if aa <= 1e-12 {
+        return None;
+    }
+    let project = |v: Point3| sub(v, axis.map(|x| x * dot(v, axis) / aa));
+    let x = project(sub(h, a));
+    let y = project(sub(k, b));
+    let denom = (dot(x, x) * dot(y, y)).sqrt();
+    (denom > 1e-12)
+        .then_some(dot(x, y) / denom)
+        .filter(|c| c.is_finite())
 }
 
 /// Approximate saturated vicinal proton coupling. Project both C–H vectors
 /// perpendicular to the C–C axis. The generic Karplus coefficients (12, −1,
 /// 1) give about 7 Hz under free rotation. No substituent corrections.
 pub(super) fn karplus(h: Point3, a: Point3, b: Point3, k: Point3) -> Option<f64> {
-    let sub = |p: Point3, q: Point3| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
-    let dot = |p: Point3, q: Point3| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
-    let axis = sub(b, a);
-    let project = |v: Point3| sub(v, axis.map(|x| x * dot(v, axis) / dot(axis, axis)));
-    let x = project(sub(h, a));
-    let y = project(sub(k, b));
-    let cos = dot(x, y) / (dot(x, x) * dot(y, y)).sqrt();
-    cos.is_finite().then_some(12. * cos * cos - cos + 1.)
+    let cos = dihedral_cos(h, a, b, k)?;
+    Some(12. * cos * cos - cos + 1.)
 }

@@ -57,6 +57,7 @@ fn run(seed: u64, index: usize) -> Result<Outcome> {
                         count: 1,
                         sigma_ppm: 0.,
                         pinned: false,
+                        copies: 1,
                     })
                     .to_vec(),
                 couplings: std::array::from_fn::<_, 3, _>(|k| {

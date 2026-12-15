@@ -27,6 +27,7 @@ fn example(centers: [f64; 3], widths: [f64; 3]) -> (Vec<f64>, Vec<f64>, System) 
             count,
             sigma_ppm: 0.4,
             pinned: false,
+            copies: 1,
         })
         .collect();
     (

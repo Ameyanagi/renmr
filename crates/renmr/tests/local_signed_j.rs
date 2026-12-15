@@ -58,6 +58,7 @@ fn recorded_signed_couplings() {
                     ppm: ppm + (0.30 * i as f64 / (case.shifts.len() - 1) as f64 - 0.15) / mhz,
                     sigma_ppm: 0.004,
                     pinned: false,
+                    copies: 1,
                     count: 1,
                 })
                 .collect(),

@@ -45,11 +45,17 @@ impl Molecule {
         axis: &Axis,
     ) -> Vec<KarplusCheck> {
         let spins = &fit.system.spins;
-        let ids = &prediction.atom_ids;
-        if axis.nucleus != "1H" || self.revision != prediction.revision || ids.len() != spins.len()
+        if axis.nucleus != "1H"
+            || self.revision != prediction.revision
+            || prediction.atom_ids.len() != spins.len()
+            || prediction.system.spins.len() != spins.len()
         {
             return vec![];
         }
+        // Symmetry copies share one geometry. Review the first copy.
+        let ids: Vec<_> = (0..spins.len())
+            .map(|i| prediction.copies(i).next().unwrap_or_default())
+            .collect();
         let Some(indices) = ids
             .iter()
             .map(|v| {
@@ -94,15 +100,16 @@ impl Molecule {
             };
             let counts = sites.map(|i| spins[i].count);
             let atoms = sites.map(|i| indices[i]);
-            let split = atoms
-                .iter()
-                .any(|a| indices.iter().filter(|i| *i == a).count() > 1);
+            let split_without_h_ids = sites.iter().enumerate().any(|(k, &site_idx)| {
+                indices.iter().filter(|&&idx| idx == atoms[k]).count() > 1
+                    && ids[site_idx].len() < 1 + counts[k]
+            });
             let result = if parents[0] == parents[1] {
                 Err("Geminal coupling on one parent. Karplus requires two adjacent carbons.")
-            } else if split {
+            } else if split_without_h_ids {
                 Err("Split site labels do not specify which 3D hydrogen is a or b.")
             } else {
-                self.vicinal_geometry(&graph, atoms, sites.map(|i| ids[i].as_slice()), counts)
+                self.vicinal_geometry(&graph, atoms, sites.map(|i| ids[i]), counts)
             };
             let (mean, lo, hi) = match result {
                 Ok(v) => v,
@@ -307,16 +314,18 @@ impl Molecule {
             return Err("Missing 3D hydrogen positions in a populated conformer.");
         }
         let mut neighbors = hs.clone();
+        let mut matched_explicit = 0usize;
         for &(k, _) in &graph[i] {
             let atom = &self.atoms[k];
             let p = point(atom.id)?;
             neighbors.push(p);
-            if atom.element == "H" && atom.isotope <= 1 {
-                if !ids[1..].contains(&atom.id) {
-                    return Err("Explicit H identifiers do not match the fitted site.");
-                }
+            if atom.element == "H" && atom.isotope <= 1 && ids[1..].contains(&atom.id) {
+                matched_explicit += 1;
                 hs.push(p);
             }
+        }
+        if matched_explicit != ids.len() - 1 {
+            return Err("Explicit H identifiers do not match the fitted site.");
         }
         if count != hs.len() || count != self.atoms[i].hydrogens + ids.len() - 1 {
             return Err("The fitted H count does not match the 3D site.");

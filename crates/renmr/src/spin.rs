@@ -40,6 +40,22 @@ pub struct Spin {
     pub count: usize,
     /// Hold the chemical shift fixed, including during assignment.
     pub pinned: bool,
+    /// Symmetry-equivalent copies of this site's whole coupled component in
+    /// separate, mutually uncoupled spin systems. Every site of a coupled
+    /// component carries the same value. The copies share all parameters.
+    #[serde(default = "one")]
+    pub copies: usize,
+}
+
+fn one() -> usize {
+    1
+}
+
+impl Spin {
+    /// Nuclei represented by this site across all symmetry-equivalent copies.
+    pub fn nuclei(&self) -> usize {
+        self.count * self.copies
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -200,11 +216,14 @@ fn validate(system: &System, mhz: f64) -> Result<()> {
         || system.spins.iter().any(|s| {
             !s.ppm.is_finite()
                 || !(1..=64).contains(&s.count)
+                || !(1..=64).contains(&s.copies)
                 || !s.sigma_ppm.is_finite()
                 || s.sigma_ppm < 0.0
         })
     {
-        return Err("Expected finite shifts and uncertainties, with 1–64 nuclei per site".into());
+        return Err(
+            "Expected finite shifts and uncertainties, with 1–64 nuclei and copies per site".into(),
+        );
     }
     let mut pairs = std::collections::BTreeSet::new();
     for j in &system.couplings {
@@ -217,6 +236,9 @@ fn validate(system: &System, mhz: f64) -> Result<()> {
         {
             return Err("Invalid coupling, site index or duplicate coupling pair".into());
         }
+        if system.spins[j.a].copies != system.spins[j.b].copies {
+            return Err("Coupled sites must have the same number of symmetry copies".into());
+        }
     }
     Ok(())
 }
@@ -228,7 +250,7 @@ fn seed_template(system: &System, i: usize, mhz: f64) -> Vec<Line> {
     let mut local = vec![Line {
         spin: i,
         ppm: s.ppm,
-        intensity: s.count as f64,
+        intensity: s.nuclei() as f64,
     }];
     for j in &system.couplings {
         let other = if j.a == i {
@@ -601,7 +623,7 @@ impl Trace<'_> {
                     // Saturation limits the leverage of isolated strong peaks.
                     reward += l.intensity * (y * max_height / l.intensity).min(1.0);
                 }
-                reward /= s.count as f64;
+                reward /= s.nuclei() as f64;
                 if free(s) {
                     reward -= 0.035 * (delta / s.sigma_ppm).powi(2);
                 }
@@ -690,11 +712,7 @@ impl Trace<'_> {
             .map(|(&x, &y)| loss(y - x * scale))
             .sum::<f64>()
             / self.blank;
-        let penalty: f64 = self
-            .coordinates
-            .iter()
-            .map(|c| c.penalty * (c.parameter.value(system) - c.center).powi(2))
-            .sum();
+        let penalty = self.penalty(system);
         let broadening = self
             .width_factors
             .iter()
@@ -706,10 +724,28 @@ impl Trace<'_> {
         )
     }
 
+    fn penalty(&self, system: &System) -> f64 {
+        self.coordinates
+            .iter()
+            .map(|c| c.penalty * (c.parameter.value(system) - c.center).powi(2))
+            .sum()
+    }
+
     fn refine(
+        &mut self,
+        system: System,
+        best: f64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(System, f64)> {
+        let all: Vec<_> = (0..self.coordinates.len()).collect();
+        self.refine_subset(system, best, &all, cancelled)
+    }
+
+    fn refine_subset(
         &mut self,
         mut system: System,
         mut best: f64,
+        subset: &[usize],
         cancelled: &impl Fn() -> bool,
     ) -> Result<(System, f64)> {
         // Coordinate pattern search at successively finer physical scales.
@@ -721,7 +757,7 @@ impl Trace<'_> {
             for _ in 0..passes {
                 let prev = best;
                 let width = system.linewidth_hz.max(self.grid.hz);
-                for i in 0..self.coordinates.len() {
+                for &i in subset {
                     if cancelled() {
                         return Err("Fit cancelled".into());
                     }
@@ -748,29 +784,41 @@ impl Trace<'_> {
     }
 
     // Joint damped Gauss-Newton steps resolve correlated shifts and J that
-    // stall coordinate search. Limit the storage of full-trace derivatives.
+    // stall coordinate search. Compress Jacobian storage to active samples
+    // where the model is non-zero (render_profile truncates at 64 half-widths,
+    // so zero rows do not enter the normal equations).
     fn polish(
         &mut self,
         system: &mut System,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Option<f64>> {
         let n = self.coordinates.len();
-        // A five-proton fragment can have 16 coordinates. Allow the
-        // joint step for small sampled windows even on long recordings.
-        if n > 32
-            || (n > 12 && self.windows.iter().map(Range::len).sum::<usize>() > 16384)
-            || self.grid.hz > system.linewidth_hz
-        {
+        if n == 0 || n > 64 || self.grid.hz > system.linewidth_hz {
             return Ok(None);
         }
         let mut improved = None;
         for _ in 0..4 {
             let (best, scale) = self.evaluate(system)?;
-            let predicted: Vec<_> = self.samples().map(|(x, _)| x * scale).collect();
-            let residual: Vec<_> = self
-                .samples()
+            let mut active_idx = Vec::new();
+            let len = self.model.len();
+            for range in &self.windows {
+                for k in range.clone() {
+                    if self.model[k] != 0.
+                        || (k > 0 && self.model[k - 1] != 0.)
+                        || (k + 1 < len && self.model[k + 1] != 0.)
+                    {
+                        active_idx.push(k);
+                    }
+                }
+            }
+            if active_idx.is_empty() || (n > 12 && n.saturating_mul(active_idx.len()) > 4_000_000) {
+                break;
+            }
+            let predicted: Vec<_> = active_idx.iter().map(|&k| self.model[k] * scale).collect();
+            let residual: Vec<_> = active_idx
+                .iter()
                 .zip(&predicted)
-                .map(|((_, y), x)| y - x)
+                .map(|(&k, &x)| self.data[k] - x)
                 .collect();
             let weights: Vec<_> = residual
                 .iter()
@@ -786,16 +834,17 @@ impl Trace<'_> {
                 let delta = 0.001 * c.step(system.linewidth_hz, self.mhz);
                 c.parameter
                     .assign(&mut trial, c.parameter.value(system) + delta);
-                let (_, scale) = self.evaluate(&trial)?;
-                let column: Vec<_> = self
-                    .samples()
+                let (_, trial_scale) = self.evaluate(&trial)?;
+                let column: Vec<_> = active_idx
+                    .iter()
                     .zip(&predicted)
-                    .map(|((x, _), base)| (x * scale - base) / delta)
+                    .map(|(&k, &base)| (self.model[k] * trial_scale - base) / delta)
                     .collect();
                 columns.push(column);
             }
             // Normal equations include the same Huber weights and priors
-            // as the score. Damping keeps the system positive definite.
+            // as the score. Retry with stronger Levenberg-Marquardt damping
+            // on the same Jacobian if a full step overshoots.
             let dot = |a: &[f64], b: &[f64]| {
                 a.iter()
                     .zip(b)
@@ -803,27 +852,42 @@ impl Trace<'_> {
                     .map(|((x, y), w)| x * y * w)
                     .sum::<f64>()
             };
-            let mut matrix = vec![vec![0.; n]; n];
-            let mut step = vec![0.; n];
+            let mut base_matrix = vec![vec![0.; n]; n];
+            let mut base_rhs = vec![0.; n];
             for (i, c) in self.coordinates.iter().enumerate() {
-                step[i] = dot(&columns[i], &residual)
+                base_rhs[i] = dot(&columns[i], &residual)
                     + c.penalty * (c.center - c.parameter.value(system));
                 for j in 0..=i {
                     let value = dot(&columns[i], &columns[j]);
-                    matrix[i][j] = value;
-                    matrix[j][i] = value;
+                    base_matrix[i][j] = value;
+                    base_matrix[j][i] = value;
                 }
-                matrix[i][i] = (matrix[i][i] + c.penalty) * 1.001;
+                base_matrix[i][i] += c.penalty;
             }
-            solve_damped(&mut matrix, &mut step);
-            let mut trial = system.clone();
-            for (&c, delta) in self.coordinates.iter().zip(step) {
-                c.move_by(&mut trial, delta);
+            let mut accepted = None;
+            for damp in [1.001, 1.02, 1.2] {
+                let mut matrix = base_matrix.clone();
+                let mut step = base_rhs.clone();
+                for (i, row) in matrix.iter_mut().enumerate() {
+                    row[i] = (row[i] * damp).max(1e-12);
+                }
+                solve_damped(&mut matrix, &mut step);
+                if step.iter().any(|x| !x.is_finite()) {
+                    continue;
+                }
+                let mut trial = system.clone();
+                for (&c, delta) in self.coordinates.iter().zip(step) {
+                    c.move_by(&mut trial, delta);
+                }
+                let score = self.evaluate(&trial)?.0;
+                if score < best {
+                    accepted = Some((trial, score));
+                    break;
+                }
             }
-            let score = self.evaluate(&trial)?.0;
-            if score >= best {
+            let Some((trial, score)) = accepted else {
                 break;
-            }
+            };
             *system = trial;
             improved = Some(score);
             if best - score < 1e-9 {
@@ -1022,8 +1086,8 @@ fn fit_start(system: &System, initial: &System, mhz: f64) -> Result<(System, boo
     if !system
         .spins
         .iter()
-        .map(|s| s.count)
-        .eq(initial.spins.iter().map(|s| s.count))
+        .map(|s| (s.count, s.copies))
+        .eq(initial.spins.iter().map(|s| (s.count, s.copies)))
         || !system
             .couplings
             .iter()
@@ -1051,6 +1115,35 @@ fn fit_start(system: &System, initial: &System, mhz: f64) -> Result<(System, boo
         validate(&start, mhz)?;
     }
     Ok((start, edited))
+}
+
+// Weight of each site's coupling priors: an even split between sites, or
+// less for a multiplet dwarfed by taller signals. Reshaping a multiplet can
+// repay only its own share of the signal energy, so a J prior worth more
+// than a few times that share would freeze the prediction. Shift priors keep
+// the even weight: a site moved onto a foreign signal gains more than its own.
+const DWARFED: f64 = 6.;
+fn coupling_weights(system: &System, mhz: f64) -> Vec<f64> {
+    let width = system.linewidth_hz;
+    let mut energy: Vec<_> = (0..system.spins.len())
+        .map(|i| {
+            let lines = seed_template(system, i, mhz);
+            let mut sum = 0.;
+            for a in &lines {
+                for b in &lines {
+                    sum +=
+                        a.intensity * b.intensity / (1. + ((a.ppm - b.ppm) * mhz / width).powi(2));
+                }
+            }
+            sum
+        })
+        .collect();
+    let total: f64 = energy.iter().sum();
+    let even = 1. / energy.len() as f64;
+    for e in &mut energy {
+        *e = (DWARFED * *e / total).min(even);
+    }
+    energy
 }
 
 fn fit_trace(
@@ -1131,13 +1224,13 @@ fn fit_trace(
     let peaks = find_peaks(&data, 0.005);
     let blank = data.iter().copied().map(loss).sum();
     let mut coordinates = vec![];
-    let penalty = 0.025 / system.spins.len() as f64;
+    let weight = coupling_weights(system, mhz);
     for (i, s) in system.spins.iter().enumerate().filter(|(_, s)| free(s)) {
         coordinates.push(Coordinate {
             parameter: Parameter::Shift(i),
             center: s.ppm,
             radius: 3.5 * s.sigma_ppm,
-            penalty: penalty / s.sigma_ppm.powi(2),
+            penalty: 0.025 / system.spins.len() as f64 / s.sigma_ppm.powi(2),
         });
     }
     for (i, j) in system
@@ -1155,7 +1248,7 @@ fn fit_trace(
             penalty: if matches!(mode, FitModel::Split(pair) if pair.contains(&j.a) || pair.contains(&j.b)) {
                 0.
             } else {
-                penalty / j.sigma_hz.powi(2)
+                0.0125 * (weight[j.a] + weight[j.b]) / j.sigma_hz.powi(2)
             },
         });
     }
@@ -1209,6 +1302,8 @@ fn fit_trace(
     if volume_search {
         starts.push(trace.area_start(2.5, 1., &cancelled)?);
         starts.push(trace.area_start(1., 0.85, &cancelled)?);
+        starts.push(trace.area_start(5.0, 0.80, &cancelled)?);
+        starts.push(trace.area_start(4.0, 0.65, &cancelled)?);
     }
     let mut ranked = Vec::new();
     for (i, candidate) in starts.into_iter().enumerate() {
@@ -1238,16 +1333,68 @@ fn fit_trace(
         finalists.push((start, score));
     }
     finalists.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let (mut system, shared_score) = finalists.pop().unwrap();
-    // Resolve competing assignments before adding width parameters. Otherwise a
-    // broad line can absorb the residual that motivates a better placement.
+    let (mut system, mut shared_score) = finalists.pop().unwrap();
+    // Resolve misplaced sites and competing assignments before adding width
+    // parameters. Relocate trapped sites onto unexplained residual envelopes
+    // first, then run up to three improving pairwise exchanges so coupling
+    // networks align with the right multiplets (e.g. ring CH vs α-CH₂).
     if volume_search
-        && let Some((swapped, cost)) = trace.exchange(&system, shared_score, &cancelled)?
+        && let Some((relocated, cost)) =
+            trace.relocate_to_residual(&system, shared_score, &cancelled)?
     {
-        let (mut trial, _) = trace.refine(swapped, cost, &cancelled)?;
-        trace.polish(&mut trial, &cancelled)?;
-        finalists.push((system, shared_score));
-        system = trial;
+        let (mut trial, mut trial_score) = trace.refine(relocated, cost, &cancelled)?;
+        if let Some(polished) = trace.polish(&mut trial, &cancelled)? {
+            trial_score = polished;
+        }
+        if trial_score < shared_score {
+            finalists.push((system, shared_score));
+            system = trial;
+            shared_score = trial_score;
+        }
+    }
+    if volume_search {
+        for _ in 0..3 {
+            let Some((swapped, cost)) = trace.exchange(&system, shared_score, &cancelled)? else {
+                break;
+            };
+            let (mut trial, mut trial_score) = trace.refine(swapped, cost, &cancelled)?;
+            if let Some(polished) = trace.polish(&mut trial, &cancelled)? {
+                trial_score = polished;
+            }
+            if trial_score < shared_score - 1e-5 {
+                finalists.push((system, shared_score));
+                system = trial;
+                shared_score = trial_score;
+            } else {
+                break;
+            }
+        }
+    }
+    if volume_search {
+        let regions = regions::discover(ppm, measured, mhz);
+        if let Some((found, cost)) =
+            trace.match_multiplets(&system, shared_score, &regions, &cancelled)?
+        {
+            let (mut trial, mut trial_score) = trace.refine(found, cost, &cancelled)?;
+            if let Some(polished) = trace.polish(&mut trial, &cancelled)? {
+                trial_score = polished;
+            }
+            if trial_score < shared_score {
+                system = trial;
+                shared_score = trial_score;
+            }
+        }
+    }
+    if volume_search
+        && let Some((mut trial, mut trial_score)) =
+            trace.exchange_couplings(&system, shared_score, &cancelled)?
+    {
+        if let Some(polished) = trace.polish(&mut trial, &cancelled)? {
+            trial_score = polished;
+        }
+        if trial_score < shared_score {
+            system = trial;
+        }
     }
     let group_widths = if matches!(mode, FitModel::Assignment { common_only: false }) {
         trace.test_widths(&mut system, &cancelled)?
@@ -1444,6 +1591,7 @@ mod tests {
                     count,
                     sigma_ppm: 0.3,
                     pinned: false,
+                    copies: 1,
                 })
                 .collect(),
             couplings: vec![Coupling {
@@ -1453,6 +1601,149 @@ mod tests {
                 sigma_hz: 1.5,
             }],
             linewidth_hz: 1.0,
+        }
+    }
+
+    #[test]
+    fn symmetry_copies_scale_one_solution_and_default_to_one() {
+        // Two identical uncoupled AB systems equal one system with 2 copies.
+        let one = pair((0.994, 1), (1.006, 3), 8.0);
+        let mut pooled = one.clone();
+        for s in &mut pooled.spins {
+            s.copies = 2;
+        }
+        assert_eq!(pooled.spins[1].nuclei(), 6);
+        let mut doubled = one.clone();
+        doubled.spins.extend(one.spins.iter().cloned());
+        doubled.couplings.push(Coupling {
+            a: 2,
+            b: 3,
+            ..one.couplings[0].clone()
+        });
+        let ppm: Vec<_> = (0..=800).map(|i| 0.95 + i as f64 * 1e-4).collect();
+        let a = simulate(&pooled, &ppm, 500.).unwrap();
+        let b = simulate(&doubled, &ppm, 500.).unwrap();
+        let top = b.iter().copied().fold(0., f64::max);
+        assert!(top > 0.);
+        assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-9 * top));
+        // An isolated site scales the same way.
+        pooled.couplings.clear();
+        doubled.couplings.clear();
+        let a = simulate(&pooled, &ppm, 500.).unwrap();
+        let b = simulate(&doubled, &ppm, 500.).unwrap();
+        assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-9 * top));
+
+        // Coupled sites belong to the same copies. Zero copies is no site.
+        let mut mixed = one.clone();
+        mixed.spins[0].copies = 2;
+        assert!(simulate(&mixed, &ppm, 500.).is_err());
+        mixed.spins[1].copies = 0;
+        mixed.couplings.clear();
+        assert!(simulate(&mixed, &ppm, 500.).is_err());
+
+        // Systems saved before copies existed load unchanged.
+        let old: Spin =
+            serde_json::from_str(r#"{"ppm":1.0,"count":3,"sigma_ppm":0.3,"pinned":false}"#)
+                .unwrap();
+        assert_eq!((old.copies, old.nuclei()), (1, 3));
+    }
+
+    #[test]
+    fn dwarfed_multiplets_can_pay_for_leaving_their_priors() {
+        // An AX pair beside an 18-proton singlet holds about 0.3% of the signal energy.
+        let site = |ppm, count| Spin {
+            ppm,
+            count,
+            sigma_ppm: 0.3,
+            pinned: false,
+            copies: 1,
+        };
+        let prior = System {
+            spins: vec![site(1.3, 18), site(3.0, 1), site(4.0, 1)],
+            couplings: vec![Coupling {
+                a: 1,
+                b: 2,
+                hz: 7.,
+                sigma_hz: 2.,
+            }],
+            linewidth_hz: 1.,
+        };
+        let weight = coupling_weights(&prior, 400.);
+        assert_eq!(weight[0], 1. / 3.);
+        assert!(weight[1] < 0.01 && (weight[1] - weight[2]).abs() < 1e-12);
+        // Comparable multiplets keep one even weight per site.
+        let mut even = prior.clone();
+        even.spins[0].count = 1;
+        assert!(coupling_weights(&even, 400.).iter().all(|&x| x == 1. / 3.));
+
+        // The weak doublets must still be able to pay for moving J off its prior.
+        let mut truth = prior.clone();
+        truth.spins[0].ppm = 1.32;
+        truth.spins[1].ppm = 3.02;
+        truth.spins[2].ppm = 3.97;
+        truth.couplings[0].hz = 2.5;
+        let ppm: Vec<_> = (0..=16_000).map(|i| 0.5 + i as f64 * 2.5e-4).collect();
+        let measured = simulate(&truth, &ppm, 400.).unwrap();
+        let result =
+            refine_assignment_with_cancel(&prior, &prior, &ppm, &measured, 400., || false).unwrap();
+        assert!(
+            (result.system.couplings[0].hz - 2.5).abs() < 0.1,
+            "{:?}",
+            result.system
+        );
+        assert!((result.system.spins[1].ppm - 3.02).abs() < 5e-4);
+        assert!((result.system.spins[2].ppm - 3.97).abs() < 5e-4);
+    }
+
+    #[test]
+    fn measured_splittings_find_which_neighbor_causes_which_coupling() {
+        // H1 is a ddd whose large and small splittings are attributed to the
+        // wrong neighbors by the priors, beside a dominant singlet.
+        let site = |ppm, count| Spin {
+            ppm,
+            count,
+            sigma_ppm: 0.2,
+            pinned: false,
+            copies: 1,
+        };
+        let edge = |a, b, hz| Coupling {
+            a,
+            b,
+            hz,
+            sigma_hz: 3.,
+        };
+        let prior = System {
+            spins: vec![
+                site(1.2, 9),
+                site(3.4, 1),
+                site(2.6, 1),
+                site(2.0, 1),
+                site(4.3, 1),
+            ],
+            couplings: vec![
+                edge(1, 2, 5.5),
+                edge(1, 3, 9.5),
+                edge(1, 4, 5.5),
+                edge(2, 3, -12.5),
+            ],
+            linewidth_hz: 1.,
+        };
+        let mut truth = prior.clone();
+        for (s, ppm) in truth.spins.iter_mut().zip([1.21, 3.43, 2.57, 2.04, 4.28]) {
+            s.ppm = ppm;
+        }
+        for (j, hz) in truth.couplings.iter_mut().zip([11.2, 2.4, 7.1, -13.8]) {
+            j.hz = hz;
+        }
+        let ppm: Vec<_> = (0..=18_000).map(|i| 0.5 + i as f64 * 2.5e-4).collect();
+        let measured = simulate(&truth, &ppm, 400.).unwrap();
+        let result =
+            refine_assignment_with_cancel(&prior, &prior, &ppm, &measured, 400., || false).unwrap();
+        for (j, t) in result.system.couplings.iter().zip(&truth.couplings) {
+            assert!((j.hz - t.hz).abs() < 0.15, "{:?}", result.system.couplings);
+        }
+        for (s, t) in result.system.spins.iter().zip(&truth.spins) {
+            assert!((s.ppm - t.ppm).abs() < 5e-4, "{:?}", result.system.spins);
         }
     }
 

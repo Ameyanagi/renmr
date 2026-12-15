@@ -125,10 +125,10 @@ fn candidate(
         match (site.count, degree) {
             (_, 0) => isolated.push(Line {
                 ppm: site.ppm,
-                intensity: site.count as f64,
+                intensity: site.nuclei() as f64,
                 spin: i,
             }),
-            (1, 2) | (2, 1) | (3, 1) => chain[site.count - 1] = i,
+            (1, 2) | (2, 1) | (3, 1) if site.copies == 1 => chain[site.count - 1] = i,
             _ => return Ok(None),
         }
     }

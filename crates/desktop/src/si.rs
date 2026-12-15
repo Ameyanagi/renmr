@@ -381,8 +381,14 @@ fn generate_document(
                         .collect();
                     if sites.len() == 1 {
                         used_provisional_fit = true;
-                        let id = a.prediction.atom_ids[sites[0]][0];
-                        Some(format!("{}?", atom_label(molecule, id)))
+                        let s_idx = sites[0];
+                        let names: Vec<_> = a
+                            .prediction
+                            .copies(s_idx)
+                            .filter_map(|c| c.first().map(|&id| atom_label(molecule, id)))
+                            .collect();
+                        let suffix = crate::simulation::spin_suffix(&a.prediction, s_idx);
+                        Some(format!("{}{suffix}?", names.join("/")))
                     } else {
                         None
                     }

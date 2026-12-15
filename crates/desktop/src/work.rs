@@ -1845,7 +1845,7 @@ impl Document {
                 if *support < 0.4 {
                     return None;
                 }
-                count += site.count;
+                count += site.nuclei();
                 sites += 1;
             }
         }
@@ -1950,7 +1950,7 @@ impl Document {
         let reason = "Use one well-supported reference site";
         let (site, support) = hits.next().ok_or(reason)?;
         (*support >= 0.8 && hits.next().is_none())
-            .then_some(site.count)
+            .then_some(site.nuclei())
             .ok_or(reason)
     }
 
@@ -4077,13 +4077,9 @@ impl Workspace {
             }
         }
         if let Some(f) = &d.analysis {
-            let mut sites = f
-                .prediction
-                .atom_ids
-                .iter()
-                .enumerate()
-                .filter(|(_, ids)| ids[0] == id);
-            let (i, _) = sites.next()?;
+            let mut sites = (0..f.prediction.atom_ids.len())
+                .filter(|&i| f.prediction.copies(i).any(|c| c.first() == Some(&id)));
+            let i = sites.next()?;
             if sites.next().is_some() {
                 return self.selected.filter(|&p| d.site(p) == Some(id));
             }
@@ -4797,14 +4793,23 @@ impl Workspace {
                     && let Ok(pred) = m.predict(&d.spectrum.axes[0].nucleus)
                     && !pred.atom_ids.is_empty()
                 {
-                    let i = pred
-                        .atom_ids
-                        .iter()
-                        .position(|ids| Some(ids[0]) == self.atom)
-                        .map_or(0, |i| {
-                            (i as i32 + delta).rem_euclid(pred.atom_ids.len() as i32) as usize
-                        });
-                    return self.update(Msg::Atom(pred.atom_ids[i][0]));
+                    let mut unique_parents: Vec<u64> = Vec::new();
+                    for ids in &pred.atom_ids {
+                        if let Some(&p) = ids.first()
+                            && !unique_parents.contains(&p)
+                        {
+                            unique_parents.push(p);
+                        }
+                    }
+                    if !unique_parents.is_empty() {
+                        let i = unique_parents
+                            .iter()
+                            .position(|&id| Some(id) == self.atom)
+                            .map_or(0, |i| {
+                                (i as i32 + delta).rem_euclid(unique_parents.len() as i32) as usize
+                            });
+                        return self.update(Msg::Atom(unique_parents[i]));
+                    }
                 }
                 let locations: Vec<_> = match self.sheet {
                     Sheet::Signals if !d.groups.is_empty() => {
@@ -6449,10 +6454,43 @@ impl Workspace {
                         Ok(e) => e,
                         Err(e) => return self.update(Msg::Finished(self.job, Err(e))),
                     };
+                    let pooled_emp = m.predict_pooled(&a.nucleus).ok();
+                    let mut seen_parent: std::collections::HashMap<u64, usize> =
+                        std::collections::HashMap::new();
                     for (spin, ids) in fit_prior.spins.iter_mut().zip(&prediction.atom_ids) {
-                        if let Some(parent) = empirical.spin_for_atom(ids[0]) {
-                            spin.ppm = empirical.system.spins[parent].ppm;
-                            spin.sigma_ppm = empirical.system.spins[parent].sigma_ppm;
+                        let parent_id = ids[0];
+                        let ordinal = seen_parent.entry(parent_id).or_insert(0);
+                        let matched = (ids.len() >= 2)
+                            .then(|| {
+                                empirical.atom_ids.iter().position(|e| {
+                                    e.first() == Some(&parent_id) && e[1..].contains(&ids[1])
+                                })
+                            })
+                            .flatten()
+                            .or_else(|| {
+                                empirical
+                                    .atom_ids
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, e)| e.first() == Some(&parent_id))
+                                    .nth(*ordinal)
+                                    .map(|(idx, _)| idx)
+                            })
+                            .or_else(|| empirical.spin_for_atom(parent_id));
+                        *ordinal += 1;
+                        if let Some(parent) = matched {
+                            if empirical.system.spins[parent].count == spin.count {
+                                spin.ppm = empirical.system.spins[parent].ppm;
+                                spin.sigma_ppm = empirical.system.spins[parent].sigma_ppm;
+                            } else if let Some(pooled) = &pooled_emp
+                                && let Some(p_idx) = pooled.spin_for_atom(parent_id)
+                            {
+                                spin.ppm = pooled.system.spins[p_idx].ppm;
+                                spin.sigma_ppm = pooled.system.spins[p_idx].sigma_ppm;
+                            } else {
+                                spin.ppm = empirical.system.spins[parent].ppm;
+                                spin.sigma_ppm = empirical.system.spins[parent].sigma_ppm;
+                            }
                         }
                     }
                     prediction.system = fit_prior.clone();

@@ -174,7 +174,9 @@ fn ru_substitution_leaves_five_ring_protons() {
 #[test]
 fn ligand_priors_stop_at_ru() {
     let p = parse("C[RuH2]C").unwrap().predict("1H").unwrap();
-    assert_eq!(p.atom_ids, [vec![1], vec![3]]);
+    // Both methyls are one site with two symmetry copies.
+    assert_eq!(p.atom_ids, [vec![1, 3]]);
+    assert_eq!((p.system.spins[0].count, p.system.spins[0].copies), (3, 2));
     assert!(p.system.couplings.is_empty());
     assert!(parse("[Ru][H]").unwrap().predict("1H").is_err());
     // Oxygen on another ligand is not a beta substituent on the methyl.
@@ -221,6 +223,96 @@ fn mol_isotope_offsets_and_absolute_properties() {
     let iso = parse(&input.replace("M  END", "M  ISO  1   2   1\nM  END")).unwrap();
     assert_eq!(iso.predict("1H").unwrap().system.spins[0].count, 4);
     assert!(parse(input.trim_end_matches("M  END")).is_err());
+}
+
+#[test]
+fn pools_symmetry_copies_of_separate_spin_systems() {
+    let sites = |smiles: &str| {
+        let m = parse(smiles).unwrap();
+        let hydrogens: usize = m.atoms.iter().map(|a| m.total_hydrogens(a.id)).sum();
+        let p = m.predict("1H").unwrap();
+        // Pooling keeps every nucleus and one run of atom IDs per copy.
+        assert_eq!(
+            p.system.spins.iter().map(|s| s.nuclei()).sum::<usize>(),
+            hydrogens,
+            "{smiles}"
+        );
+        for (i, (ids, s)) in p.atom_ids.iter().zip(&p.system.spins).enumerate() {
+            assert_eq!(ids.len() % s.copies, 0, "{smiles}");
+            assert_eq!(p.copies(i).count(), s.copies, "{smiles}");
+        }
+        assert!(
+            p.system
+                .couplings
+                .iter()
+                .all(|j| { p.system.spins[j.a].copies == p.system.spins[j.b].copies })
+        );
+        let unpooled = m.predict_pooled("1H").unwrap();
+        assert!(unpooled.system.spins.iter().all(|s| s.copies == 1));
+        let mut v: Vec<_> = p.system.spins.iter().map(|s| (s.count, s.copies)).collect();
+        v.sort_unstable();
+        (v, p)
+    };
+    // Acetone and diethyl ether: a mirror exchanges the two uncoupled halves.
+    assert_eq!(sites("CC(C)=O").0, [(3, 2)]);
+    let (ether, p) = sites("CCOCC");
+    assert_eq!(ether, [(2, 2), (3, 2)]);
+    assert_eq!(p.system.couplings.len(), 1);
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.starts_with("Pooled 2 symmetry-equivalent"))
+    );
+    // Copies pair atom by atom: each run is one ethyl group.
+    let methyl = p.system.spins.iter().position(|s| s.count == 3).unwrap();
+    assert_eq!(p.atom_ids[methyl], [1, 5]);
+    // An atom of either copy selects the shared site.
+    assert_eq!(p.spin_for_atom(5), Some(methyl));
+    assert_eq!(p.atom_ids[1 - methyl], [2, 4]);
+    // 1,4-Diethylbenzene keeps one coupled ethyl with 2 copies beside the ring.
+    let (v, _) = sites("CCc1ccc(CC)cc1");
+    assert!(v.contains(&(3, 2)) && v.contains(&(2, 2)));
+    // A C2-symmetric diamine pools both coupled CH–CH3 arms.
+    let (v, _) = sites("CC(c1ccccc1)NCCNC(C)c1ccccc1");
+    assert!(v.contains(&(3, 2)));
+
+    // Not a symmetry of any conformer: the exchange would fix a center
+    // while moving only two of its arms.
+    for (smiles, methyls) in [
+        // N,N-dimethylformamide: cis and trans to oxygen.
+        ("CN(C)C=O", 2),
+        // Acetone oxime: syn and anti to OH.
+        ("CC(C)=NO", 2),
+        // Camphor: the bridge methyls face different rings.
+        ("CC1(C)C2CCC1(C)C(=O)C2", 3),
+        // Diastereotopic geminal methyls beside a stereocenter.
+        ("CC(C)(Cl)C(O)(F)Br", 2),
+    ] {
+        let (v, _) = sites(smiles);
+        assert_eq!(
+            v.iter().filter(|&&x| x == (3, 1)).count(),
+            methyls,
+            "{smiles}"
+        );
+        assert!(v.iter().all(|x| x.1 == 1), "{smiles}");
+    }
+    // Methyls on one rotor were already a single site.
+    assert_eq!(sites("CC(C)(C)Cl").0, [(9, 1)]);
+
+    // Swapped-half molecules whose halves each carry a non-exchangeable pair
+    // must pool symmetrically into equal-copy pairs (never 3+1 or 7+1).
+    assert_eq!(sites("CC(C)=NN=C(C)C").0, [(3, 2), (3, 2)]); // acetone azine: 6H + 6H
+    assert_eq!(sites("CN(C)C(=O)N(C)C").0, [(3, 2), (3, 2)]); // tetramethylurea: 6H + 6H
+    assert_eq!(sites("CC1(C)OBOC1(C)C").0, [(1, 1), (3, 2), (3, 2)]); // HBpin: 1H + 6H + 6H
+    assert_eq!(sites("CC(C)(O)C(C)(C)O").0, [(1, 2), (3, 2), (3, 2)]); // pinacol: 2×OH + 6H + 6H
+    assert_eq!(
+        sites("CC1(C)OB(B2OC(C)(C)C(C)(C)O2)OC1(C)C").0,
+        [(3, 4), (3, 4)]
+    ); // B2pin2: 12H + 12H
+    assert_eq!(
+        sites("CCN(CC)C(=O)N(CC)CC").0,
+        [(2, 2), (2, 2), (3, 2), (3, 2)]
+    ); // tetraethylurea: 2 + 2 ethyls
 }
 
 #[test]

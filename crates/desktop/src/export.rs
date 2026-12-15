@@ -451,23 +451,68 @@ pub fn nmredata(w: &Workspace) -> renmr::Result<(String, Vec<u8>)> {
                             let s_idx = sites[0];
                             let ids = &a.prediction.atom_ids[s_idx];
                             if ids.iter().all(|id| !manual_h_atoms.contains(id)) {
-                                // Export ALL parent atoms for pooled sites (e.g. tBu, Cp*, Me; I1).
+                                // Compare parent atom IDs (first element of atom_ids) so
+                                // explicit-H auto-split CH2 sites ([C, Ha] vs [C, Hb]) are
+                                // recognized as a split pair and export only their own H.
+                                let is_split_pair =
+                                    a.prediction.atom_ids.iter().enumerate().any(|(j, other)| {
+                                        j != s_idx && other.first() == ids.first()
+                                    });
+                                let suffix = crate::simulation::spin_suffix(&a.prediction, s_idx);
                                 let mut all_refs = Vec::new();
                                 let mut first_heavy_idx: Option<usize> = None;
                                 let mut single_implicit_heavy: Option<usize> = None;
-                                for &parent_id in ids {
-                                    if let Some((refs, _, imp_heavy)) =
-                                        proton_refs_for(parent_id, None)
-                                    {
+                                if is_split_pair {
+                                    for copy in a.prediction.copies(s_idx) {
+                                        let Some(&parent_id) = copy.first() else {
+                                            continue;
+                                        };
                                         if first_heavy_idx.is_none() {
                                             first_heavy_idx = id_to_idx.get(&parent_id).copied();
                                         }
-                                        if ids.len() == 1 {
-                                            single_implicit_heavy = imp_heavy;
+                                        if copy.len() > 1 {
+                                            for &h_id in &copy[1..] {
+                                                if let Some((refs, _, _)) =
+                                                    proton_refs_for(h_id, None)
+                                                {
+                                                    for r in refs {
+                                                        if !all_refs.contains(&r) {
+                                                            all_refs.push(r);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if let Some((refs, _, imp_heavy)) = proton_refs_for(
+                                            parent_id,
+                                            (!suffix.is_empty()).then_some(suffix),
+                                        ) {
+                                            if a.prediction.system.spins[s_idx].copies == 1 {
+                                                single_implicit_heavy = imp_heavy;
+                                            }
+                                            for r in refs {
+                                                if !all_refs.contains(&r) {
+                                                    all_refs.push(r);
+                                                }
+                                            }
                                         }
-                                        for r in refs {
-                                            if !all_refs.contains(&r) {
-                                                all_refs.push(r);
+                                    }
+                                } else {
+                                    // Export ALL parent atoms for pooled sites (e.g. tBu, Cp*, Me; I1).
+                                    for &parent_id in ids {
+                                        if let Some((refs, _, imp_heavy)) =
+                                            proton_refs_for(parent_id, None)
+                                        {
+                                            if first_heavy_idx.is_none() {
+                                                first_heavy_idx =
+                                                    id_to_idx.get(&parent_id).copied();
+                                            }
+                                            if ids.len() == 1 {
+                                                single_implicit_heavy = imp_heavy;
+                                            }
+                                            for r in refs {
+                                                if !all_refs.contains(&r) {
+                                                    all_refs.push(r);
+                                                }
                                             }
                                         }
                                     }
@@ -475,12 +520,6 @@ pub fn nmredata(w: &Workspace) -> renmr::Result<(String, Vec<u8>)> {
                                 if !all_refs.is_empty()
                                     && let Some(first_idx) = first_heavy_idx
                                 {
-                                    let is_split_pair = a
-                                        .prediction
-                                        .atom_ids
-                                        .iter()
-                                        .enumerate()
-                                        .any(|(j, other)| j != s_idx && other == ids);
                                     let key = (
                                         "1H".to_owned(),
                                         if is_split_pair {
@@ -492,8 +531,12 @@ pub fn nmredata(w: &Workspace) -> renmr::Result<(String, Vec<u8>)> {
                                     let lbl = if let Some(existing) = label_by_key.get(&key) {
                                         existing.clone()
                                     } else {
-                                        let fresh =
-                                            alloc_label(&mut used_labels, format!("H{first_idx}"));
+                                        let base = if is_split_pair && !suffix.is_empty() {
+                                            format!("H{first_idx}{suffix}")
+                                        } else {
+                                            format!("H{first_idx}")
+                                        };
+                                        let fresh = alloc_label(&mut used_labels, base);
                                         label_by_key.insert(key, fresh.clone());
                                         if let Some(heavy) = single_implicit_heavy {
                                             implicit_h_labels_by_heavy
@@ -1871,7 +1914,7 @@ fn text_report(
             );
         }
         if fit.clustered {
-            out.push_str("Cluster approximation. Review J before use. The boundary pairs in the review notes refer to the numbered sites below.\n");
+            out.push_str("Local quantum cluster approximation. Review J before use. Any boundary pairs in the review notes refer to the numbered sites below.\n");
         }
         writeln!(out, "Initial linewidth {:.4} Hz", a.initial.linewidth_hz).unwrap();
         out.push_str("Loss is dimensionless robust error relative to a blank model plus prior penalties. Lower values favor a fit on the same data.\n");
@@ -1917,9 +1960,13 @@ fn text_report(
         };
         writeln!(out,"\nSite\tAtom IDs (parent first)\tCount\tPrior (ppm)\tStart (ppm)\tσ (ppm)\tFit (ppm)\tObserved intensity\tLocal residual\tPinned{width_header}").unwrap();
         let site = |i: usize| {
+            let names: Vec<_> = pred
+                .copies(i)
+                .filter_map(|c| c.first().map(|&id| site_name(molecule, id)))
+                .collect();
             format!(
                 "{}{}",
-                site_name(molecule, pred.atom_ids[i][0]),
+                names.join("/"),
                 crate::simulation::spin_suffix(pred, i)
             )
         };
@@ -1942,7 +1989,7 @@ fn text_report(
                 } else {
                     site(i)
                 },
-                spin.count,
+                spin.nuclei(),
                 prior.ppm,
                 a.initial.spins[i].ppm,
                 prior.sigma_ppm,
@@ -2737,5 +2784,76 @@ mod tests {
         // 5. Missing structure gives a clean error
         w.molecule = None;
         assert!(nmredata(&w).is_err());
+    }
+
+    #[test]
+    fn nmredata_export_keeps_explicit_h_auto_split_ch2_distinct() {
+        let mut w = Workspace::default();
+        let _ = w.update(crate::work::Msg::Demo);
+        let mol = renmr::structure::parse("CC1C([H])([H])OCO1").unwrap();
+        let pred = mol.predict("1H").unwrap();
+        // Auto-split C3 has explicit hydrogens: [3, 4] and [3, 5].
+        let split_sites: Vec<usize> = pred
+            .atom_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, ids)| ids.first() == Some(&3))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(split_sites.len(), 2);
+        let mut sys = pred.system.clone();
+        let [sa, sb] = [split_sites[0], split_sites[1]];
+        sys.spins[sa].ppm = 3.30;
+        sys.spins[sb].ppm = 3.90;
+        let axis = &w.docs[0].spectrum.axes[0];
+        let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
+        let mhz = axis.frequency_mhz;
+        let y = renmr::spin::simulate(&sys, &ppm, mhz).unwrap();
+        let fit =
+            renmr::spin::fit_from_with_cancel(&pred.system, &sys, &ppm, &y, mhz, || false).unwrap();
+        let template = w.docs[0].groups[0].clone();
+        let mk_group = |center: f64| {
+            let mut g = template.clone();
+            g.ppm = center;
+            g.interval_ppm = [center - 0.08, center + 0.08];
+            g.area = 1.0;
+            g.label = "dd".into();
+            g.j_hz = Some(10.0);
+            g
+        };
+        w.molecule = Some(mol);
+        w.docs[0].manual_assignments.clear();
+        w.docs[0].area_reference = None;
+        w.docs[0].picks = Default::default();
+        w.docs[0].groups = vec![
+            mk_group(fit.system.spins[sa].ppm),
+            mk_group(fit.system.spins[sb].ppm),
+        ];
+        w.docs[0].analysis = Some(std::sync::Arc::new(crate::work::Analysis {
+            fragment: None,
+            local_error: None,
+            lines: renmr::spin::lines(&fit.system, mhz).unwrap(),
+            fit,
+            prediction: pred,
+            initial: sys,
+            checks: Err(String::new()),
+        }));
+        let (_, sdf_bytes) = nmredata(&w).expect("export NMReDATA SDF with explicit-H split CH2");
+        let sdf = String::from_utf8(sdf_bytes).unwrap();
+        let assign_block = sdf
+            .split(">  <NMREDATA_ASSIGNMENT>")
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .next()
+            .unwrap();
+        assert!(
+            assign_block.contains("H3a, 3.3") && assign_block.contains("H3b, 3.9"),
+            "split explicit-H CH2 should export distinct H3a and H3b labels:\n{assign_block}"
+        );
+        assert!(
+            !sdf.contains("H3, H3,"),
+            "must never emit a self-coupling row for a split CH2:\n{sdf}"
+        );
     }
 }

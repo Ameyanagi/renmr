@@ -8,6 +8,7 @@ pub mod heteronuclear;
 mod predict;
 mod read;
 mod stereo;
+mod symmetry;
 pub use stereo::KarplusCheck;
 #[cfg(test)]
 mod tests;
@@ -95,6 +96,7 @@ pub struct Prediction {
     pub system: System,
     /// Indexed in spin order. The parent always comes first, even for
     /// protons with explicit IDs. Fit results preserve this order.
+    /// Symmetry copies follow in equal consecutive runs. See [Self::copies].
     pub atom_ids: Vec<Vec<u64>>,
     pub warnings: Vec<String>,
     pub revision: String,
@@ -103,6 +105,14 @@ pub struct Prediction {
 impl Prediction {
     pub fn spin_for_atom(&self, atom_id: u64) -> Option<usize> {
         self.atom_ids.iter().position(|ids| ids.contains(&atom_id))
+    }
+
+    /// Atom IDs of each symmetry copy of a site, parent first. A site
+    /// without copies yields its whole list once.
+    pub fn copies(&self, site: usize) -> impl Iterator<Item = &[u64]> {
+        let ids = &self.atom_ids[site];
+        let copies = self.system.spins[site].copies.max(1);
+        ids.chunks((ids.len() / copies).max(1))
     }
 }
 
@@ -456,155 +466,19 @@ impl Molecule {
     /// over Kekulé- and haptic-normalized bonds. Excludes `atom_id` itself and
     /// terminal explicit ¹H atoms.
     pub fn symmetric_partners(&self, atom_id: u64) -> Vec<u64> {
-        use std::collections::BTreeMap;
-        let n = self.atoms.len();
         let Some(target) = self.atoms.iter().position(|a| a.id == atom_id) else {
             return Vec::new();
         };
-        let mut degree = vec![0usize; n];
-        for b in &self.bonds {
-            degree[b.a] += 1;
-            degree[b.b] += 1;
-        }
-        let is_terminal_h = |i: usize| {
-            let a = &self.atoms[i];
-            a.element == "H" && a.isotope <= 1 && a.charge == 0 && degree[i] == 1
-        };
-        if is_terminal_h(target) {
+        let skeleton = self.skeleton(Some(target));
+        let color = skeleton.colors[target];
+        if color == 0 {
             return Vec::new();
         }
-        let mut haptic_member = vec![false; n];
-        for att in &self.attachments {
-            for &m in &att.members {
-                if m < n {
-                    haptic_member[m] = true;
-                }
-            }
-        }
-        let same_attachment = |a: usize, b: usize| {
-            self.attachments
-                .iter()
-                .any(|att| att.members.contains(&a) && att.members.contains(&b))
-        };
-        let mut adj: Vec<Vec<(usize, u8)>> = vec![Vec::new(); n];
-        for b in &self.bonds {
-            if is_terminal_h(b.a) || is_terminal_h(b.b) {
-                continue;
-            }
-            let order = if same_attachment(b.a, b.b)
-                || (self.atoms[b.a].aromatic
-                    && self.atoms[b.b].aromatic
-                    && matches!(b.order, 1 | 2 | 4))
-            {
-                4
-            } else {
-                b.order
-            };
-            adj[b.a].push((b.b, order));
-            adj[b.b].push((b.a, order));
-        }
-        // Include haptic attachment membership as synthetic neighbor edges
-        // linking each member to the attachment endpoint (if any) and peer count.
-        let mut att_links: Vec<Vec<(Option<usize>, usize)>> = vec![Vec::new(); n];
-        for att in &self.attachments {
-            let count = att.members.len();
-            for &m in &att.members {
-                att_links[m].push((att.endpoint, count));
-            }
-            if let Some(ep) = att.endpoint {
-                for &m in &att.members {
-                    att_links[ep].push((Some(m), count));
-                }
-            }
-        }
-        // Restrict partners to the same connected component (including haptic links)
-        // so disconnected fragments like co-drawn cyclohexane and cyclopentane never merge.
-        let mut in_component = vec![false; n];
-        let mut stack = vec![target];
-        in_component[target] = true;
-        while let Some(u) = stack.pop() {
-            for &(v, _) in &adj[u] {
-                if !in_component[v] {
-                    in_component[v] = true;
-                    stack.push(v);
-                }
-            }
-            for att in &self.attachments {
-                let connected = att.endpoint == Some(u) || att.members.contains(&u);
-                if connected {
-                    if let Some(ep) = att.endpoint
-                        && !in_component[ep]
-                    {
-                        in_component[ep] = true;
-                        stack.push(ep);
-                    }
-                    for &m in &att.members {
-                        if !in_component[m] {
-                            in_component[m] = true;
-                            stack.push(m);
-                        }
-                    }
-                }
-            }
-        }
-        let mut initial_map: BTreeMap<(&str, i8, u32, bool, usize), usize> = BTreeMap::new();
-        let mut colors = vec![0usize; n];
-        for (i, a) in self.atoms.iter().enumerate() {
-            if is_terminal_h(i) || !in_component[i] {
-                continue;
-            }
-            // Multi-center haptic rings (e.g. Cp/Cp*) carry localized Kekule charges
-            // on one ring carbon; ignore formal charge and aromaticity on members.
-            let (charge, aromatic) = if haptic_member[i] {
-                (0, true)
-            } else {
-                (a.charge, a.aromatic)
-            };
-            let key = (
-                a.element.as_str(),
-                charge,
-                a.isotope,
-                aromatic,
-                self.total_hydrogens(a.id),
-            );
-            let next_id = initial_map.len() + 1;
-            colors[i] = *initial_map.entry(key).or_insert(next_id);
-        }
-        type Signature = (usize, Vec<(u8, usize)>, Vec<(usize, usize)>);
-        let mut prev_classes = 0usize;
-        for _ in 0..n {
-            let mut sig_map: BTreeMap<Signature, usize> = BTreeMap::new();
-            let mut next_colors = vec![0usize; n];
-            for i in 0..n {
-                if is_terminal_h(i) || !in_component[i] {
-                    continue;
-                }
-                let mut nbrs: Vec<(u8, usize)> =
-                    adj[i].iter().map(|&(j, o)| (o, colors[j])).collect();
-                nbrs.sort_unstable();
-                let mut haptics: Vec<(usize, usize)> = att_links[i]
-                    .iter()
-                    .map(|&(ep, cnt)| (ep.map_or(0, |e| colors[e]), cnt))
-                    .collect();
-                haptics.sort_unstable();
-                let next_id = sig_map.len() + 1;
-                next_colors[i] = *sig_map.entry((colors[i], nbrs, haptics)).or_insert(next_id);
-            }
-            let classes = sig_map.len();
-            colors = next_colors;
-            if classes == prev_classes {
-                break;
-            }
-            prev_classes = classes;
-        }
-        let target_color = colors[target];
         let mut partners: Vec<u64> = self
             .atoms
             .iter()
             .enumerate()
-            .filter(|&(i, _)| {
-                i != target && in_component[i] && !is_terminal_h(i) && colors[i] == target_color
-            })
+            .filter(|&(i, _)| i != target && skeleton.colors[i] == color)
             .map(|(_, a)| a.id)
             .collect();
         partners.sort_unstable();

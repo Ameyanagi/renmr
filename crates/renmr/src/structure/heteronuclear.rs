@@ -320,6 +320,7 @@ pub fn model_window(
                 count,
                 sigma_ppm: 0.5 * span,
                 pinned: false,
+                copies: 1,
             }],
             couplings: vec![],
             linewidth_hz: (if nucleus == "1H" { 1.0_f64 } else { 3.0 })
