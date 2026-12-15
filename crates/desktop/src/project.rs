@@ -712,6 +712,248 @@ pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
     })
 }
 
+fn nmrium_channel_key(doc: &Document) -> (usize, Vec<String>, &'static str) {
+    let dim = doc.spectrum.axes.len();
+    let nuclei: Vec<String> = doc
+        .spectrum
+        .axes
+        .iter()
+        .map(|a| {
+            a.nucleus
+                .trim_start_matches('^')
+                .trim()
+                .to_ascii_uppercase()
+        })
+        .collect();
+    let tag = format!(
+        "{} {}",
+        doc.raw.experiment.to_ascii_lowercase(),
+        doc.name.to_ascii_lowercase()
+    );
+    let family = if dim == 1 {
+        if tag.contains("dept") {
+            "dept"
+        } else if tag.contains("apt") {
+            "apt"
+        } else {
+            "1d"
+        }
+    } else if tag.contains("hsqc") || tag.contains("hmqc") {
+        "hsqc"
+    } else if tag.contains("hmbc") {
+        "hmbc"
+    } else if tag.contains("cosy") || tag.contains("dqf") {
+        "cosy"
+    } else if tag.contains("tocsy") || tag.contains("mlev") || tag.contains("dipsi") {
+        "tocsy"
+    } else if tag.contains("noesy") {
+        "noesy"
+    } else if tag.contains("roesy") {
+        "roesy"
+    } else if tag.contains("jres") {
+        "jres"
+    } else if tag.contains("dosy") {
+        "dosy"
+    } else {
+        "2d"
+    };
+    (dim, nuclei, family)
+}
+
+fn sanitize_nmrium_multiplet(
+    ppm: f64,
+    label: Option<String>,
+    j_hz: Vec<f64>,
+) -> (Option<MultipletOverride>, bool) {
+    let mut adjusted = false;
+    let clean_label = label.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            adjusted = true;
+            return None;
+        }
+        if trimmed.len() <= 16 {
+            Some(trimmed.to_owned())
+        } else {
+            adjusted = true;
+            let mut end = 16;
+            while end > 0 && !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            let cut = trimmed[..end].trim();
+            (!cut.is_empty()).then(|| cut.to_owned())
+        }
+    });
+    let mut clean_j: Vec<f64> = Vec::new();
+    for j in j_hz {
+        if j.is_finite() && (0.1..=500.0).contains(&j) {
+            if clean_j.len() < 4 {
+                clean_j.push(j);
+            } else {
+                adjusted = true;
+            }
+        } else {
+            adjusted = true;
+        }
+    }
+    if !ppm.is_finite() || (clean_label.is_none() && clean_j.is_empty()) {
+        return (None, true);
+    }
+    (
+        Some(MultipletOverride {
+            ppm,
+            label: clean_label,
+            j_hz: clean_j,
+        }),
+        adjusted,
+    )
+}
+
+/// Import an NMRium `.nmrium` workspace (plain JSON or zipped archive) as a ReNMR study.
+pub fn load_nmrium(bytes: &[u8]) -> Result<RestoredStudy> {
+    let ws = renmr::nmrium::read(bytes)?;
+    let mut docs = Vec::with_capacity(ws.spectra.len());
+    let mut notes = ws.notes;
+    let mut seen_channel: std::collections::HashSet<(usize, Vec<String>, &'static str)> =
+        std::collections::HashSet::new();
+    let mut same_1d_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+
+    for spec in ws.spectra {
+        let settings = Document::defaults(&spec.dataset);
+        let mut doc = match Document::new(spec.name.clone(), Arc::new(spec.dataset), settings) {
+            Ok(d) => d,
+            Err(e) => {
+                notes.push(format!("Skipped {} ({e})", spec.name));
+                continue;
+            }
+        };
+        let dim = doc.spectrum.axes.len();
+        doc.linked = false;
+        let key = nmrium_channel_key(&doc);
+        if dim == 1 && key.2 == "1d" {
+            let nuc = key.1.first().cloned().unwrap_or_default();
+            *same_1d_counts.entry(nuc).or_insert(0) += 1;
+        }
+        doc.include = seen_channel.insert(key);
+
+        if dim == 1 && !spec.integrals.is_empty() {
+            let axis = &doc.spectrum.axes[0];
+            let max_ppm = axis.ppm(0);
+            let min_ppm = axis.ppm(axis.points - 1);
+            let mut regions: Vec<(f64, f64, f64)> = Vec::new();
+            let had_calibration = spec.integrals.iter().any(|r| r.has_calibration);
+            let mut dropped_overlaps = 0usize;
+            let mut sorted = spec.integrals;
+            sorted.sort_by(|a, b| b.hi_ppm.total_cmp(&a.hi_ppm));
+            for r in sorted {
+                let hi = r.hi_ppm.min(max_ppm);
+                let lo = r.lo_ppm.max(min_ppm);
+                if hi - lo < axis.step_ppm() {
+                    continue;
+                }
+                if regions.iter().any(|&(eh, el, _)| hi > el && lo < eh) {
+                    dropped_overlaps += 1;
+                    continue;
+                }
+                let area = renmr::process::integrate(&doc.spectrum, hi, lo);
+                regions.push((hi, lo, area));
+            }
+            if dropped_overlaps > 0 {
+                notes.push(format!(
+                    "{}: skipped {dropped_overlaps} overlapping NMRium integral range(s).",
+                    spec.name
+                ));
+            }
+            if !regions.is_empty() {
+                doc.regions = regions;
+                doc.custom_ranges = true;
+                doc.integral_basis = AreaBasis::Ratio;
+                doc.integral_units = None;
+                doc.region_reference = doc
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.2 > 0.0)
+                    .max_by(|a, b| a.1.2.total_cmp(&b.1.2))
+                    .map(|(i, _)| i);
+                doc.refresh_region_checks();
+                if had_calibration {
+                    notes.push(format!(
+                        "{}: NMRium integral scaling reset to area ratios; set a known H count if needed.",
+                        spec.name
+                    ));
+                }
+            }
+        }
+
+        if dim == 1 && !spec.multiplets.is_empty() && !doc.groups.is_empty() {
+            let tol = doc.annotation_tol().max(0.02);
+            let mut sanitized_multiplets = 0usize;
+            for mp in spec.multiplets {
+                if let Some(g) = doc
+                    .groups
+                    .iter()
+                    .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&mp.ppm))
+                    .or_else(|| {
+                        doc.groups
+                            .iter()
+                            .filter(|g| (g.ppm - mp.ppm).abs() <= tol)
+                            .min_by(|a, b| {
+                                (a.ppm - mp.ppm).abs().total_cmp(&(b.ppm - mp.ppm).abs())
+                            })
+                    })
+                    && !doc
+                        .multiplet_overrides
+                        .iter()
+                        .any(|o| (o.ppm - g.ppm).abs() <= tol)
+                {
+                    let (maybe_ov, adjusted) = sanitize_nmrium_multiplet(g.ppm, mp.label, mp.j_hz);
+                    if adjusted {
+                        sanitized_multiplets += 1;
+                    }
+                    if let Some(ov) = maybe_ov {
+                        doc.multiplet_overrides.push(ov);
+                    }
+                }
+            }
+            if sanitized_multiplets > 0 {
+                notes.push(format!(
+                    "{}: trimmed or dropped {sanitized_multiplets} NMRium multiplet annotation(s) exceeding ReNMR limits.",
+                    spec.name
+                ));
+            }
+        }
+        docs.push(doc);
+    }
+
+    if same_1d_counts.values().any(|&c| c > 1) {
+        notes.push(
+            "Multiple 1D spectra for the same nucleus were imported; verify sample linkage in Experiments."
+                .into(),
+        );
+    }
+
+    if docs.is_empty() {
+        return Err("No valid spectra could be opened from this .nmrium file.".into());
+    }
+    let active = docs
+        .iter()
+        .position(|d| d.spectrum.axes.len() == 1 && d.spectrum.axes[0].nucleus == "1H")
+        .unwrap_or(0);
+    docs[active].include = true;
+
+    Ok(RestoredStudy {
+        docs,
+        active,
+        overlays: Vec::new(),
+        stack: StackSettings::default(),
+        source: ws.molfile.unwrap_or_default(),
+        formula: String::new(),
+        notes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
