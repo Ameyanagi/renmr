@@ -15,6 +15,7 @@ pub(super) struct Snapshot {
     blank_scale: String,
     component: Option<usize>,
     process: bool,
+    qnmr: bool,
     tool: Tool,
     selected: Option<f64>,
     selected_volume_2d: Option<usize>,
@@ -113,6 +114,7 @@ impl Workspace {
             blank_scale: self.blank_scale.clone(),
             component: self.component,
             process: self.tab == Tab::Process,
+            qnmr: self.tab == Tab::Qnmr,
             tool: self.tool,
             selected: self.selected,
             selected_volume_2d: self.selected_volume_2d,
@@ -177,6 +179,8 @@ impl Workspace {
         self.compare = s.compare;
         self.tab = if s.process || undo_difference {
             Tab::Process
+        } else if s.qnmr && self.docs[self.active].spectrum.axes.len() == 1 {
+            Tab::Qnmr
         } else if self.docs[self.active].mixture.is_some() && self.sheet == Sheet::Simulation {
             Tab::Mixture
         } else {

@@ -338,6 +338,7 @@ pub fn read_all(fid: &[u8], procpar: &str) -> Result<Vec<Dataset>> {
             let scans = i32::from_be_bytes(block[8..12].try_into().unwrap());
             row.scans = (scans > 0).then_some(scans as u32);
             row.receiver_gain = p.number("gain").ok().filter(|g| g.is_finite() && *g >= 0.);
+            row.relaxation_delay_s = p.number("d1").ok().filter(|d| d.is_finite() && *d > 0.);
         }
         let sample = |s: &[u8]| -> f64 {
             if status & FLOAT != 0 {

@@ -133,6 +133,7 @@ fn decode(lines: &[&str], points: usize, first: f64, step: f64, x_factor: f64) -
 pub fn read(text: &str) -> Result<Dataset> {
     let mut headers = HashMap::new();
     let mut tables = Vec::new();
+    let mut d_array_1: Option<f64> = None;
     let mut lines = text
         .trim_start_matches('\u{feff}')
         .split(['\n', '\r'])
@@ -156,6 +157,22 @@ pub fn read(text: &str) -> Result<Dataset> {
                 rows.push(row);
             }
             tables.push((value.to_ascii_uppercase().replace(' ', ""), rows));
+        } else if key == "$D" && value.starts_with('(') {
+            let mut nums = Vec::new();
+            while let Some(row) = lines.next_if(|s| !s.starts_with("##")) {
+                for tok in row.split_whitespace() {
+                    if let Ok(v) = tok.parse::<f64>() {
+                        nums.push(v);
+                    }
+                }
+            }
+            if let Some(&v) = nums.get(1)
+                && v.is_finite()
+                && v > 0.0
+            {
+                d_array_1 = Some(v);
+            }
+            headers.insert(key, value);
         } else {
             if key == "DATATYPE" && headers.contains_key("DATATYPE") {
                 return Err("Multiple JCAMP blocks are unsupported".into());
@@ -311,6 +328,11 @@ pub fn read(text: &str) -> Result<Dataset> {
             .parse::<f64>()
             .ok()
             .filter(|&v| v.is_finite() && v > 0.),
+        relaxation_delay_s: get("$D1")
+            .parse::<f64>()
+            .ok()
+            .filter(|&v| v.is_finite() && v > 0.)
+            .or(d_array_1),
         warnings,
     })
 }
@@ -453,6 +475,12 @@ pub fn write(dataset: &Dataset, title: &str) -> Result<String> {
     if !sol.is_empty() {
         writeln!(out, "##.SOLVENT NAME={sol}").unwrap();
     }
+    if let Some(d1) = dataset.relaxation_delay_s
+        && d1.is_finite()
+        && d1 > 0.0
+    {
+        writeln!(out, "##$D1={d1:.6}").unwrap();
+    }
     let ref_name = if sol.is_empty() {
         "TMS".to_owned()
     } else {
@@ -580,6 +608,7 @@ mod tests {
             assert!(!d.processed);
             assert_eq!(d.solvent, "CDCl3");
             assert_eq!(d.experiment, "zg30");
+            assert_eq!(d.relaxation_delay_s, Some(1.0));
             let axis = &d.axes[0];
             assert_eq!(axis.nucleus, "1H");
             assert_eq!(axis.frequency_mhz, 400.272471667);

@@ -386,7 +386,88 @@ impl Document {
                 "{dropped_carbon_types} carbon multiplicity overrides cleared"
             ));
         }
+
+        if self.spectrum.axes.len() == 1 {
+            let mut dropped_qnmr = 0usize;
+            let check_anchor = |old_ppm: f64| -> Option<f64> {
+                let shifted = old_ppm + offset;
+                if self.custom_ranges {
+                    return Some(shifted);
+                }
+                if self.groups.is_empty() {
+                    return None;
+                }
+                let old_group = old_groups
+                    .iter()
+                    .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&old_ppm));
+                let new_group = self
+                    .groups
+                    .iter()
+                    .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&shifted))?;
+                if let Some(og) = old_group {
+                    let old_m = windows::members(old_peaks, og.interval_ppm);
+                    let new_m = windows::members(&self.peaks, new_group.interval_ppm);
+                    let same_lines = old_m.len() == new_m.len()
+                        && old_m
+                            .iter()
+                            .zip(new_m)
+                            .all(|(&a, &b)| ((a + offset) - b).abs() <= tol);
+                    if !same_lines {
+                        return None;
+                    }
+                }
+                Some(new_group.ppm)
+            };
+            if let Some(p) = self.qnmr.std_ppm {
+                match check_anchor(p) {
+                    Some(new_p) => self.qnmr.std_ppm = Some(new_p),
+                    None => {
+                        self.qnmr.std_ppm = None;
+                        dropped_qnmr += 1;
+                    }
+                }
+            }
+            let mut next_analytes = Vec::with_capacity(self.qnmr.analyte_signals.len());
+            for sig in &self.qnmr.analyte_signals {
+                match check_anchor(sig.ppm) {
+                    Some(new_p) => next_analytes.push(super::QnmrAnalyteSignal {
+                        ppm: new_p,
+                        n_text: sig.n_text.clone(),
+                    }),
+                    None => dropped_qnmr += 1,
+                }
+            }
+            self.qnmr.analyte_signals = next_analytes;
+            if dropped_qnmr == 1 {
+                notes.push("1 qNMR signal binding cleared after signal change".to_owned());
+            } else if dropped_qnmr > 1 {
+                notes.push(format!(
+                    "{dropped_qnmr} qNMR signal bindings cleared after signal change"
+                ));
+            }
+        }
         notes
+    }
+
+    pub(crate) fn clear_qnmr_bindings_in(&mut self, a: f64, b: f64) -> bool {
+        let tol = self.annotation_tol().max(0.01);
+        let lo = a.min(b) - tol;
+        let hi = a.max(b) + tol;
+        let mut cleared = false;
+        if let Some(p) = self.qnmr.std_ppm
+            && (lo..=hi).contains(&p)
+        {
+            self.qnmr.std_ppm = None;
+            cleared = true;
+        }
+        let before = self.qnmr.analyte_signals.len();
+        self.qnmr
+            .analyte_signals
+            .retain(|s| !(lo..=hi).contains(&s.ppm));
+        if self.qnmr.analyte_signals.len() != before {
+            cleared = true;
+        }
+        cleared
     }
 
     fn rebuild_groups(&mut self, local_edit: bool) -> Vec<String> {
@@ -1338,6 +1419,8 @@ impl Workspace {
             Msg::Clear => "clear integrals",
             _ => "new integral",
         };
+        let mut qnmr_clear_span: Option<(f64, f64)> = None;
+        let mut qnmr_clear_all = false;
         self.status = match msg {
             Msg::Plot(action @ (Action::Integrate(a, b) | Action::Resize(_, a, b))) => {
                 let (hi, lo) = (
@@ -1422,6 +1505,7 @@ impl Workspace {
                     self.status = "Split inside a region, away from its edges.".into();
                     return Task::none();
                 }
+                qnmr_clear_span = Some((a, b));
                 regions[i] = interval(a, ppm);
                 regions.insert(i + 1, interval(ppm, b));
                 focus = Some(i);
@@ -1434,7 +1518,8 @@ impl Workspace {
                 }
             }
             Msg::RemoveRegion(i) if i < regions.len() => {
-                regions.remove(i);
+                let (a, b, _) = regions.remove(i);
+                qnmr_clear_span = Some((a, b));
                 if Some(i) == reference {
                     reference = None;
                     units = None;
@@ -1472,6 +1557,7 @@ impl Workspace {
                 String::new()
             }
             Msg::Clear if !regions.is_empty() => {
+                qnmr_clear_all = true;
                 regions.clear();
                 reference = None;
                 units = None;
@@ -1481,6 +1567,22 @@ impl Workspace {
         };
         self.checkpoint(edit);
         let d = &mut self.docs[self.active];
+        let mut qnmr_cleared = false;
+        if qnmr_clear_all {
+            if d.qnmr.std_ppm.is_some() || !d.qnmr.analyte_signals.is_empty() {
+                d.qnmr.std_ppm = None;
+                d.qnmr.analyte_signals.clear();
+                qnmr_cleared = true;
+            }
+        } else if let Some((a, b)) = qnmr_clear_span {
+            qnmr_cleared = d.clear_qnmr_bindings_in(a, b);
+        }
+        if qnmr_cleared {
+            if !self.status.is_empty() {
+                self.status.push_str(" · ");
+            }
+            self.status.push_str("qNMR binding cleared");
+        }
         d.custom_ranges = custom;
         d.integral_basis = if units.is_some() {
             basis
@@ -1729,6 +1831,7 @@ impl Workspace {
                     d.reset_area();
                     ref_cleared = true;
                 }
+                let qnmr_cleared = !d.custom_ranges && d.clear_qnmr_bindings_in(lo, hi);
                 d.refresh_signal_checks();
                 if !d.custom_ranges && !d.regions.is_empty() {
                     d.load_signal_ranges();
@@ -1737,7 +1840,7 @@ impl Workspace {
                 self.atom = None;
                 self.hover = None;
                 self.j_draft = None;
-                self.status = match (ref_cleared, dropped_manual) {
+                let mut status = match (ref_cleared, dropped_manual) {
                     (true, true) => {
                         format!(
                             "Split signal at {cut:.4} ppm · area reference and manual assignment cleared"
@@ -1755,6 +1858,10 @@ impl Workspace {
                         format!("Split signal at {cut:.4} ppm · Undo restores the original")
                     }
                 };
+                if qnmr_cleared {
+                    status.push_str(" · qNMR binding cleared");
+                }
+                self.status = status;
                 self.cache.clear();
                 self.reveal_row()
             }
@@ -1811,6 +1918,7 @@ impl Workspace {
                     d.reset_area();
                     ref_cleared = true;
                 }
+                let qnmr_cleared = !d.custom_ranges && d.clear_qnmr_bindings_in(lo, hi);
                 d.refresh_signal_checks();
                 if !d.custom_ranges && !d.regions.is_empty() {
                     d.load_signal_ranges();
@@ -1819,7 +1927,7 @@ impl Workspace {
                 self.atom = None;
                 self.hover = None;
                 self.j_draft = None;
-                self.status = if ref_cleared {
+                let mut status = if ref_cleared {
                     format!(
                         "Merged signals into {:.3} ppm ({:.2}–{:.2} ppm) · area reference cleared{}",
                         merged.ppm,
@@ -1842,6 +1950,10 @@ impl Workspace {
                         merged.ppm, hi, lo
                     )
                 };
+                if qnmr_cleared {
+                    status.push_str(" · qNMR binding cleared");
+                }
+                self.status = status;
                 self.cache.clear();
                 self.reveal_row()
             }

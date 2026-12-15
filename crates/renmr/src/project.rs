@@ -34,6 +34,8 @@ struct DatasetMeta {
     solvent: String,
     scans: Option<u32>,
     receiver_gain: Option<f64>,
+    #[serde(default)]
+    relaxation_delay_s: Option<f64>,
     array_step: Option<SavedArrayStep>,
     axes: Vec<Axis>,
     samples: usize,
@@ -141,6 +143,7 @@ pub fn write_archive(manifest_json: &[u8], datasets: &[&Dataset]) -> Result<Vec<
                 solvent: ds.solvent.clone(),
                 scans: ds.scans,
                 receiver_gain: ds.receiver_gain,
+                relaxation_delay_s: ds.relaxation_delay_s,
                 array_step: ds.array_step.as_ref().map(|s| SavedArrayStep {
                     number: s.number,
                     total: s.total,
@@ -225,6 +228,9 @@ pub fn read_datasets(bytes: &[u8], count: usize) -> Result<Vec<Dataset>> {
             .map_err(|e| format!("Corrupt spectrum metadata for experiment {label}: {e}"))?;
         validate_axes_and_samples(&meta.axes, meta.processed, meta.samples, label)?;
         if meta.receiver_gain.is_some_and(|v| !v.is_finite())
+            || meta
+                .relaxation_delay_s
+                .is_some_and(|v| !v.is_finite() || v <= 0.0)
             || meta.assumed_tms_ppm.is_some_and(|v| !v.is_finite())
         {
             return Err(format!("Non-finite metadata value in experiment {label}."));
@@ -295,6 +301,7 @@ pub fn read_datasets(bytes: &[u8], count: usize) -> Result<Vec<Dataset>> {
             solvent: meta.solvent,
             scans: meta.scans,
             receiver_gain: meta.receiver_gain,
+            relaxation_delay_s: meta.relaxation_delay_s,
             array_step,
             axes: meta.axes,
             data,
@@ -361,6 +368,7 @@ mod tests {
             solvent: "c6d6".into(),
             scans: Some(16),
             receiver_gain: Some(46.0),
+            relaxation_delay_s: Some(5.0),
             array_step: Some(ArrayStep {
                 number: 1,
                 total: 4,
@@ -439,6 +447,7 @@ mod tests {
                 solvent: ds.solvent.clone(),
                 scans: ds.scans,
                 receiver_gain: ds.receiver_gain,
+                relaxation_delay_s: ds.relaxation_delay_s,
                 array_step: None,
                 axes: ds.axes.clone(),
                 samples: ds.data.len(),

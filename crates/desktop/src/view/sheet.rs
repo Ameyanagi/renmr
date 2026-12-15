@@ -305,6 +305,24 @@ impl Workspace {
                 }));
             }
         }
+        if one {
+            let qnmr_on = self.tab == Tab::Qnmr && !self.closed;
+            let qnmr_ready = d.qnmr.std_ppm.is_some() && !d.qnmr.analyte_signals.is_empty();
+            tabs = tabs.push(hint(
+                button(
+                    txt(
+                        if qnmr_ready { "qNMR · active" } else { "qNMR" },
+                        12.,
+                        if qnmr_on || qnmr_ready { TEAL } else { BLUE },
+                    )
+                    .font(MED),
+                )
+                .padding([4, 8])
+                .style(flat(qnmr_on))
+                .on_press(Msg::Tab(Tab::Qnmr)),
+                "Quantitative NMR purity (% w/w), molar ratio, reaction yield & relaxation guard",
+            ));
+        }
         tabs = tabs.push(hint(
             tool(
                 if self.sheet_hidden {

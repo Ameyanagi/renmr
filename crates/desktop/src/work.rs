@@ -330,6 +330,138 @@ impl ReferenceMarker {
     }
 }
 
+/// One analyte signal selected for qNMR evaluation.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct QnmrAnalyteSignal {
+    pub ppm: f64,
+    pub n_text: String,
+}
+
+/// Editable text field in the qNMR purity & molar-ratio calculator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QnmrField {
+    StdName,
+    StdN,
+    StdMw,
+    StdMass,
+    StdPurity,
+    StdPurityU,
+    AnalyteName,
+    AnalyteMw,
+    SampleMass,
+    TheoreticalMmol,
+    BalanceU,
+    IntegralRelU,
+    D1,
+    T1Std,
+    T1Analyte,
+}
+
+fn format_qnmr_num(v: f64) -> String {
+    let s = format!("{v:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-0" {
+        "0".to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
+/// Per-document quantitative NMR (qNMR) assay setup.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct QnmrSetup {
+    pub std_name: String,
+    pub std_ppm: Option<f64>,
+    pub std_n: String,
+    pub std_mw: String,
+    pub std_mass_mg: String,
+    pub std_purity_pct: String,
+    pub std_purity_u_pct: String,
+    pub analyte_name: String,
+    pub analyte_signals: Vec<QnmrAnalyteSignal>,
+    pub analyte_mw: String,
+    pub sample_mass_mg: String,
+    pub theoretical_mmol: String,
+    pub balance_u_mg: String,
+    pub integral_rel_u_pct: String,
+    pub d1_s: String,
+    pub t1_std_s: String,
+    #[serde(default)]
+    pub t1_std_from_preset: bool,
+    pub t1_analyte_s: String,
+    pub flip_angle_deg: f64,
+}
+
+impl Default for QnmrSetup {
+    fn default() -> Self {
+        Self {
+            std_name: String::new(),
+            std_ppm: None,
+            std_n: "1".to_owned(),
+            std_mw: String::new(),
+            std_mass_mg: String::new(),
+            std_purity_pct: "99.90".to_owned(),
+            std_purity_u_pct: "0.05".to_owned(),
+            analyte_name: String::new(),
+            analyte_signals: Vec::new(),
+            analyte_mw: String::new(),
+            sample_mass_mg: String::new(),
+            theoretical_mmol: String::new(),
+            balance_u_mg: "0.02".to_owned(),
+            integral_rel_u_pct: "0.5".to_owned(),
+            d1_s: String::new(),
+            t1_std_s: String::new(),
+            t1_std_from_preset: false,
+            t1_analyte_s: String::new(),
+            flip_angle_deg: 90.0,
+        }
+    }
+}
+
+impl QnmrSetup {
+    pub fn for_dataset(raw: &Dataset) -> Self {
+        let mut s = Self::default();
+        if let Some(d1) = raw.relaxation_delay_s
+            && d1.is_finite()
+            && d1 > 0.0
+        {
+            s.d1_s = format_qnmr_num(d1);
+        }
+        let exp = raw.experiment.to_ascii_lowercase();
+        if exp.contains("zg30") || exp.contains("zgpg30") || exp.contains("zgig30") {
+            s.flip_angle_deg = 30.0;
+        }
+        s
+    }
+
+    /// True if the user has configured any qNMR signal, standard, mass, or T1 parameter.
+    pub fn is_configured(&self) -> bool {
+        self.std_ppm.is_some()
+            || !self.analyte_signals.is_empty()
+            || !self.std_name.trim().is_empty()
+            || !self.std_mw.trim().is_empty()
+            || !self.std_mass_mg.trim().is_empty()
+            || !self.analyte_name.trim().is_empty()
+            || !self.analyte_mw.trim().is_empty()
+            || !self.sample_mass_mg.trim().is_empty()
+            || !self.theoretical_mmol.trim().is_empty()
+            || !self.t1_std_s.trim().is_empty()
+            || !self.t1_analyte_s.trim().is_empty()
+    }
+}
+
+/// Resolved integral anchor for a qNMR standard or analyte signal.
+#[derive(Clone, Debug)]
+pub struct QnmrResolvedSignal {
+    pub center_ppm: f64,
+    pub lo_ppm: f64,
+    pub hi_ppm: f64,
+    pub area: f64,
+    pub source_id: (bool, usize),
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub name: String,
@@ -387,6 +519,7 @@ pub struct Document {
     pub(crate) carbon_types: Vec<(f64, process::CarbonType)>,
     pub(crate) invert_edit_sign: bool,
     pub(crate) edit_role: process::CarbonEditRole,
+    pub qnmr: QnmrSetup,
 }
 impl Document {
     fn defaults(raw: &Dataset) -> Options {
@@ -417,6 +550,7 @@ impl Document {
             }
         }
         let spectrum = Arc::new(spectrum);
+        let qnmr = QnmrSetup::for_dataset(&raw);
         let mut doc = Self {
             picks,
             marker: if settings.shift_ppm == 0. {
@@ -471,10 +605,303 @@ impl Document {
             carbon_types: Vec::new(),
             invert_edit_sign: false,
             edit_role: process::CarbonEditRole::Auto,
+            qnmr,
         };
         doc.regroup();
         doc.repick();
         Ok(doc)
+    }
+
+    /// Acquisition time AQ (seconds) inferred from an unprocessed 1D complex FID.
+    pub fn qnmr_aq_s(&self) -> Option<f64> {
+        if self.raw.processed || self.raw.axes.len() != 1 {
+            return None;
+        }
+        let ax = &self.raw.axes[0];
+        (ax.points > 0 && ax.width_hz.is_finite() && ax.width_hz > 0.0)
+            .then(|| ax.points as f64 / ax.width_hz)
+    }
+
+    /// Resolve a ppm coordinate to its live integrated signal/region and quality notes.
+    pub fn qnmr_resolve_signal(&self, ppm: f64) -> Option<QnmrResolvedSignal> {
+        if self.spectrum.axes.len() != 1 || !ppm.is_finite() {
+            return None;
+        }
+        let tol = self.annotation_tol().max(0.01);
+        let use_regions = self.custom_ranges || self.groups.is_empty();
+        if use_regions {
+            let idx = self
+                .regions
+                .iter()
+                .enumerate()
+                .find(|(_, (a, b, _))| {
+                    let lo = a.min(*b);
+                    let hi = a.max(*b);
+                    (lo..=hi).contains(&ppm)
+                })
+                .or_else(|| {
+                    self.regions
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (a, b, _))| ((a + b) * 0.5 - ppm).abs() <= tol)
+                        .min_by(|(_, (a1, b1, _)), (_, (a2, b2, _))| {
+                            ((a1 + b1) * 0.5 - ppm)
+                                .abs()
+                                .total_cmp(&((a2 + b2) * 0.5 - ppm).abs())
+                        })
+                })
+                .map(|(i, _)| i)?;
+            let (a, b, area) = self.regions[idx];
+            let lo = a.min(b);
+            let hi = a.max(b);
+            let mut warnings = Vec::new();
+            if let Some(issue) = self.region_issue(idx) {
+                warnings.push(format!("{issue} — check integral boundaries"));
+            }
+            return Some(QnmrResolvedSignal {
+                center_ppm: 0.5 * (lo + hi),
+                lo_ppm: lo,
+                hi_ppm: hi,
+                area,
+                source_id: (true, idx),
+                warnings,
+            });
+        }
+
+        let idx = self
+            .groups
+            .iter()
+            .enumerate()
+            .find(|(_, g)| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&ppm))
+            .or_else(|| {
+                self.groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| (g.ppm - ppm).abs() <= tol)
+                    .min_by(|(_, a), (_, b)| (a.ppm - ppm).abs().total_cmp(&(b.ppm - ppm).abs()))
+            })
+            .map(|(i, _)| i)?;
+        let g = &self.groups[idx];
+        let mut warnings = Vec::new();
+        if let Some(issue) = self.signal_issue(g) {
+            warnings.push(format!("{issue} — check integral boundaries"));
+        }
+        if let Some(missing) = self.picks.omission(g.interval_ppm) {
+            warnings.push(format!("Incomplete multiplet ({})", missing.note()));
+        }
+        if g.additional_lines > 0 {
+            warnings.push(format!(
+                "{} extra line(s) inside window — possible signal overlap",
+                g.additional_lines
+            ));
+        }
+        if self.picks.below_cutoff(g.interval_ppm) {
+            warnings.push("Signal is below auto cutoff — noise/baseline may bias area".to_owned());
+        }
+        if self.satellite_for(g.ppm).is_some() {
+            warnings.push("Signal flagged as possible ¹³C satellite".to_owned());
+        }
+        Some(QnmrResolvedSignal {
+            center_ppm: g.ppm,
+            lo_ppm: g.interval_ppm[0],
+            hi_ppm: g.interval_ppm[1],
+            area: g.area,
+            source_id: (false, idx),
+            warnings,
+        })
+    }
+
+    /// Evaluate the active qNMR setup against live signal/region integrals.
+    /// Returns `None` until both an internal standard signal and at least one analyte signal are chosen.
+    pub fn qnmr_evaluate(
+        &self,
+    ) -> Option<Result<(renmr::qnmr::QnmrInput, renmr::qnmr::QnmrResult)>> {
+        if self.spectrum.axes.len() != 1 {
+            return None;
+        }
+        let std_ppm = self.qnmr.std_ppm?;
+        if self.qnmr.analyte_signals.is_empty() {
+            return None;
+        }
+        let parse_req_pos = |s: &str, label: &str| -> Result<f64> {
+            let v: f64 = s
+                .trim()
+                .parse()
+                .map_err(|_| format!("{label} must be a positive number."))?;
+            if !v.is_finite() || v <= 0.0 {
+                return Err(format!("{label} must be a positive number."));
+            }
+            Ok(v)
+        };
+        let parse_opt_pos = |s: &str, label: &str| -> Result<Option<f64>> {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            parse_req_pos(t, label).map(Some)
+        };
+        let parse_opt_nonneg = |s: &str, default: f64, label: &str| -> Result<f64> {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(default);
+            }
+            let v: f64 = t
+                .parse()
+                .map_err(|_| format!("{label} must be zero or positive."))?;
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("{label} must be zero or positive."));
+            }
+            Ok(v)
+        };
+
+        let std_sig = match self.qnmr_resolve_signal(std_ppm) {
+            Some(s) => s,
+            None => {
+                return Some(Err(format!(
+                    "Internal standard at {std_ppm:.3} ppm no longer matches an integrated signal — re-select it."
+                )));
+            }
+        };
+        let mut integral_warnings = Vec::new();
+        if !self.custom_ranges && !self.groups.is_empty() {
+            integral_warnings.push(
+                "Automatic Signals windows (~±8 linewidths) can truncate 2–4% of Lorentzian wings with multiplet-dependent bias — use wide, matched custom ranges in Integrals for traceable qNMR purity."
+                    .to_owned(),
+            );
+        }
+        for w in &std_sig.warnings {
+            integral_warnings.push(format!("Standard ({:.3} ppm): {w}", std_sig.center_ppm));
+        }
+
+        let mut analyte_signals = Vec::with_capacity(self.qnmr.analyte_signals.len());
+        let mut analyte_windows = Vec::with_capacity(self.qnmr.analyte_signals.len());
+        let mut seen_sources = vec![std_sig.source_id];
+        for (i, sig) in self.qnmr.analyte_signals.iter().enumerate() {
+            let resolved = match self.qnmr_resolve_signal(sig.ppm) {
+                Some(r) => r,
+                None => {
+                    return Some(Err(format!(
+                        "Analyte signal #{} ({:.3} ppm) no longer matches an integrated signal — re-select or remove it.",
+                        i + 1,
+                        sig.ppm
+                    )));
+                }
+            };
+            if resolved.source_id == std_sig.source_id {
+                return Some(Err(
+                    "Internal standard and analyte point to the same integrated signal — choose separate signals."
+                        .to_owned(),
+                ));
+            }
+            if seen_sources.contains(&resolved.source_id) {
+                return Some(Err(format!(
+                    "Duplicate analyte signal at {:.3} ppm — remove the duplicate entry.",
+                    resolved.center_ppm
+                )));
+            }
+            seen_sources.push(resolved.source_id);
+            let n = match parse_req_pos(&sig.n_text, &format!("Analyte #{} N", i + 1)) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            for w in &resolved.warnings {
+                integral_warnings.push(format!("Analyte ({:.3} ppm): {w}", resolved.center_ppm));
+            }
+            analyte_signals.push((resolved.area, n));
+            analyte_windows.push((resolved.center_ppm, [resolved.lo_ppm, resolved.hi_ppm]));
+        }
+
+        let std_n = match parse_req_pos(&self.qnmr.std_n, "Standard N") {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let std_purity_pct = match parse_req_pos(&self.qnmr.std_purity_pct, "Standard purity (%)") {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let std_purity_u_pct = match parse_opt_nonneg(
+            &self.qnmr.std_purity_u_pct,
+            0.05,
+            "Standard purity uncertainty",
+        ) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let std_mw = match parse_opt_pos(&self.qnmr.std_mw, "Standard MW") {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let std_mass_mg = match parse_opt_pos(&self.qnmr.std_mass_mg, "Standard mass") {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let analyte_mw = match parse_opt_pos(&self.qnmr.analyte_mw, "Analyte MW") {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let sample_mass_mg = match parse_opt_pos(&self.qnmr.sample_mass_mg, "Sample mass") {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let theoretical_mmol = match parse_opt_pos(&self.qnmr.theoretical_mmol, "Theoretical mmol")
+        {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let balance_u_mg = match parse_opt_nonneg(&self.qnmr.balance_u_mg, 0.02, "Balance u") {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let integral_rel_u_pct =
+            match parse_opt_nonneg(&self.qnmr.integral_rel_u_pct, 0.5, "Integral relative u") {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+        let d1_s = if self.qnmr.d1_s.trim().is_empty() {
+            None
+        } else {
+            match parse_opt_nonneg(&self.qnmr.d1_s, 0.0, "Relaxation delay d₁") {
+                Ok(v) => Some(v),
+                Err(e) => return Some(Err(e)),
+            }
+        };
+        let t1_std_s = match parse_opt_pos(&self.qnmr.t1_std_s, "Standard T₁") {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let t1_analyte_s = match parse_opt_pos(&self.qnmr.t1_analyte_s, "Analyte T₁") {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+
+        let input = renmr::qnmr::QnmrInput {
+            nucleus: self.spectrum.axes[0].nucleus.clone(),
+            experiment: self.spectrum.experiment.clone(),
+            standard_name: self.qnmr.std_name.clone(),
+            standard_ppm: Some(std_sig.center_ppm),
+            standard_window_ppm: Some([std_sig.lo_ppm, std_sig.hi_ppm]),
+            standard_area: std_sig.area,
+            standard_n: std_n,
+            standard_mw: std_mw,
+            standard_mass_mg: std_mass_mg,
+            standard_purity_pct: std_purity_pct,
+            standard_purity_u_pct: std_purity_u_pct,
+            analyte_name: self.qnmr.analyte_name.clone(),
+            analyte_signals,
+            analyte_windows,
+            analyte_mw,
+            sample_mass_mg,
+            balance_u_mg,
+            integral_rel_u_pct,
+            d1_s,
+            aq_s: self.qnmr_aq_s(),
+            t1_std_s,
+            t1_analyte_s,
+            flip_angle_deg: self.qnmr.flip_angle_deg,
+            theoretical_mmol,
+            integral_warnings,
+        };
+        Some(renmr::qnmr::evaluate(&input).map(|res| (input, res)))
     }
     // Keep all picks, including likely artifacts. Partition once per threshold
     // change so keyboard navigation, table rows and ring membership agree.
@@ -2108,6 +2535,18 @@ pub enum Msg {
     SetCarbonType(f64, Option<process::CarbonType>),
     ToggleEditPolarity(usize),
     SetEditRole(usize, process::CarbonEditRole),
+    QnmrPreset(&'static str),
+    QnmrSetStandard,
+    QnmrClearStandard,
+    QnmrAddAnalyte,
+    QnmrRemoveAnalyte(usize),
+    QnmrAnalyteN(usize, String),
+    QnmrUseStructureMw,
+    QnmrField(QnmrField, String),
+    QnmrFlipAngle(u16),
+    QnmrReset,
+    CopyQnmrSummary,
+    CopiedQnmrSummary(Result<()>),
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Tab {
@@ -2123,6 +2562,7 @@ pub enum Tab {
     Mixture,
     Si,
     Figure,
+    Qnmr,
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Menu {
@@ -2384,6 +2824,13 @@ fn merge_reprocessed_doc(old: &mut Document, mut d: Document, undo: bool) -> Rep
     d.volume_units = old.volume_units;
     d.carbon_types = old.carbon_types.clone();
     d.edit_role = old.edit_role;
+    d.qnmr = old.qnmr.clone();
+    let had_qnmr_bindings = d.qnmr.std_ppm.is_some() || !d.qnmr.analyte_signals.is_empty();
+    let drop_custom_qnmr = had_qnmr_bindings && (old.custom_ranges || d.groups.is_empty());
+    if drop_custom_qnmr {
+        d.qnmr.std_ppm = None;
+        d.qnmr.analyte_signals.clear();
+    }
     // Clear ±180° polarity override if phase0 moved by ~180° or if the role is no longer signed.
     let phase_flipped_180 = old.estimated_phase.is_some() && d.estimated_phase.is_some() && {
         let [a, _] = old.applied_phase();
@@ -2414,6 +2861,11 @@ fn merge_reprocessed_doc(old: &mut Document, mut d: Document, undo: bool) -> Rep
     }
     if old.adjusted_signals {
         annotation_notes.push("manual grouping reset".to_owned());
+    }
+    if drop_custom_qnmr {
+        annotation_notes.push(
+            "qNMR signal bindings cleared (custom integrals reset on reprocessing)".to_owned(),
+        );
     }
     d.reset_area();
     // Partner decoupling is specific to the acquisition, not to phase or baseline.
@@ -4757,7 +5209,10 @@ impl Workspace {
                         self.selected = Some(p);
                     }
                 }
-                if !matches!(self.tab, Tab::Experiments | Tab::Si | Tab::Figure) {
+                if !matches!(
+                    self.tab,
+                    Tab::Experiments | Tab::Si | Tab::Figure | Tab::Qnmr
+                ) {
                     self.tab = if self.docs[i].mixture.is_some() {
                         Tab::Mixture
                     } else {
@@ -6697,6 +7152,253 @@ impl Workspace {
                 self.status = format!("{} role set to {}", d.name, role.label());
                 self.cache.clear();
             }
+            Msg::QnmrPreset(id) => {
+                let Some(preset) = renmr::qnmr::STANDARDS.iter().find(|s| s.id == id) else {
+                    return Task::none();
+                };
+                if self
+                    .docs
+                    .get(self.active)
+                    .is_none_or(|d| d.spectrum.axes.len() != 1)
+                {
+                    return Task::none();
+                }
+                self.checkpoint("qNMR standard preset");
+                let q = &mut self.docs[self.active].qnmr;
+                q.std_name = preset.name.to_owned();
+                q.std_mw = format!("{:.2}", preset.molar_mass);
+                q.std_n = format_qnmr_num(preset.nuclei_count);
+                q.std_purity_pct = format!("{:.2}", preset.default_purity_pct);
+                if q.t1_std_s.trim().is_empty() || q.t1_std_from_preset {
+                    q.t1_std_s = format_qnmr_num(preset.typical_t1_s);
+                    q.t1_std_from_preset = true;
+                }
+                self.status = format!(
+                    "Loaded {} preset (MW {:.2}, N = {}, typical {} — verify CoA)",
+                    preset.short_name,
+                    preset.molar_mass,
+                    format_qnmr_num(preset.nuclei_count),
+                    preset.typical_ppm
+                );
+            }
+            Msg::QnmrSetStandard => {
+                let Some(d) = self.docs.get(self.active) else {
+                    return Task::none();
+                };
+                if d.spectrum.axes.len() != 1 {
+                    return Task::none();
+                }
+                let Some(sel) = self.selected else {
+                    self.status = "Select a signal or integral row first.".into();
+                    return Task::none();
+                };
+                let Some(resolved) = d.qnmr_resolve_signal(sel) else {
+                    self.status =
+                        "Selected position has no integral. Integrate a region first (Integrals tab or drag with I)."
+                            .into();
+                    return Task::none();
+                };
+                if d.qnmr
+                    .analyte_signals
+                    .iter()
+                    .filter_map(|s| d.qnmr_resolve_signal(s.ppm))
+                    .any(|r| r.source_id == resolved.source_id)
+                {
+                    self.status =
+                        "That signal is already selected as an analyte signal. Choose a different peak for the standard."
+                            .into();
+                    return Task::none();
+                }
+                self.checkpoint("qNMR standard signal");
+                self.docs[self.active].qnmr.std_ppm = Some(resolved.center_ppm);
+                self.status = format!(
+                    "Set internal standard signal to {:.3} ppm",
+                    resolved.center_ppm
+                );
+            }
+            Msg::QnmrClearStandard => {
+                if self
+                    .docs
+                    .get(self.active)
+                    .is_some_and(|d| d.qnmr.std_ppm.is_some())
+                {
+                    self.checkpoint("clear qNMR standard");
+                    self.docs[self.active].qnmr.std_ppm = None;
+                    self.status = "Cleared internal standard signal.".into();
+                }
+            }
+            Msg::QnmrAddAnalyte => {
+                let Some(d) = self.docs.get(self.active) else {
+                    return Task::none();
+                };
+                if d.spectrum.axes.len() != 1 {
+                    return Task::none();
+                }
+                let Some(sel) = self.selected else {
+                    self.status = "Select an analyte signal or integral row first.".into();
+                    return Task::none();
+                };
+                let Some(resolved) = d.qnmr_resolve_signal(sel) else {
+                    self.status =
+                        "Selected position has no integral. Integrate a region first (Integrals tab or drag with I)."
+                            .into();
+                    return Task::none();
+                };
+                if d.qnmr
+                    .std_ppm
+                    .and_then(|p| d.qnmr_resolve_signal(p))
+                    .is_some_and(|r| r.source_id == resolved.source_id)
+                {
+                    self.status =
+                        "Select a different signal from the internal standard for the analyte."
+                            .into();
+                    return Task::none();
+                }
+                if d.qnmr
+                    .analyte_signals
+                    .iter()
+                    .filter_map(|s| d.qnmr_resolve_signal(s.ppm))
+                    .any(|r| r.source_id == resolved.source_id)
+                {
+                    self.status = "That signal is already in the analyte list.".into();
+                    return Task::none();
+                }
+                if d.qnmr.analyte_signals.len() >= 32 {
+                    self.status = "Maximum of 32 analyte signals reached.".into();
+                    return Task::none();
+                }
+                self.checkpoint("add qNMR analyte signal");
+                self.docs[self.active]
+                    .qnmr
+                    .analyte_signals
+                    .push(QnmrAnalyteSignal {
+                        ppm: resolved.center_ppm,
+                        n_text: "1".to_owned(),
+                    });
+                self.status = format!("Added analyte signal at {:.3} ppm", resolved.center_ppm);
+            }
+            Msg::QnmrRemoveAnalyte(idx) => {
+                if self
+                    .docs
+                    .get(self.active)
+                    .is_some_and(|d| idx < d.qnmr.analyte_signals.len())
+                {
+                    self.checkpoint("remove qNMR analyte signal");
+                    self.docs[self.active].qnmr.analyte_signals.remove(idx);
+                    self.status = "Removed analyte signal.".into();
+                }
+            }
+            Msg::QnmrAnalyteN(idx, val) => {
+                if self.docs.get(self.active).is_none_or(|d| {
+                    d.spectrum.axes.len() != 1 || idx >= d.qnmr.analyte_signals.len()
+                }) {
+                    return Task::none();
+                }
+                if self.docs[self.active].qnmr.analyte_signals[idx].n_text != val {
+                    if self.undo_name() != Some("qNMR edit") {
+                        self.checkpoint("qNMR edit");
+                    }
+                    self.docs[self.active].qnmr.analyte_signals[idx].n_text = val;
+                }
+            }
+            Msg::QnmrUseStructureMw => {
+                if self
+                    .docs
+                    .get(self.active)
+                    .is_none_or(|d| d.spectrum.axes.len() != 1)
+                {
+                    return Task::none();
+                }
+                let Some(m) = self.molecule.as_ref() else {
+                    self.status = "Load a structure first to compute its molar mass.".into();
+                    return Task::none();
+                };
+                let Some(mw) = renmr::qnmr::molar_mass(m) else {
+                    self.status =
+                        "Could not compute molar mass (unknown element in structure).".into();
+                    return Task::none();
+                };
+                self.checkpoint("qNMR structure MW");
+                let q = &mut self.docs[self.active].qnmr;
+                q.analyte_mw = format!("{mw:.2}");
+                if q.analyte_name.trim().is_empty() && !self.formula.trim().is_empty() {
+                    q.analyte_name = self.formula.clone();
+                }
+                self.status = format!("Set analyte MW to {mw:.2} g/mol from structure");
+            }
+            Msg::QnmrField(field, val) => {
+                if self
+                    .docs
+                    .get(self.active)
+                    .is_none_or(|d| d.spectrum.axes.len() != 1)
+                {
+                    return Task::none();
+                }
+                if self.undo_name() != Some("qNMR edit") {
+                    self.checkpoint("qNMR edit");
+                }
+                let q = &mut self.docs[self.active].qnmr;
+                match field {
+                    QnmrField::StdName => q.std_name = val,
+                    QnmrField::StdN => q.std_n = val,
+                    QnmrField::StdMw => q.std_mw = val,
+                    QnmrField::StdMass => q.std_mass_mg = val,
+                    QnmrField::StdPurity => q.std_purity_pct = val,
+                    QnmrField::StdPurityU => q.std_purity_u_pct = val,
+                    QnmrField::AnalyteName => q.analyte_name = val,
+                    QnmrField::AnalyteMw => q.analyte_mw = val,
+                    QnmrField::SampleMass => q.sample_mass_mg = val,
+                    QnmrField::TheoreticalMmol => q.theoretical_mmol = val,
+                    QnmrField::BalanceU => q.balance_u_mg = val,
+                    QnmrField::IntegralRelU => q.integral_rel_u_pct = val,
+                    QnmrField::D1 => q.d1_s = val,
+                    QnmrField::T1Std => {
+                        q.t1_std_s = val;
+                        q.t1_std_from_preset = false;
+                    }
+                    QnmrField::T1Analyte => q.t1_analyte_s = val,
+                }
+            }
+            Msg::QnmrFlipAngle(deg) => {
+                let deg = f64::from(deg.clamp(1, 180));
+                if self.docs.get(self.active).is_some_and(|d| {
+                    d.spectrum.axes.len() == 1 && (d.qnmr.flip_angle_deg - deg).abs() > 1e-6
+                }) {
+                    self.checkpoint("qNMR flip angle");
+                    self.docs[self.active].qnmr.flip_angle_deg = deg;
+                }
+            }
+            Msg::QnmrReset => {
+                if let Some(d) = self.docs.get(self.active) {
+                    let fresh = QnmrSetup::for_dataset(&d.raw);
+                    if d.qnmr != fresh {
+                        self.checkpoint("reset qNMR setup");
+                        self.docs[self.active].qnmr = fresh;
+                        self.status = "Reset qNMR setup.".into();
+                    }
+                }
+            }
+            Msg::CopyQnmrSummary => {
+                let Some(d) = self.docs.get(self.active) else {
+                    return Task::none();
+                };
+                match d.qnmr_evaluate() {
+                    Some(Ok((input, res))) => {
+                        let summary = renmr::qnmr::format_summary(&input, &res);
+                        return Task::perform(platform::copy_text(summary), Msg::CopiedQnmrSummary);
+                    }
+                    Some(Err(e)) => self.status = e,
+                    None => {
+                        self.status =
+                            "Select an internal standard and at least one analyte signal first."
+                                .into();
+                    }
+                }
+            }
+            Msg::CopiedQnmrSummary(Ok(())) => {
+                self.status = "Copied qNMR assay summary to clipboard".into();
+            }
+            Msg::CopiedQnmrSummary(Err(e)) => self.status = e,
         }
         Task::none()
     }
@@ -8480,6 +9182,288 @@ mod tests {
         assert_eq!(
             w_dmso.carbon_typing_for(0, 14.2).unwrap().kind,
             process::CarbonType::ChOrCh3
+        );
+    }
+
+    #[test]
+    fn qnmr_purity_ratio_relaxation_report_persistence_and_reanchor() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        assert!(w.docs[0].groups.len() >= 3);
+        // Demo bmse000944 1H is a raw Bruker FID: AQ and Bruker D[1] should both populate!
+        assert!(
+            w.docs[0].qnmr_aq_s().is_some_and(|a| a > 0.5),
+            "Raw 1D FID should expose AQ"
+        );
+        assert!(
+            w.docs[0].raw.relaxation_delay_s.is_some(),
+            "Bruker acqus D[1] should populate relaxation_delay_s"
+        );
+        assert!(!w.docs[0].qnmr.d1_s.is_empty());
+
+        let _ = w.update(Msg::Tab(Tab::Qnmr));
+        let _ = w.update(Msg::QnmrPreset("dmso2"));
+        assert_eq!(w.docs[0].qnmr.std_name, "Dimethyl sulfone (DMSO₂)");
+        assert_eq!(w.docs[0].qnmr.std_mw, "94.13");
+        assert_eq!(w.docs[0].qnmr.std_n, "6");
+
+        // Auto-fill analyte MW from the loaded ethyl acetoacetate structure (C6H10O3 ≈ 130.14)
+        let _ = w.update(Msg::QnmrUseStructureMw);
+        let mw_parsed: f64 = w.docs[0].qnmr.analyte_mw.parse().unwrap();
+        assert!((mw_parsed - 130.14).abs() < 0.05, "got {mw_parsed}");
+
+        // Bind first group as standard and second + third groups as analytes
+        let p0 = w.docs[0].groups[0].ppm;
+        let p1 = w.docs[0].groups[1].ppm;
+        let p2 = w.docs[0].groups[2].ppm;
+        w.selected = Some(p0);
+        let _ = w.update(Msg::QnmrSetStandard);
+        assert_eq!(w.docs[0].qnmr.std_ppm, Some(p0));
+
+        // Selecting the same signal as analyte must be rejected
+        let _ = w.update(Msg::QnmrAddAnalyte);
+        assert!(w.docs[0].qnmr.analyte_signals.is_empty());
+
+        w.selected = Some(p1);
+        let _ = w.update(Msg::QnmrAddAnalyte);
+        // Duplicate analyte must be rejected
+        let _ = w.update(Msg::QnmrAddAnalyte);
+        assert_eq!(w.docs[0].qnmr.analyte_signals.len(), 1);
+
+        w.selected = Some(p2);
+        let _ = w.update(Msg::QnmrAddAnalyte);
+        assert_eq!(w.docs[0].qnmr.analyte_signals.len(), 2);
+        let _ = w.update(Msg::QnmrAnalyteN(0, "2".into()));
+        let _ = w.update(Msg::QnmrAnalyteN(1, "3".into()));
+
+        // Enter masses, theoretical mmol, and T1/d1 for quantitative check
+        let _ = w.update(Msg::QnmrField(QnmrField::StdMass, "5.00".into()));
+        let _ = w.update(Msg::QnmrField(QnmrField::SampleMass, "12.00".into()));
+        let _ = w.update(Msg::QnmrField(QnmrField::TheoreticalMmol, "0.100".into()));
+        let _ = w.update(Msg::QnmrField(QnmrField::D1, "30".into()));
+        let _ = w.update(Msg::QnmrField(QnmrField::T1Std, "4.0".into()));
+        let _ = w.update(Msg::QnmrField(QnmrField::T1Analyte, "3.5".into()));
+        let _ = w.update(Msg::QnmrFlipAngle(90));
+
+        let (input, res) = w.docs[0]
+            .qnmr_evaluate()
+            .expect("evaluated")
+            .expect("valid qNMR");
+        assert!(res.purity_pct.is_some());
+        assert!(res.purity_expanded_u_pct.is_some());
+        assert!(res.yield_pct.is_some());
+        assert_eq!(res.per_signal_ratios.len(), 2);
+        assert_eq!(
+            res.relaxation.status,
+            renmr::qnmr::RelaxationStatus::Quantitative
+        );
+        assert!(!res.contributors.is_empty());
+
+        // Short d1 triggers Incomplete relaxation guard
+        let _ = w.update(Msg::QnmrField(QnmrField::D1, "0.5".into()));
+        let _ = w.update(Msg::QnmrField(QnmrField::T1Analyte, "10.0".into()));
+        let (_, short_res) = w.docs[0]
+            .qnmr_evaluate()
+            .expect("evaluated")
+            .expect("valid qNMR");
+        assert_eq!(
+            short_res.relaxation.status,
+            renmr::qnmr::RelaxationStatus::Incomplete
+        );
+        assert!(
+            short_res
+                .warnings
+                .iter()
+                .any(|m| m.contains("Incomplete relaxation"))
+        );
+
+        // Restore quantitative d1 and check report export + .renmr round-trip
+        let _ = w.update(Msg::QnmrField(QnmrField::D1, "30".into()));
+        let _ = w.update(Msg::QnmrField(QnmrField::T1Analyte, "3.5".into()));
+        let (_, report_bytes) = crate::export::workspace_report(&w);
+        let report_txt = String::from_utf8(report_bytes).unwrap();
+        assert!(report_txt.contains("Quantitative NMR (qNMR) assay"));
+        assert!(report_txt.contains("qNMR purity"));
+        assert!(report_txt.contains("Signal #2"));
+        assert!(report_txt.contains("MW = 130.14"));
+        assert!(report_txt.contains("Automatic Signals windows"));
+        assert!(renmr::qnmr::format_summary(&input, &res).contains("Uncertainty budget"));
+
+        // B1: Missing analyte T1 must NOT be marked Quantitative
+        let _ = w.update(Msg::QnmrField(QnmrField::T1Analyte, String::new()));
+        let (_, partial_res) = w.docs[0].qnmr_evaluate().unwrap().unwrap();
+        assert_eq!(
+            partial_res.relaxation.status,
+            renmr::qnmr::RelaxationStatus::Unchecked
+        );
+        let _ = w.update(Msg::QnmrField(QnmrField::T1Analyte, "3.5".into()));
+
+        // I4: Switching preset updates preset-derived T1, while manual T1 is preserved
+        let _ = w.update(Msg::QnmrField(QnmrField::T1Std, String::new()));
+        let _ = w.update(Msg::QnmrPreset("tmb"));
+        assert_eq!(w.docs[0].qnmr.t1_std_s, "4");
+        let _ = w.update(Msg::QnmrPreset("tcnb"));
+        assert_eq!(w.docs[0].qnmr.t1_std_s, "6");
+        let _ = w.update(Msg::QnmrField(QnmrField::T1Std, "7.5".into()));
+        let _ = w.update(Msg::QnmrPreset("dmso2"));
+        assert_eq!(w.docs[0].qnmr.t1_std_s, "7.5");
+        let _ = w.update(Msg::QnmrField(QnmrField::T1Std, "4.0".into()));
+
+        // I5: Invalid configured setup prints Evaluation error in the report
+        let _ = w.update(Msg::QnmrField(QnmrField::SampleMass, "not-a-num".into()));
+        let (_, err_report_bytes) = crate::export::workspace_report(&w);
+        let err_report = String::from_utf8(err_report_bytes).unwrap();
+        assert!(err_report.contains("Evaluation error:"));
+        let _ = w.update(Msg::QnmrField(QnmrField::SampleMass, "12.00".into()));
+
+        let pending = crate::project::prepare_save(&w).expect("prepare save");
+        let (_, archive) = pending.encode().expect("encode archive");
+        let restored = crate::project::load(&archive).expect("load archive");
+        assert_eq!(restored.docs[0].qnmr, w.docs[0].qnmr);
+        let (_, restored_res) = restored.docs[0]
+            .qnmr_evaluate()
+            .expect("restored eval")
+            .expect("restored valid");
+        assert!((restored_res.purity_pct.unwrap() - res.purity_pct.unwrap()).abs() < 1e-6);
+
+        // Shift reprocessing must re-anchor qNMR ppms cleanly in Signals mode
+        let mut shifted_opts = w.docs[0].settings.clone();
+        shifted_opts.shift_ppm += 0.25;
+        let reprocessed = Document::new(
+            w.docs[0].name.clone(),
+            Arc::clone(&w.docs[0].raw),
+            shifted_opts,
+        )
+        .unwrap();
+        let mut shifted_doc = w.docs[0].clone();
+        let _ = merge_reprocessed_doc(&mut shifted_doc, reprocessed, false);
+        assert!(
+            (shifted_doc.qnmr.std_ppm.unwrap() - (p0 + 0.25)).abs() < 0.02,
+            "Standard ppm should shift by +0.25"
+        );
+        assert!(
+            shifted_doc
+                .qnmr_evaluate()
+                .expect("eval after shift")
+                .is_ok(),
+            "qNMR evaluation should stay valid after chemical shift referencing"
+        );
+
+        // I6: Tab::Qnmr stays sticky across Switch AND Undo (Msg::Restore)
+        let _ = w.update(Msg::Switch(1));
+        assert_eq!(w.tab, Tab::Qnmr);
+        let _ = w.update(Msg::Switch(0));
+        let before_reset = w.docs[0].qnmr.clone();
+        let _ = w.update(Msg::QnmrReset);
+        assert!(w.docs[0].qnmr.std_ppm.is_none());
+        let _ = w.update(Msg::Restore);
+        assert_eq!(w.tab, Tab::Qnmr, "Undo from qNMR must stay on Tab::Qnmr");
+        assert_eq!(w.docs[0].qnmr, before_reset);
+    }
+
+    #[test]
+    fn qnmr_custom_integrals_split_clear_reprocess_and_19f_region_mode() {
+        // 1. Custom ranges: Split & Clear invalidate bindings; Clear never falls back to Signals;
+        //    reprocessing with custom_ranges clears qNMR bindings with a note (B2 & B3).
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let _ = w.update(Msg::Integration);
+        assert!(w.docs[0].regions.len() >= 3);
+        let (hi0, lo0, _) = w.docs[0].regions[0];
+        let _ = w.update(Msg::Plot(plot::Action::Resize(0, hi0 + 0.03, lo0)));
+        assert!(w.docs[0].custom_ranges);
+
+        let mid0 = 0.5 * (w.docs[0].regions[0].0 + w.docs[0].regions[0].1);
+        let mid1 = 0.5 * (w.docs[0].regions[1].0 + w.docs[0].regions[1].1);
+        w.selected = Some(mid0);
+        let _ = w.update(Msg::QnmrSetStandard);
+        w.selected = Some(mid1);
+        let _ = w.update(Msg::QnmrAddAnalyte);
+        let (_, custom_res) = w.docs[0].qnmr_evaluate().unwrap().unwrap();
+        // Custom ranges must NOT emit the automatic-Signals-window warning (I1)
+        assert!(
+            !custom_res
+                .warnings
+                .iter()
+                .any(|m| m.contains("Automatic Signals windows"))
+        );
+
+        // B3: Reprocessing while custom_ranges is active clears bindings & adds a note
+        let reprocessed = Document::new(
+            w.docs[0].name.clone(),
+            Arc::clone(&w.docs[0].raw),
+            w.docs[0].settings.clone(),
+        )
+        .unwrap();
+        let mut custom_doc = w.docs[0].clone();
+        let outcome = merge_reprocessed_doc(&mut custom_doc, reprocessed, false);
+        assert!(custom_doc.qnmr.std_ppm.is_none());
+        assert!(custom_doc.qnmr.analyte_signals.is_empty());
+        assert!(
+            outcome
+                .annotation_notes
+                .iter()
+                .any(|n| n.contains("qNMR signal bindings cleared"))
+        );
+
+        // B2: Splitting the bound standard integral clears its qNMR binding
+        let _ = w.update(Msg::Plot(plot::Action::Split(mid0)));
+        assert!(w.docs[0].qnmr.std_ppm.is_none());
+        assert!(w.status.contains("qNMR binding cleared"));
+
+        // B2: Clearing integrals clears all bindings and does NOT fall back to Signals
+        let _ = w.update(Msg::Clear);
+        assert!(w.docs[0].custom_ranges && w.docs[0].regions.is_empty());
+        assert!(w.docs[0].qnmr.analyte_signals.is_empty());
+        assert!(w.docs[0].qnmr_resolve_signal(mid1).is_none());
+
+        // 2. 19F region-only spectrum (groups.is_empty()): custom Integrals drive qNMR cleanly
+        let n = 4096usize;
+        let axis = renmr::Axis {
+            nucleus: "19F".into(),
+            points: n,
+            width_hz: 100.0 * 470.5,
+            frequency_mhz: 470.5,
+            center_ppm: -80.0,
+            ..renmr::Axis::default()
+        };
+        let mut data = vec![renmr::C::new(0.0, 0.0); n];
+        for (i, slot) in data.iter_mut().enumerate() {
+            let p = axis.ppm(i);
+            // PhCF3 standard at -63.72 (3F, area 3.0) and analyte CF3 at -110.0 (3F, area 1.5)
+            slot.re = 3.0 / (1.0 + ((p + 63.72) / 0.05).powi(2))
+                + 1.5 / (1.0 + ((p + 110.0) / 0.05).powi(2));
+        }
+        let raw_19f = Arc::new(renmr::Dataset {
+            vendor: "Synthetic".into(),
+            experiment: "zgfhigqn".into(),
+            solvent: "CDCl3".into(),
+            axes: vec![axis],
+            data,
+            processed: true,
+            relaxation_delay_s: Some(25.0),
+            ..Default::default()
+        });
+        let doc_19f = Document::new("19F_qnmr".into(), raw_19f, Options::default()).unwrap();
+        assert!(doc_19f.groups.is_empty());
+        let mut w19 = Workspace {
+            docs: vec![doc_19f],
+            active: 0,
+            ..Default::default()
+        };
+        let _ = w19.update(Msg::Plot(plot::Action::Integrate(-62.5, -65.0)));
+        let _ = w19.update(Msg::Plot(plot::Action::Integrate(-108.5, -111.5)));
+        let _ = w19.update(Msg::QnmrPreset("phcf3"));
+        w19.selected = Some(-63.72);
+        let _ = w19.update(Msg::QnmrSetStandard);
+        w19.selected = Some(-110.0);
+        let _ = w19.update(Msg::QnmrAddAnalyte);
+        let _ = w19.update(Msg::QnmrAnalyteN(0, "3".into()));
+        let (_, res_19f) = w19.docs[0].qnmr_evaluate().unwrap().unwrap();
+        assert!(
+            (res_19f.molar_ratio - 0.5).abs() < 0.02,
+            "19F molar ratio expected ~0.5, got {}",
+            res_19f.molar_ratio
         );
     }
 }
