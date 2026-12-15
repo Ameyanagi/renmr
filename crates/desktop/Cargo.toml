@@ -15,6 +15,9 @@ reshiki-model = { git = "https://github.com/Ameyanagi/ReShiki", rev = "f68d9d050
 renmr = { path = "../renmr" }
 iced = {version = "0.14", default-features = false, features = ["canvas", "svg", "wgpu", "tiny-skia", "x11", "wayland", "thread-pool", "fira-sans"] }
 rfd = "0.15"
+resvg = { version = "0.45", default-features = false }
+tiny-skia = "0.11"
+png = "0.18"
 
 [target.'cfg(target_arch="wasm32")'.dependencies]
 iced = {version = "0.14", default-features = false, features = ["webgl", "advanced", "web-colors"]}
@@ -29,6 +32,3 @@ path = "src/main.rs"
 
 [target.'cfg(not(target_arch="wasm32"))'.dependencies]
 clipboard-rs = { version = "0.3.6", default-features = false, features = ["wayland"] }
-
-[dev-dependencies]
-png = "0.18"

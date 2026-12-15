@@ -1559,6 +1559,23 @@ pub enum Msg {
     PastedSiCheck(Result<String>),
     RunSiCheck,
     ClearSiCheck,
+    FigureFormat(crate::figure::FigureFormat),
+    FigurePreset(crate::figure::SizePreset),
+    FigureUnit(crate::figure::FigureUnit),
+    FigureWidth(String),
+    FigureHeight(String),
+    FigureDpi(u32),
+    ToggleFigureCurrentView,
+    ToggleFigureTitle,
+    ToggleFigureLabels,
+    ToggleFigureIntegrals,
+    ToggleFigureInsets,
+    ToggleFigureFit,
+    ToggleFigureStructure,
+    ToggleFigureOutlineText,
+    SaveFigure,
+    CopyFigureSvg,
+    CopiedFigureSvg(Result<()>),
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Tab {
@@ -1573,6 +1590,7 @@ pub enum Tab {
     Review,
     Mixture,
     Si,
+    Figure,
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Menu {
@@ -1599,6 +1617,14 @@ struct SiteTrace {
     analysis: std::sync::Weak<Analysis>,
     site: usize,
     values: Arc<[f64]>,
+}
+
+struct FigurePreviewCache {
+    fingerprint: u64,
+    spectrum: std::sync::Weak<Dataset>,
+    analysis: Option<std::sync::Weak<Analysis>>,
+    handle: iced::widget::svg::Handle,
+    summary: crate::figure::FigureSummary,
 }
 
 #[derive(Default)]
@@ -1646,6 +1672,12 @@ pub struct Workspace {
     pub si_options: crate::si::SiOptions,
     pub si_check_input: String,
     pub si_checked: bool,
+    pub figure_options: crate::figure::FigureOptions,
+    pub figure_width_draft: String,
+    pub figure_height_draft: String,
+    pub figure_dim_error: Option<String>,
+    figure_preset_chosen: bool,
+    figure_preview_cache: std::cell::RefCell<Option<FigurePreviewCache>>,
     pub atom: Option<u64>,
     pub molecule: Option<structure::Molecule>,
     pub source: String,
@@ -3372,12 +3404,21 @@ impl Workspace {
                         self.selected = Some(p);
                     }
                 }
-                if !matches!(self.tab, Tab::Experiments | Tab::Si) {
+                if !matches!(self.tab, Tab::Experiments | Tab::Si | Tab::Figure) {
                     self.tab = if self.docs[i].mixture.is_some() {
                         Tab::Mixture
                     } else {
                         Tab::Structure
                     };
+                }
+                if self.tab == Tab::Figure && !self.figure_preset_chosen {
+                    let preset = if self.docs[i].spectrum.axes.len() >= 2 {
+                        crate::figure::SizePreset::Square2D
+                    } else {
+                        crate::figure::SizePreset::AcsDouble
+                    };
+                    self.figure_options.apply_preset(preset);
+                    self.sync_figure_dim_drafts();
                 }
                 return self.reveal_row();
             }
@@ -3398,6 +3439,23 @@ impl Workspace {
                 }
                 if t == Tab::Reference {
                     self.reference = String::new()
+                }
+                if t == Tab::Figure {
+                    if !self.figure_preset_chosen
+                        && let Some(d) = self.docs.get(self.active)
+                    {
+                        let preset = if d.spectrum.axes.len() >= 2 {
+                            crate::figure::SizePreset::Square2D
+                        } else {
+                            crate::figure::SizePreset::AcsDouble
+                        };
+                        self.figure_options.apply_preset(preset);
+                        self.sync_figure_dim_drafts();
+                    } else if self.figure_width_draft.is_empty()
+                        || self.figure_height_draft.is_empty()
+                    {
+                        self.sync_figure_dim_drafts();
+                    }
                 }
                 self.closed = false;
                 self.background = false;
@@ -4973,8 +5031,292 @@ impl Workspace {
                 self.si_checked = false;
                 self.status.clear();
             }
+            Msg::FigureFormat(fmt) => {
+                self.figure_options.format = fmt;
+                self.status.clear();
+            }
+            Msg::FigurePreset(preset) => {
+                self.figure_preset_chosen = true;
+                self.figure_options.apply_preset(preset);
+                self.sync_figure_dim_drafts();
+                self.status.clear();
+            }
+            Msg::FigureUnit(unit) => {
+                self.figure_options.unit = unit;
+                self.sync_figure_dim_drafts();
+            }
+            Msg::FigureWidth(s) => {
+                self.figure_width_draft = s;
+                self.figure_preset_chosen = true;
+                self.figure_options.preset = crate::figure::SizePreset::Custom;
+                self.apply_figure_dim_field(true);
+            }
+            Msg::FigureHeight(s) => {
+                self.figure_height_draft = s;
+                self.figure_preset_chosen = true;
+                self.figure_options.preset = crate::figure::SizePreset::Custom;
+                self.apply_figure_dim_field(false);
+            }
+            Msg::FigureDpi(dpi) => {
+                self.figure_options.dpi = dpi;
+                self.status.clear();
+            }
+            Msg::ToggleFigureCurrentView => {
+                self.figure_options.use_current_view = !self.figure_options.use_current_view;
+            }
+            Msg::ToggleFigureTitle => {
+                self.figure_options.show_title = !self.figure_options.show_title;
+            }
+            Msg::ToggleFigureLabels => {
+                self.figure_options.show_labels = !self.figure_options.show_labels;
+            }
+            Msg::ToggleFigureIntegrals => {
+                self.figure_options.show_integrals = !self.figure_options.show_integrals;
+            }
+            Msg::ToggleFigureInsets => {
+                self.figure_options.show_insets = !self.figure_options.show_insets;
+            }
+            Msg::ToggleFigureFit => {
+                self.figure_options.show_fit = !self.figure_options.show_fit;
+            }
+            Msg::ToggleFigureStructure => {
+                self.figure_options.show_structure = !self.figure_options.show_structure;
+            }
+            Msg::ToggleFigureOutlineText => {
+                self.figure_options.outline_text_svg = !self.figure_options.outline_text_svg;
+            }
+            Msg::CopyFigureSvg => {
+                if let Some(err) = &self.figure_dim_error {
+                    self.status = err.clone();
+                    return Task::none();
+                }
+                let Some(input) = crate::figure::FigureInput::from_workspace(self) else {
+                    self.status = "Open a spectrum before copying a figure.".into();
+                    return Task::none();
+                };
+                let scene = crate::figure::build_scene(&input, &self.figure_options);
+                let svg = crate::figure::render_svg(&scene, self.figure_options.outline_text_svg);
+                return Task::perform(platform::copy_text(svg), Msg::CopiedFigureSvg);
+            }
+            Msg::CopiedFigureSvg(Ok(())) => {
+                self.status = "Copied figure SVG to clipboard".into();
+            }
+            Msg::CopiedFigureSvg(Err(e)) => self.status = e,
+            Msg::SaveFigure => {
+                if let Some(err) = &self.figure_dim_error {
+                    self.status = err.clone();
+                    return Task::none();
+                }
+                let Some(input) = crate::figure::FigureInput::from_workspace(self) else {
+                    self.status = "Open a spectrum before exporting a figure.".into();
+                    return Task::none();
+                };
+                let opts = self.figure_options;
+                let name = crate::export::filename(input.doc, opts.format.extension());
+                let scene = crate::figure::build_scene(&input, &opts);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    return Task::perform(
+                        async move {
+                            let (tx, rx) = iced::futures::channel::oneshot::channel();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(crate::figure::export_bytes(&scene, &opts));
+                            });
+                            let bytes = rx.await.map_err(|_| {
+                                "Figure export thread stopped unexpectedly.".to_owned()
+                            })??;
+                            platform::save(name, bytes).await
+                        },
+                        Msg::Saved,
+                    );
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let bytes = match crate::figure::export_bytes(&scene, &opts) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            self.status = e;
+                            return Task::none();
+                        }
+                    };
+                    return Task::perform(platform::save(name, bytes), Msg::Saved);
+                }
+            }
         }
         Task::none()
+    }
+
+    fn sync_figure_dim_drafts(&mut self) {
+        let u = self.figure_options.unit;
+        self.figure_width_draft = u.format_mm(self.figure_options.width_mm);
+        self.figure_height_draft = u.format_mm(self.figure_options.height_mm);
+        self.figure_dim_error = None;
+    }
+
+    fn apply_figure_dim_field(&mut self, is_width: bool) {
+        let unit = self.figure_options.unit;
+        let text = if is_width {
+            &self.figure_width_draft
+        } else {
+            &self.figure_height_draft
+        };
+        let label = if is_width { "width" } else { "height" };
+        let parsed = match text.trim().parse::<f64>() {
+            Ok(v) => v,
+            Err(_) => {
+                self.figure_dim_error = Some(format!("Enter a valid positive {label}."));
+                return;
+            }
+        };
+        match crate::figure::FigureOptions::validate_single_dimension(parsed, unit, is_width) {
+            Ok(mm) => {
+                if is_width {
+                    self.figure_options.width_mm = mm;
+                } else {
+                    self.figure_options.height_mm = mm;
+                }
+                // Re-check the other field only if it is currently unparseable/invalid.
+                let other_text = if is_width {
+                    &self.figure_height_draft
+                } else {
+                    &self.figure_width_draft
+                };
+                let other_ok = other_text
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(|v| {
+                        crate::figure::FigureOptions::validate_single_dimension(v, unit, !is_width)
+                            .ok()
+                    })
+                    .is_some();
+                if other_ok {
+                    self.figure_dim_error = None;
+                }
+            }
+            Err(e) => {
+                self.figure_dim_error = Some(e);
+            }
+        }
+    }
+
+    fn figure_fingerprint(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let d = self.docs.get(self.active)?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.active.hash(&mut h);
+        d.name.hash(&mut h);
+        d.difference.hash(&mut h);
+        (self.docs.len() == 1 || self.is_linked(d)).hash(&mut h);
+        d.spectrum.axes.len().hash(&mut h);
+        d.spectrum.solvent.hash(&mut h);
+        d.spectrum.experiment.hash(&mut h);
+        for v in d.view.x {
+            v.to_bits().hash(&mut h);
+        }
+        for v in d.view.y {
+            v.to_bits().hash(&mut h);
+        }
+        d.view.gain.to_bits().hash(&mut h);
+        d.peaks.len().hash(&mut h);
+        for &p in &d.peaks {
+            p.to_bits().hash(&mut h);
+        }
+        d.groups.len().hash(&mut h);
+        for g in &d.groups {
+            g.ppm.to_bits().hash(&mut h);
+            g.interval_ppm[0].to_bits().hash(&mut h);
+            g.interval_ppm[1].to_bits().hash(&mut h);
+            g.area.to_bits().hash(&mut h);
+            g.label.hash(&mut h);
+            g.j_hz.map(f64::to_bits).hash(&mut h);
+            g.additional_lines.hash(&mut h);
+        }
+        d.regions.len().hash(&mut h);
+        for &(a, b, area) in &d.regions {
+            a.to_bits().hash(&mut h);
+            b.to_bits().hash(&mut h);
+            area.to_bits().hash(&mut h);
+        }
+        for c in &d.region_checks {
+            c.map(|diag| (diag.high_edges, diag.baseline_sensitive))
+                .hash(&mut h);
+        }
+        d.integral_scale().map(f64::to_bits).hash(&mut h);
+        d.cross.len().hash(&mut h);
+        for cp in &d.cross {
+            cp.x_ppm.to_bits().hash(&mut h);
+            cp.y_ppm.to_bits().hash(&mut h);
+            cp.height.to_bits().hash(&mut h);
+        }
+        for (ppm, tag) in &d.signal_tags {
+            ppm.to_bits().hash(&mut h);
+            tag.label().hash(&mut h);
+        }
+        for o in &d.multiplet_overrides {
+            o.ppm.to_bits().hash(&mut h);
+            o.label.hash(&mut h);
+            for j in &o.j_hz {
+                j.to_bits().hash(&mut h);
+            }
+        }
+        for m in &d.manual_assignments {
+            m.ppm.to_bits().hash(&mut h);
+            m.indirect_ppm.map(f64::to_bits).hash(&mut h);
+            m.atom_id.hash(&mut h);
+        }
+        self.molecule.as_ref().map(|m| &m.revision).hash(&mut h);
+        let o = &self.figure_options;
+        o.width_mm.to_bits().hash(&mut h);
+        o.height_mm.to_bits().hash(&mut h);
+        o.use_current_view.hash(&mut h);
+        o.show_title.hash(&mut h);
+        o.show_labels.hash(&mut h);
+        o.show_integrals.hash(&mut h);
+        o.show_insets.hash(&mut h);
+        o.show_fit.hash(&mut h);
+        o.show_structure.hash(&mut h);
+        Some(h.finish())
+    }
+
+    pub(crate) fn figure_preview(
+        &self,
+    ) -> Option<(iced::widget::svg::Handle, crate::figure::FigureSummary)> {
+        let d = self.docs.get(self.active)?;
+        let fp = self.figure_fingerprint()?;
+        let mut cache = self.figure_preview_cache.borrow_mut();
+        if let Some(hit) = cache.as_ref()
+            && hit.fingerprint == fp
+            && hit
+                .spectrum
+                .upgrade()
+                .is_some_and(|s| Arc::ptr_eq(&s, &d.spectrum))
+            && match (&hit.analysis, &d.analysis) {
+                (None, None) => true,
+                (Some(w), Some(a)) => w.upgrade().is_some_and(|u| Arc::ptr_eq(&u, a)),
+                _ => false,
+            }
+        {
+            return Some((hit.handle.clone(), hit.summary.clone()));
+        }
+        let input = crate::figure::FigureInput::from_workspace(self)?;
+        let scene = crate::figure::build_scene_with_budget(
+            &input,
+            &self.figure_options,
+            crate::figure::PREVIEW_MAX_CONTOUR_SEGMENTS,
+        );
+        // Always outline glyphs in the live Iced SVG preview so browser WASM renders identically.
+        let svg = crate::figure::render_svg(&scene, true);
+        let handle = iced::widget::svg::Handle::from_memory(svg.into_bytes());
+        let summary = scene.summary;
+        *cache = Some(FigurePreviewCache {
+            fingerprint: fp,
+            spectrum: Arc::downgrade(&d.spectrum),
+            analysis: d.analysis.as_ref().map(Arc::downgrade),
+            handle: handle.clone(),
+            summary: summary.clone(),
+        });
+        Some((handle, summary))
     }
 }
 

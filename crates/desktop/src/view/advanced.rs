@@ -1313,6 +1313,226 @@ impl Workspace {
                     }
                 }
             }
+            Tab::Figure => {
+                let fo = &self.figure_options;
+                if let Some((handle, summary)) = self.figure_preview() {
+                    let aspect = (summary.height_mm / summary.width_mm.max(1.0)) as f32;
+                    let preview_h = (288.0 * aspect).clamp(112.0, 224.0);
+                    body = body.push(
+                        container(
+                            iced::widget::svg(handle)
+                                .width(Fill)
+                                .height(Length::Fixed(preview_h)),
+                        )
+                        .padding(4)
+                        .width(Fill)
+                        .style(|_| {
+                            container::Style::default()
+                                .background(WHITE)
+                                .border(Border::default().rounded(6).width(1).color(LINE))
+                        }),
+                    );
+                    let mut meta = format!(
+                        "{} × {} {}",
+                        fo.unit.format_mm(summary.width_mm),
+                        fo.unit.format_mm(summary.height_mm),
+                        fo.unit.label()
+                    );
+                    if fo.format == crate::figure::FigureFormat::Png {
+                        let (pw, ph, eff_dpi, _) = fo.effective_png_size();
+                        meta.push_str(&format!(" · {pw} × {ph} px ({eff_dpi} DPI)"));
+                    } else {
+                        meta.push_str(&format!(
+                            " ({:.0} × {:.0} pt)",
+                            summary.width_pt.round(),
+                            summary.height_pt.round()
+                        ));
+                    }
+                    if summary.insets_drawn > 0 {
+                        meta.push_str(&format!(
+                            " · {} inset{}",
+                            summary.insets_drawn,
+                            if summary.insets_drawn == 1 { "" } else { "s" }
+                        ));
+                    }
+                    if summary.is_2d && summary.contour_segments > 0 {
+                        meta.push_str(&format!(" · {} segs", summary.contour_segments));
+                    }
+                    body = body.push(sub(meta));
+                    if fo.format == crate::figure::FigureFormat::Png {
+                        let (pw, ph, eff_dpi, clamped) = fo.effective_png_size();
+                        if clamped {
+                            body = body.push(warning(&format!(
+                                "PNG capped to {pw} × {ph} px (effective {eff_dpi} DPI) for safe memory usage."
+                            )));
+                        }
+                    }
+                    if summary.contours_floor_raised {
+                        body = body.push(warning(
+                            "2D contour floor was raised to stay within the vector segment budget; weak cross-peaks may be hidden.",
+                        ));
+                    }
+                    if summary.omitted_labels > 0 {
+                        body = body.push(warning(&format!(
+                            "{} label{} omitted due to tight figure dimensions.",
+                            summary.omitted_labels,
+                            if summary.omitted_labels == 1 { "" } else { "s" }
+                        )));
+                    }
+                }
+
+                let mut formats = row![].spacing(4);
+                for fmt in crate::figure::FigureFormat::ALL {
+                    let active = fo.format == fmt;
+                    formats = formats.push(
+                        button(txt(fmt.label(), 12.5, if active { BLUE } else { INK }).font(MED))
+                            .padding([4, 10])
+                            .style(flat(active))
+                            .on_press(Msg::FigureFormat(fmt)),
+                    );
+                }
+                let mut presets = row![].spacing(4);
+                for preset in crate::figure::SizePreset::ALL {
+                    let active = fo.preset == preset;
+                    presets = presets.push(
+                        button(txt(preset.label(), 12., if active { BLUE } else { INK }).font(MED))
+                            .padding([3, 7])
+                            .style(flat(active))
+                            .on_press(Msg::FigurePreset(preset)),
+                    );
+                }
+                let mut units = row![].spacing(3);
+                for u in crate::figure::FigureUnit::ALL {
+                    let active = fo.unit == u;
+                    units = units.push(
+                        button(txt(u.label(), 12., if active { BLUE } else { MUTED }).font(MED))
+                            .padding([4, 7])
+                            .style(flat(active))
+                            .on_press(Msg::FigureUnit(u)),
+                    );
+                }
+                let dim_row = row![
+                    column![
+                        sub("Width"),
+                        text_input("178", &self.figure_width_draft)
+                            .on_input(Msg::FigureWidth)
+                            .padding(6)
+                            .size(12.5),
+                    ]
+                    .spacing(3)
+                    .width(Fill),
+                    column![
+                        sub("Height"),
+                        text_input("100", &self.figure_height_draft)
+                            .on_input(Msg::FigureHeight)
+                            .padding(6)
+                            .size(12.5),
+                    ]
+                    .spacing(3)
+                    .width(Fill),
+                    column![sub("Unit"), units].spacing(3),
+                ]
+                .spacing(8)
+                .align_y(iced::Bottom);
+
+                body = body
+                    .push(hair())
+                    .push(title("Format & size"))
+                    .push(formats)
+                    .push(presets.wrap())
+                    .push(dim_row);
+                if let Some(err) = &self.figure_dim_error {
+                    body = body.push(warning(err));
+                }
+
+                if fo.format == crate::figure::FigureFormat::Png {
+                    let mut dpis = row![sub("Resolution")].spacing(5).align_y(Center);
+                    for dpi in crate::figure::FigureOptions::DPI_CHOICES {
+                        let active = fo.dpi == dpi;
+                        dpis = dpis.push(
+                            button(
+                                txt(format!("{dpi} DPI"), 12., if active { BLUE } else { INK })
+                                    .font(MED),
+                            )
+                            .padding([3, 7])
+                            .style(flat(active))
+                            .on_press(Msg::FigureDpi(dpi)),
+                        );
+                    }
+                    body = body.push(dpis);
+                }
+
+                body = body
+                    .push(hair())
+                    .push(title("Figure contents"))
+                    .push(check(
+                        "Use current zoom & gain",
+                        fo.use_current_view,
+                        Msg::ToggleFigureCurrentView,
+                        BLUE,
+                    ))
+                    .push(check(
+                        "Header title & formula",
+                        fo.show_title,
+                        Msg::ToggleFigureTitle,
+                        BLUE,
+                    ))
+                    .push(check(
+                        "Peak & assignment labels",
+                        fo.show_labels,
+                        Msg::ToggleFigureLabels,
+                        BLUE,
+                    ));
+                if !two {
+                    if !d.regions.is_empty() {
+                        body = body.push(check(
+                            "Integral curves & values",
+                            fo.show_integrals,
+                            Msg::ToggleFigureIntegrals,
+                            TEAL,
+                        ));
+                    }
+                    body = body.push(check(
+                        "Zoomed multiplet insets",
+                        fo.show_insets,
+                        Msg::ToggleFigureInsets,
+                        BLUE,
+                    ));
+                    if d.analysis.is_some() {
+                        body = body.push(check(
+                            "Fitted trace & residual",
+                            fo.show_fit,
+                            Msg::ToggleFigureFit,
+                            BLUE,
+                        ));
+                    }
+                }
+                if self.molecule.is_some() {
+                    body = body.push(check(
+                        "Embed ReShiki structure",
+                        fo.show_structure,
+                        Msg::ToggleFigureStructure,
+                        TEAL,
+                    ));
+                }
+                if fo.format == crate::figure::FigureFormat::Svg {
+                    body = body.push(check(
+                        "Outline text (font-independent)",
+                        fo.outline_text_svg,
+                        Msg::ToggleFigureOutlineText,
+                        BLUE,
+                    ));
+                }
+
+                let save_label = format!("Save {}…", fo.format.label());
+                let mut actions = row![primary(&save_label, Msg::SaveFigure).width(120).padding(8)]
+                    .spacing(6)
+                    .align_y(Center);
+                if fo.format == crate::figure::FigureFormat::Svg {
+                    actions = actions.push(ghost("Copy SVG", Msg::CopyFigureSvg));
+                }
+                body = body.push(hair()).push(actions);
+            }
             Tab::Help => {
                 let cmd = if cfg!(target_os = "macos") {
                     "⌘"

@@ -93,6 +93,7 @@ impl Workspace {
                 Tab::Process => "Processing",
                 Tab::Reference => "Chemical shift reference",
                 Tab::Si => "Journal SI text",
+                Tab::Figure => "Publication figure",
                 _ => unreachable!(),
             };
             header = header

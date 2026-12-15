@@ -233,6 +233,31 @@ pub(crate) fn to_world(
     (doc, scale)
 }
 
+/// Outlined ReShiki vector primitives and tight world bounds for embedding the
+/// active molecule into exported publication figures.
+pub(crate) fn scene_primitives(
+    molecule: &Molecule,
+    positions: &[Option<Point>],
+) -> Option<(Vec<Primitive>, World, World)> {
+    let (doc, _) = to_world(molecule, positions, false);
+    let mut drawing = scene::primitives(&doc);
+    if drawing.is_empty() {
+        return None;
+    }
+    outline_labels(&mut drawing);
+    let (lo, hi) = scene::bounds(&drawing);
+    if !lo.x.is_finite()
+        || !lo.y.is_finite()
+        || !hi.x.is_finite()
+        || !hi.y.is_finite()
+        || hi.x <= lo.x
+        || hi.y <= lo.y
+    {
+        return None;
+    }
+    Some((drawing, lo, hi))
+}
+
 fn svg(size: Size, molecule: &Molecule, positions: &[Option<Point>], focused: bool) -> String {
     let (doc, scale) = to_world(molecule, positions, focused);
     let mut drawing = scene::primitives(&doc);

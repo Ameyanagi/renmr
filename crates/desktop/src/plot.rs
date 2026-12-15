@@ -1,5 +1,5 @@
 //! Shared desktop and browser spectrum canvas.
-mod callouts;
+pub(crate) mod callouts;
 use crate::{NUM_FONT, UI_FONT};
 use callouts::{Caption, Placement};
 use iced::{
