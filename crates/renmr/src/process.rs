@@ -563,6 +563,7 @@ pub fn process_with_estimates(
         solvent: input.solvent.clone(),
         scans: input.scans,
         receiver_gain: input.receiver_gain,
+        relaxation_delay_s: input.relaxation_delay_s,
         array_step: input.array_step.clone(),
         warnings: input.warnings.clone(),
         axes: axes.clone(),

@@ -23,6 +23,31 @@ impl Params {
                 .collect(),
         )
     }
+    fn parse_d1(b: &[u8]) -> Option<f64> {
+        let text = String::from_utf8_lossy(b);
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
+            if let Some(rest) = line.strip_prefix("##$D=")
+                && rest.contains('(')
+            {
+                let mut vals = Vec::new();
+                for next in lines.by_ref() {
+                    if next.starts_with("##") {
+                        break;
+                    }
+                    for tok in next.split_whitespace() {
+                        if let Ok(v) = tok.parse::<f64>() {
+                            vals.push(v);
+                            if vals.len() >= 2 {
+                                return vals.get(1).copied().filter(|v| v.is_finite() && *v > 0.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
     fn text(&self, k: &str) -> String {
         self.0.get(k).cloned().unwrap_or_default()
     }
@@ -148,6 +173,11 @@ pub fn read(files: &[(&str, &[u8])]) -> Result<Dataset> {
             .num::<f64>("RG")
             .ok()
             .filter(|&v| v.is_finite() && v > 0.),
+        relaxation_delay_s: if !processed {
+            Params::parse_d1(required(p)?)
+        } else {
+            None
+        },
         processed,
         ..Default::default()
     };

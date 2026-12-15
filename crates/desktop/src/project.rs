@@ -2,7 +2,7 @@
 use crate::{
     export, plot,
     work::{
-        AreaBasis, Document, ManualAssignment, MultipletOverride, ReferenceMarker,
+        AreaBasis, Document, ManualAssignment, MultipletOverride, QnmrSetup, ReferenceMarker,
         SavedMeasurements, SignalTag, StackSettings, TraceSource, VolumeBox2D, Workspace,
     },
 };
@@ -131,6 +131,8 @@ struct SavedDoc {
     invert_edit_sign: bool,
     #[serde(default)]
     edit_role: renmr::process::CarbonEditRole,
+    #[serde(default)]
+    qnmr: Option<QnmrSetup>,
     integral_units: Option<usize>,
     integral_basis: SavedAreaBasis,
     region_reference: Option<usize>,
@@ -290,6 +292,7 @@ pub(crate) fn prepare_save(w: &Workspace) -> Result<PendingSave> {
             carbon_types: d.carbon_types.clone(),
             invert_edit_sign: d.invert_edit_sign,
             edit_role: d.edit_role,
+            qnmr: Some(d.qnmr.clone()),
             integral_units: d.integral_units,
             integral_basis: d.integral_basis.into(),
             region_reference: d.region_reference,
@@ -618,6 +621,38 @@ pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
             && doc
                 .effective_edit_kind()
                 .is_some_and(renmr::process::CarbonEditKind::is_signed_edited);
+        if let Some(mut qnmr) = saved.qnmr {
+            if is_2d {
+                if qnmr.is_configured() {
+                    notes.push(format!(
+                        "Skipped incompatible qNMR setup on 2D experiment {label}."
+                    ));
+                }
+            } else {
+                if let Some(p) = qnmr.std_ppm
+                    && !p.is_finite()
+                {
+                    return Err(format!(
+                        "Invalid qNMR standard shift in experiment {label}."
+                    ));
+                }
+                if qnmr.analyte_signals.len() > 64
+                    || qnmr.analyte_signals.iter().any(|s| !s.ppm.is_finite())
+                {
+                    return Err(format!(
+                        "Invalid qNMR analyte signal list in experiment {label}."
+                    ));
+                }
+                if qnmr.flip_angle_deg == 0.0 {
+                    qnmr.flip_angle_deg = 90.0;
+                } else if !qnmr.flip_angle_deg.is_finite()
+                    || !(1.0..=180.0).contains(&qnmr.flip_angle_deg)
+                {
+                    return Err(format!("Invalid qNMR flip angle in experiment {label}."));
+                }
+                doc.qnmr = qnmr;
+            }
+        }
 
         if saved.view.x[0].is_finite()
             && saved.view.x[1].is_finite()

@@ -37,6 +37,14 @@ fn warning<'a>(message: &str) -> El<'a> {
     .into()
 }
 
+fn qnmr_card(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(PANEL.into()),
+        border: Border::default().rounded(7).width(1).color(LINE),
+        ..Default::default()
+    }
+}
+
 impl Workspace {
     // An experiment's folder is a navigation aid only. Inclusion is always
     // decided by the active experiment and the user's explicit choices.
@@ -1720,6 +1728,575 @@ impl Workspace {
                     actions = actions.push(ghost("Copy SVG", Msg::CopyFigureSvg));
                 }
                 body = body.push(hair()).push(actions);
+            }
+            Tab::Qnmr => {
+                use crate::work::QnmrField;
+                use renmr::qnmr::{RelaxationStatus, STANDARDS};
+
+                if two {
+                    body = body.push(sub(
+                        "Select a 1D spectrum (¹H, ¹⁹F, ³¹P, or inverse-gated ¹³C) to run quantitative NMR purity, molar-ratio, or reaction-yield analysis.",
+                    ));
+                    return body;
+                }
+
+                let q = &d.qnmr;
+                let eval = d.qnmr_evaluate();
+
+                // 1. Live Result / Guidance Card
+                match &eval {
+                    Some(Ok((_input, res))) => {
+                        let mut card = column![].spacing(6).width(Fill);
+                        let k_badge = match res.effective_dof {
+                            Some(dof) if dof <= 30.0 => {
+                                format!("k = {:.2} (ν = {:.1})", res.coverage_k, dof)
+                            }
+                            _ => format!("k = {:.2} (~95% CI)", res.coverage_k),
+                        };
+                        if let (Some(p), Some(u2)) = (res.purity_pct, res.purity_expanded_u_pct) {
+                            let color = if p > 100.0 + u2 { WARN } else { TEAL };
+                            card = card
+                                .push(
+                                    row![sub("Purity (% w/w)"), gap(), txt(k_badge, 11., MUTED)]
+                                        .align_y(Center),
+                                )
+                                .push(txt(format!("{p:.2} ± {u2:.2}%"), 20., color).font(NUM_FONT));
+                        } else {
+                            card = card
+                                .push(
+                                    row![
+                                        sub("Molar ratio (n_x / n_std)"),
+                                        gap(),
+                                        txt(k_badge, 11., MUTED),
+                                    ]
+                                    .align_y(Center),
+                                )
+                                .push(
+                                    txt(
+                                        format!(
+                                            "{:.4} ± {:.4}",
+                                            res.molar_ratio, res.molar_ratio_expanded_u
+                                        ),
+                                        18.,
+                                        TEAL,
+                                    )
+                                    .font(NUM_FONT),
+                                )
+                                .push(detail(
+                                    "Analyte mol% (vs. std)",
+                                    format!("{:.2} mol%", res.mol_percent),
+                                ));
+                        }
+                        if res.purity_pct.is_some() {
+                            card = card
+                                .push(detail(
+                                    "Molar ratio (n_x / n_std)",
+                                    format!(
+                                        "{:.4} ± {:.4}",
+                                        res.molar_ratio, res.molar_ratio_expanded_u
+                                    ),
+                                ))
+                                .push(detail(
+                                    "Analyte mol% (vs. std)",
+                                    format!("{:.2} mol%", res.mol_percent),
+                                ));
+                        }
+                        if let (Some(mmol), Some(u_mmol)) = (res.analyte_mmol, res.analyte_mmol_u) {
+                            card = card.push(detail(
+                                "Analyte amount",
+                                format!("{mmol:.4} ± {:.4} mmol", res.coverage_k * u_mmol),
+                            ));
+                        }
+                        if let (Some(mg), Some(u_mg)) = (res.analyte_mass_mg, res.analyte_mass_u_mg)
+                        {
+                            card = card.push(detail(
+                                "Analyte mass",
+                                format!("{mg:.2} ± {:.2} mg", res.coverage_k * u_mg),
+                            ));
+                        }
+                        if let (Some(y), Some(uy)) = (res.yield_pct, res.yield_expanded_u_pct) {
+                            card = card
+                                .push(detail("NMR reaction yield", format!("{y:.1} ± {uy:.1}%")));
+                        }
+                        if res.per_signal_ratios.len() >= 2 {
+                            let parts = q
+                                .analyte_signals
+                                .iter()
+                                .zip(&res.per_signal_ratios)
+                                .map(|(s, r)| format!("{:.2} ppm: {r:.3}", s.ppm))
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            card = card.push(sub(format!("Per-signal ratios: {parts}")));
+                        }
+                        if res.purity_pct.is_none()
+                            && (!q.sample_mass_mg.trim().is_empty()
+                                || !q.std_mass_mg.trim().is_empty()
+                                || !q.analyte_mw.trim().is_empty()
+                                || !q.std_mw.trim().is_empty())
+                        {
+                            card = card.push(sub(
+                                "Enter Std MW, Std mass, Analyte MW, and Sample mass for % w/w purity.",
+                            ));
+                        }
+
+                        // Relaxation compliance badge
+                        let (rel_badge, rel_color) = match res.relaxation.status {
+                            RelaxationStatus::Quantitative => ("Quantitative relaxation", TEAL),
+                            RelaxationStatus::Caution => ("Borderline relaxation", WARN),
+                            RelaxationStatus::Incomplete => ("Incomplete relaxation", RED),
+                            RelaxationStatus::Unchecked => ("Relaxation unchecked", MUTED),
+                        };
+                        let tr_note = res.relaxation.tr_over_t1.map_or_else(
+                            || {
+                                res.relaxation
+                                    .recycle_time_s
+                                    .map_or_else(String::new, |tr| format!("TR = {tr:.2} s"))
+                            },
+                            |r| format!("{r:.1} × T₁"),
+                        );
+                        card = card.push(hair()).push(
+                            row![
+                                txt(rel_badge, 12., rel_color).font(MED),
+                                gap(),
+                                txt(tr_note, 11.5, rel_color).font(NUM_FONT),
+                            ]
+                            .align_y(Center),
+                        );
+                        let rel_detail = res
+                            .relaxation
+                            .message
+                            .strip_prefix("Quantitative relaxation: ")
+                            .or_else(|| {
+                                res.relaxation
+                                    .message
+                                    .strip_prefix("Borderline relaxation: ")
+                            })
+                            .or_else(|| {
+                                res.relaxation
+                                    .message
+                                    .strip_prefix("Incomplete relaxation: ")
+                            })
+                            .unwrap_or(&res.relaxation.message);
+                        card = card.push(txt(rel_detail, 11.5, rel_color));
+
+                        if !res.contributors.is_empty() {
+                            card = card
+                                .push(hair())
+                                .push(sub("GUM uncertainty budget (variance share)").font(MED));
+                            for c in res.contributors.iter().take(4) {
+                                card = card.push(detail(c.label, format!("{:.0}%", c.share_pct)));
+                            }
+                        }
+
+                        let extra_warnings: Vec<&String> = res
+                            .warnings
+                            .iter()
+                            .filter(|w| w.as_str() != res.relaxation.message.as_str())
+                            .collect();
+                        if !extra_warnings.is_empty() {
+                            card = card.push(hair());
+                            for w in extra_warnings {
+                                card = card.push(warning(w));
+                            }
+                        }
+
+                        body = body.push(container(card).padding(11).width(Fill).style(qnmr_card));
+                    }
+                    Some(Err(err)) => {
+                        body = body.push(
+                            container(warning(err))
+                                .padding(10)
+                                .width(Fill)
+                                .style(qnmr_card),
+                        );
+                    }
+                    None => {
+                        body = body.push(
+                            container(
+                                column![
+                                    txt("Quantitative NMR assay", 12.5, INK).font(MED),
+                                    sub("1. Select a peak or integral row and click Use selected for the internal standard."),
+                                    sub("2. Select one or more analyte peaks and click Add selected."),
+                                    sub("3. Enter masses and molar masses for % w/w purity, or read molar ratio directly."),
+                                ]
+                                .spacing(4),
+                            )
+                            .padding(10)
+                            .width(Fill)
+                            .style(qnmr_card),
+                        );
+                    }
+                }
+
+                // 2. Internal standard presets (matching nucleus first)
+                let nuc = d.spectrum.axes[0].nucleus.trim_start_matches('^');
+                let mut ordered_presets: Vec<_> = STANDARDS.iter().collect();
+                ordered_presets.sort_by_key(|s| {
+                    if s.nucleus.eq_ignore_ascii_case(nuc) {
+                        0_u8
+                    } else {
+                        1_u8
+                    }
+                });
+                let mut preset_row = row![].spacing(4).align_y(Center);
+                for st in ordered_presets {
+                    let active = q.std_name == st.name;
+                    let compatible = st.nucleus.eq_ignore_ascii_case(nuc);
+                    let tip = if compatible {
+                        format!(
+                            "{} · MW {:.2} · N = {} · {} · typ. T₁ ≈ {:.1} s",
+                            st.name,
+                            st.molar_mass,
+                            st.nuclei_count,
+                            st.typical_ppm,
+                            st.typical_t1_s
+                        )
+                    } else {
+                        format!(
+                            "{} preset is for {} spectra (active: {})",
+                            st.name,
+                            st.nucleus,
+                            d.label()
+                        )
+                    };
+                    preset_row = preset_row.push(hint(
+                        button(
+                            txt(
+                                st.short_name,
+                                11.5,
+                                if active {
+                                    BLUE
+                                } else if compatible {
+                                    MUTED
+                                } else {
+                                    LINE
+                                },
+                            )
+                            .font(MED),
+                        )
+                        .padding([3, 7])
+                        .style(flat(active))
+                        .on_press_maybe(compatible.then_some(Msg::QnmrPreset(st.id))),
+                        tip,
+                    ));
+                }
+                body = body
+                    .push(sub("Internal standard presets").font(MED))
+                    .push(preset_row.wrap());
+
+                // 3. Signals selection
+                let area_source = if d.custom_ranges || d.groups.is_empty() {
+                    "Live areas from Integrals"
+                } else {
+                    "Live areas from Signals"
+                };
+                body = body
+                    .push(hair())
+                    .push(row![title("Signals"), gap(), sub(area_source)].align_y(Center));
+
+                let std_row: El<'_> = if let Some(p) = q.std_ppm {
+                    let info = d.qnmr_resolve_signal(p).map_or_else(
+                        || format!("{p:.3} ppm · unmatched"),
+                        |r| format!("{:.3} ppm · {:.2e}", r.center_ppm, r.area),
+                    );
+                    row![
+                        button(txt(info, 11.5, BLUE).font(NUM_FONT))
+                            .padding([4, 6])
+                            .style(flat(true))
+                            .width(Fill)
+                            .on_press(Msg::Inspect(p)),
+                        hint(
+                            ghost("Replace", Msg::QnmrSetStandard),
+                            "Replace standard signal with the currently selected signal or integral",
+                        ),
+                        hint(
+                            tool(Icon::Remove, "", Msg::QnmrClearStandard, false),
+                            "Clear internal standard signal",
+                        ),
+                    ]
+                    .spacing(4)
+                    .align_y(Center)
+                    .into()
+                } else {
+                    row![
+                        sub("Standard: not selected"),
+                        gap(),
+                        primary("Use selected", Msg::QnmrSetStandard)
+                            .padding([5, 10])
+                            .width(Length::Shrink),
+                    ]
+                    .spacing(6)
+                    .align_y(Center)
+                    .into()
+                };
+                body = body.push(std_row);
+
+                body = body.push(
+                    row![
+                        sub("Standard N (nuclei)").width(Fill),
+                        entry("e.g. 6", &q.std_n)
+                            .width(86)
+                            .on_input(|s| Msg::QnmrField(QnmrField::StdN, s)),
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
+                );
+
+                let analyte_hdr = row![
+                    sub(format!("Analyte signals ({})", q.analyte_signals.len())).font(MED),
+                    gap(),
+                    hint(
+                        ghost("Add selected", Msg::QnmrAddAnalyte),
+                        "Add the currently selected signal or integral to the analyte average",
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Center);
+                body = body.push(analyte_hdr);
+                if q.analyte_signals.is_empty() {
+                    body = body.push(sub(
+                        "Click a signal or integral row in the table, then click Add selected.",
+                    ));
+                } else {
+                    for (idx, sig) in q.analyte_signals.iter().enumerate() {
+                        let resolved = d.qnmr_resolve_signal(sig.ppm);
+                        let label_txt = resolved.as_ref().map_or_else(
+                            || format!("{:.3} ppm · unmatched", sig.ppm),
+                            |r| format!("{:.3} ppm · {:.2e}", r.center_ppm, r.area),
+                        );
+                        body = body.push(
+                            row![
+                                button(
+                                    txt(
+                                        label_txt,
+                                        11.5,
+                                        if resolved.is_some() { INK } else { WARN },
+                                    )
+                                    .font(NUM_FONT),
+                                )
+                                .padding([4, 6])
+                                .style(flat(false))
+                                .width(Fill)
+                                .on_press(Msg::Inspect(sig.ppm)),
+                                sub("N"),
+                                entry("1", &sig.n_text)
+                                    .width(52)
+                                    .on_input(move |s| Msg::QnmrAnalyteN(idx, s)),
+                                hint(
+                                    tool(Icon::Remove, "", Msg::QnmrRemoveAnalyte(idx), false),
+                                    "Remove this analyte signal",
+                                ),
+                            ]
+                            .spacing(5)
+                            .align_y(Center),
+                        );
+                    }
+                }
+
+                // 4. Masses & Molar Masses
+                let labeled_input = |lbl: &'static str,
+                                     ph: &'static str,
+                                     val: &str,
+                                     field: QnmrField|
+                 -> Column<'_, Msg> {
+                    column![
+                        sub(lbl),
+                        entry(ph, val).on_input(move |s| Msg::QnmrField(field, s)),
+                    ]
+                    .spacing(3)
+                    .width(Fill)
+                };
+
+                body = body
+                    .push(hair())
+                    .push(title("Standard & sample"))
+                    .push(labeled_input(
+                        "Standard name",
+                        "e.g. Dimethyl sulfone",
+                        &q.std_name,
+                        QnmrField::StdName,
+                    ))
+                    .push(
+                        row![
+                            labeled_input("Std MW (g/mol)", "94.13", &q.std_mw, QnmrField::StdMw),
+                            labeled_input(
+                                "Std mass (mg)",
+                                "e.g. 5.00",
+                                &q.std_mass_mg,
+                                QnmrField::StdMass,
+                            ),
+                        ]
+                        .spacing(8),
+                    )
+                    .push(
+                        row![
+                            labeled_input(
+                                "Std purity (%)",
+                                "99.90",
+                                &q.std_purity_pct,
+                                QnmrField::StdPurity,
+                            ),
+                            labeled_input(
+                                "Std purity u (%)",
+                                "0.05",
+                                &q.std_purity_u_pct,
+                                QnmrField::StdPurityU,
+                            ),
+                        ]
+                        .spacing(8),
+                    );
+
+                let struct_mw = self.molecule.as_ref().and_then(renmr::qnmr::molar_mass);
+                let mut an_hdr = row![sub("Analyte").font(MED), gap()].align_y(Center);
+                if let Some(mw) = struct_mw {
+                    an_hdr = an_hdr.push(hint(
+                        ghost(format!("From structure ({mw:.2})"), Msg::QnmrUseStructureMw),
+                        "Fill analyte MW from the loaded chemical structure (IUPAC atomic weights)",
+                    ));
+                }
+                body = body
+                    .push(an_hdr)
+                    .push(labeled_input(
+                        "Analyte name",
+                        "e.g. Product / crude sample",
+                        &q.analyte_name,
+                        QnmrField::AnalyteName,
+                    ))
+                    .push(
+                        row![
+                            labeled_input(
+                                "Analyte MW (g/mol)",
+                                "e.g. 200.24",
+                                &q.analyte_mw,
+                                QnmrField::AnalyteMw,
+                            ),
+                            labeled_input(
+                                "Sample mass (mg)",
+                                "e.g. 12.50",
+                                &q.sample_mass_mg,
+                                QnmrField::SampleMass,
+                            ),
+                        ]
+                        .spacing(8),
+                    )
+                    .push(labeled_input(
+                        "Theoretical amount (mmol, optional for NMR yield %)",
+                        "e.g. 0.100",
+                        &q.theoretical_mmol,
+                        QnmrField::TheoreticalMmol,
+                    ));
+
+                // 5. Relaxation & Uncertainty
+                let aq_text = d
+                    .qnmr_aq_s()
+                    .map_or_else(|| "—".to_owned(), |a| format!("{a:.2} s"));
+                let d1_from_file = d.raw.relaxation_delay_s.is_some_and(|raw_d1| {
+                    q.d1_s
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .is_some_and(|v| (v - raw_d1).abs() < 1e-3)
+                });
+                let d1_label = if d1_from_file {
+                    "d₁ (s, from file)"
+                } else {
+                    "Relaxation delay d₁ (s)"
+                };
+                body = body
+                    .push(hair())
+                    .push(title("Relaxation & uncertainty"))
+                    .push(
+                        row![
+                            labeled_input(d1_label, "e.g. 30", &q.d1_s, QnmrField::D1),
+                            column![
+                                sub("Acquisition AQ"),
+                                container(num(aq_text)).padding([8, 4])
+                            ]
+                            .spacing(3)
+                            .width(105),
+                        ]
+                        .spacing(8),
+                    )
+                    .push(
+                        row![
+                            labeled_input("T₁ std (s)", "e.g. 4.0", &q.t1_std_s, QnmrField::T1Std),
+                            labeled_input(
+                                "T₁ analyte (s)",
+                                "e.g. 3.5",
+                                &q.t1_analyte_s,
+                                QnmrField::T1Analyte,
+                            ),
+                        ]
+                        .spacing(8),
+                    )
+                    .push(
+                        row![
+                            sub("Pulse flip angle"),
+                            gap(),
+                            button(
+                                txt(
+                                    "90°",
+                                    12.,
+                                    if (q.flip_angle_deg - 90.0).abs() < 1.0 {
+                                        BLUE
+                                    } else {
+                                        MUTED
+                                    },
+                                )
+                                .font(MED),
+                            )
+                            .padding([3, 8])
+                            .style(flat((q.flip_angle_deg - 90.0).abs() < 1.0))
+                            .on_press(Msg::QnmrFlipAngle(90)),
+                            button(
+                                txt(
+                                    "30°",
+                                    12.,
+                                    if (q.flip_angle_deg - 30.0).abs() < 1.0 {
+                                        BLUE
+                                    } else {
+                                        MUTED
+                                    },
+                                )
+                                .font(MED),
+                            )
+                            .padding([3, 8])
+                            .style(flat((q.flip_angle_deg - 30.0).abs() < 1.0))
+                            .on_press(Msg::QnmrFlipAngle(30)),
+                        ]
+                        .spacing(5)
+                        .align_y(Center),
+                    )
+                    .push(
+                        row![
+                            labeled_input(
+                                "Balance u (mg)",
+                                "0.02",
+                                &q.balance_u_mg,
+                                QnmrField::BalanceU,
+                            ),
+                            labeled_input(
+                                "Integral u (%)",
+                                "0.5",
+                                &q.integral_rel_u_pct,
+                                QnmrField::IntegralRelU,
+                            ),
+                        ]
+                        .spacing(8),
+                    );
+
+                // 6. Actions
+                let can_copy = matches!(eval, Some(Ok(_)));
+                body = body.push(hair()).push(
+                    row![
+                        primary("Copy summary", Msg::CopyQnmrSummary)
+                            .on_press_maybe(can_copy.then_some(Msg::CopyQnmrSummary))
+                            .padding([7, 12]),
+                        ghost("Reset", Msg::QnmrReset),
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
+                );
             }
             Tab::Help => {
                 let cmd = if cfg!(target_os = "macos") {

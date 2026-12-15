@@ -1709,6 +1709,17 @@ fn text_report(
             .unwrap();
         }
     }
+    match d.qnmr_evaluate() {
+        Some(Ok((input, res))) => {
+            out.push_str("\nQuantitative NMR (qNMR) assay\n");
+            out.push_str(&renmr::qnmr::format_summary(&input, &res));
+        }
+        Some(Err(err)) => {
+            out.push_str("\nQuantitative NMR (qNMR) assay\n");
+            writeln!(out, "Evaluation error: {err}").unwrap();
+        }
+        None => {}
+    }
     if let Some(r) = &d.coupled.result {
         r.write_report(&mut out, d);
     }
@@ -2657,6 +2668,7 @@ mod tests {
             carbon_types: vec![],
             invert_edit_sign: false,
             edit_role: renmr::process::CarbonEditRole::Auto,
+            qnmr: Default::default(),
         };
         let (name, bytes) = encode(&d, false, "", None);
         assert_eq!(name, "HSQC-spectrum.csv");

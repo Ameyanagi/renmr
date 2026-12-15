@@ -61,6 +61,7 @@ impl DatasetWire {
             solvent: self.solvent,
             scans: None,
             receiver_gain: None,
+            relaxation_delay_s: None,
             array_step: None,
             axes: self.axes,
             data,

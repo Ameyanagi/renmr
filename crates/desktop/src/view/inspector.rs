@@ -94,6 +94,7 @@ impl Workspace {
                 Tab::Reference => "Chemical shift reference",
                 Tab::Si => "Journal SI text",
                 Tab::Figure => "Publication figure",
+                Tab::Qnmr => "qNMR purity & ratio",
                 _ => unreachable!(),
             };
             header = header

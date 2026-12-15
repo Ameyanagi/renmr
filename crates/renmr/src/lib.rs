@@ -48,6 +48,8 @@ pub struct Dataset {
     pub solvent: String,
     pub scans: Option<u32>,
     pub receiver_gain: Option<f64>,
+    /// Relaxation delay D1 in seconds, when reported in acquisition metadata.
+    pub relaxation_delay_s: Option<f64>,
     /// Numeric parameter varied in an individual VNMR 1D array, when present.
     pub array_step: Option<varian::ArrayStep>,
     pub axes: Vec<Axis>,
@@ -68,6 +70,7 @@ pub mod jeol;
 pub mod nmredata;
 pub mod process;
 pub mod project;
+pub mod qnmr;
 pub mod reference;
 pub mod shiftdb;
 pub mod spin;
