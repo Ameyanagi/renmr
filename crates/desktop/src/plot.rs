@@ -83,7 +83,10 @@ pub struct Plot<'a> {
     pub cross: &'a [Peak2D],
     pub groups: &'a [Multiplet],
     pub signal_tags: Vec<([f64; 2], &'static str)>,
-    pub assignments: Vec<(f64, String)>,
+    /// 1D callouts: `(ppm, label, is_manual)`.
+    pub assignments: Vec<(f64, String, bool)>,
+    /// 2D user-pinned cross-peak callouts: `(x_ppm, y_ppm, label)`.
+    pub manual_cross: Vec<(f64, f64, String)>,
     pub integral_scale: Option<f64>,
     pub checks: &'a [Option<process::IntegralDiagnostics>],
     pub compare_integral: bool,
@@ -792,19 +795,63 @@ impl canvas::Program<Action> for Plot<'_> {
                     );
                 }
                 let mut labels: Vec<Rectangle> = vec![];
-                for (index, &(p, peak)) in picks.iter().enumerate() {
-                    let ink = if peak.height < 0. { CORAL } else { BLUE };
+                let x_tol = (x.axis.step_ppm() * 2.0).max(1e-4);
+                let y_tol = (y.axis.step_ppm() * 2.0).max(1e-3);
+                // Place selected cluster labels first so manual labels on nearby clusters
+                // never crowd out the user's currently selected cross-peak.
+                let mut order: Vec<usize> = (0..picks.len()).collect();
+                order.sort_by_key(|&index| {
+                    let is_sel = clusters[index].1.iter().any(|&i| {
+                        self.selected == Some(self.cross[i].x_ppm)
+                            && self.indirect_selected == Some(self.cross[i].y_ppm)
+                    });
+                    !is_sel
+                });
+                for index in order {
+                    let (p, peak) = picks[index];
                     let selected = clusters[index].1.iter().any(|&i| {
                         self.selected == Some(self.cross[i].x_ppm)
                             && self.indirect_selected == Some(self.cross[i].y_ppm)
                     });
+                    let manual_tag = self
+                        .manual_cross
+                        .iter()
+                        .find(|(mx, my, _)| {
+                            (mx - peak.x_ppm).abs() <= x_tol && (my - peak.y_ppm).abs() <= y_tol
+                        })
+                        .or_else(|| {
+                            clusters[index].1.iter().find_map(|&ci| {
+                                let cp = &self.cross[ci];
+                                self.manual_cross.iter().find(|(mx, my, _)| {
+                                    (mx - cp.x_ppm).abs() <= x_tol && (my - cp.y_ppm).abs() <= y_tol
+                                })
+                            })
+                        })
+                        .map(|(_, _, lbl)| lbl.as_str());
+                    let ink = if manual_tag.is_some() {
+                        COMPONENT
+                    } else if peak.height < 0. {
+                        CORAL
+                    } else {
+                        BLUE
+                    };
                     let stroke = Stroke::default()
-                        .with_color(if selected { ink } else { ink.scale_alpha(0.45) })
-                        .with_width(if selected { 1.6 } else { 1. });
+                        .with_color(if selected || manual_tag.is_some() {
+                            ink
+                        } else {
+                            ink.scale_alpha(0.45)
+                        })
+                        .with_width(if selected {
+                            1.6
+                        } else if manual_tag.is_some() {
+                            1.4
+                        } else {
+                            1.
+                        });
                     frame.stroke(
                         &Path::circle(
                             p,
-                            if selected || picks.len() <= 12 {
+                            if selected || manual_tag.is_some() || picks.len() <= 12 {
                                 10.
                             } else {
                                 7.
@@ -826,7 +873,7 @@ impl canvas::Program<Action> for Plot<'_> {
                         frame.fill(&Path::circle(pos, 7.), Color::WHITE);
                         caption(frame, pos.x, pos.y, format!("+{}", main_picks - 1), MUTED);
                     }
-                    if picks.len() > 12 && !selected {
+                    if picks.len() > 12 && !selected && manual_tag.is_none() {
                         continue;
                     }
                     let tms = self.data.solvent.eq_ignore_ascii_case("CDCl3")
@@ -837,19 +884,23 @@ impl canvas::Program<Action> for Plot<'_> {
                     let solvent = crate::work::origin(self.data, peak.x_ppm) == "Possible CHCl₃"
                         && y.axis.nucleus == "13C"
                         && (peak.y_ppm - 77.16).abs() < 0.9;
-                    let text = format!(
-                        "{}{:.3} / {:.3}",
-                        if solvent {
-                            "CHCl₃?  "
-                        } else if tms {
-                            "TMS?  "
-                        } else {
-                            ""
-                        },
-                        peak.x_ppm,
-                        peak.y_ppm
-                    );
-                    let text = if tms && !selected {
+                    let text = if let Some(m) = manual_tag {
+                        format!("{m}  {:.3} / {:.3}", peak.x_ppm, peak.y_ppm)
+                    } else {
+                        format!(
+                            "{}{:.3} / {:.3}",
+                            if solvent {
+                                "CHCl₃?  "
+                            } else if tms {
+                                "TMS?  "
+                            } else {
+                                ""
+                            },
+                            peak.x_ppm,
+                            peak.y_ppm
+                        )
+                    };
+                    let text = if tms && !selected && manual_tag.is_none() {
                         "TMS?".to_owned()
                     } else {
                         text
@@ -910,7 +961,11 @@ impl canvas::Program<Action> for Plot<'_> {
                             start.y,
                             end.x,
                             end.y,
-                            if selected { ink } else { RULE },
+                            if selected || manual_tag.is_some() {
+                                ink
+                            } else {
+                                RULE
+                            },
                         );
                         labels.push(rect);
                         frame.fill_rectangle(
@@ -918,7 +973,17 @@ impl canvas::Program<Action> for Plot<'_> {
                             rect.size(),
                             Color::WHITE.scale_alpha(0.94),
                         );
-                        label(frame, cx, cy, text, if selected { ink } else { MUTED });
+                        label(
+                            frame,
+                            cx,
+                            cy,
+                            text,
+                            if selected || manual_tag.is_some() {
+                                ink
+                            } else {
+                                MUTED
+                            },
+                        );
                         break;
                     }
                 }
@@ -1547,7 +1612,7 @@ impl<'a> Plot<'a> {
             }
         }
         let mut peaks = Vec::new();
-        let mut add = |ppm: f64, site: Option<&str>, priority: u8| {
+        let mut add = |ppm: f64, site: Option<&str>, manual: bool, priority: u8| {
             let px = x.at_ppm(ppm);
             if !(area.x..=right).contains(&px) {
                 return;
@@ -1558,21 +1623,21 @@ impl<'a> Plot<'a> {
                 .map(|i| data[i].re.max(self.simulation.map_or(0., |s| s[i])))
                 .fold(0., f64::max);
             let rank = (self.selected == Some(ppm), site.is_some(), priority);
-            peaks.push((rank, intensity, ppm, px, site.map(str::to_owned)));
+            peaks.push((rank, intensity, ppm, px, site.map(str::to_owned), manual));
         };
         if self.tool != Tool::Pick {
-            for (ppm, site) in &self.assignments {
-                add(*ppm, Some(site), 2);
+            for (ppm, site, manual) in &self.assignments {
+                add(*ppm, Some(site), *manual, if *manual { 3 } else { 2 });
             }
         }
         // Give the center of a resolved solvent triplet priority over its
         // side lines, which often share the same pixel in a full ¹³C sweep.
         if let Some(center) = carbon_solvent {
-            add(center, None, 1);
+            add(center, None, false, 1);
         }
         if overview {
             for m in self.groups {
-                add(m.ppm, None, 1);
+                add(m.ppm, None, false, 1);
             }
         }
         for &ppm in self.peaks {
@@ -1583,7 +1648,7 @@ impl<'a> Plot<'a> {
                     .iter()
                     .any(|g| (g.ppm - ppm).abs() * x.axis.frequency_mhz <= 16.)
             {
-                add(ppm, None, 0);
+                add(ppm, None, false, 0);
             }
         }
         // Nearby lines can share one pixel and the same collision envelope.
@@ -1598,11 +1663,11 @@ impl<'a> Plot<'a> {
         // Only collapse anchors that are visually unresolved. Do this before
         // placing text so a displaced label cannot hide its neighbor's anchor.
         let mut anchors: Vec<f32> = Vec::new();
-        peaks.retain(|&(rank, _, _, px, _)| {
+        peaks.retain(|&(rank, _, _, px, _, _)| {
             // Overview multiplets can remain distinct even at two pixels.
             // Keep the wider exclusion for individual lines of a multiplet.
             let separation = match rank.2 {
-                2 => 0.,
+                3 | 2 => 0.,
                 1 => 2.,
                 _ => 8.,
             };
@@ -1615,7 +1680,7 @@ impl<'a> Plot<'a> {
         let mut requests = Vec::new();
         let mut values = Vec::new();
         let mut used_tags = vec![false; self.signal_tags.len()];
-        for (_, intensity, ppm, px, site) in &peaks {
+        for (_, intensity, ppm, px, site, is_manual) in &peaks {
             let (ppm, px) = (*ppm, *px);
             let user_tag = self
                 .signal_tags
@@ -1629,7 +1694,16 @@ impl<'a> Plot<'a> {
             let (tag, color) = if let Some(tag) = user_tag {
                 (tag, PREVIEW)
             } else if let Some(site) = site.as_deref() {
-                (site, if site.ends_with('?') { MUTED } else { BLUE })
+                (
+                    site,
+                    if *is_manual {
+                        COMPONENT
+                    } else if site.ends_with('?') {
+                        MUTED
+                    } else {
+                        BLUE
+                    },
+                )
             } else if carbon_solvent.is_some_and(|center| (ppm - center).abs() < 0.02) {
                 ("CDCl₃?", MUTED)
             } else {
@@ -1926,6 +2000,7 @@ mod tests {
             groups: &[],
             signal_tags: vec![],
             assignments: vec![],
+            manual_cross: vec![],
             simulation: None,
             component: None,
             fit_offset: 0,
@@ -2134,7 +2209,7 @@ mod tests {
         };
         let cache = canvas::Cache::new();
         let mut plot = plot(&data, &cache);
-        plot.assignments = vec![(data.axes[0].ppm(500), "C3".into())];
+        plot.assignments = vec![(data.axes[0].ppm(500), "C3".into(), false)];
         let mut state = State::default();
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(840., 468.));
         let mut move_to = |x| {
@@ -2192,7 +2267,7 @@ mod tests {
             ppm
         };
         assert_eq!(click(&plot), center);
-        plot.assignments = vec![(center + 0.001, "C3".into())];
+        plot.assignments = vec![(center + 0.001, "C3".into(), false)];
         assert_eq!(click(&plot), center + 0.001);
         plot.view.x = [0.49, 0.51];
         assert!((click(&plot) - (center - 0.00125)).abs() < 1e-6);

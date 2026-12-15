@@ -131,6 +131,7 @@ impl Workspace {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let mut diastereotopic_atoms: Vec<u64> = Vec::new();
                     if let Some(a) = &d.analysis {
                         let mut seen = std::collections::HashSet::new();
                         labels.retain_mut(|(id, name, shift)| {
@@ -147,6 +148,9 @@ impl Workspace {
                             if let (Some(first), Some(second)) = (sites.next(), sites.next()) {
                                 name.push_str(" a/b");
                                 *shift = Some(format!("{first:.3}/{second:.3}"));
+                                if !diastereotopic_atoms.contains(id) {
+                                    diastereotopic_atoms.push(*id);
+                                }
                             }
                             if a.conflict() {
                                 name.push('?');
@@ -157,13 +161,93 @@ impl Workspace {
                     let mut via_hsqc = false;
                     if one && d.spectrum.axes[0].nucleus == "13C" && d.analysis.is_none() {
                         for &ppm in &d.peaks {
-                            if let Some(id) = self.linked_site(d, ppm, None)
+                            if d.manual_assignments_at(ppm, None).is_empty()
+                                && let Some(id) = self.linked_site(d, ppm, None)
                                 && let Some((_, name, shift)) =
                                     labels.iter_mut().find(|(site, _, _)| *site == id)
                             {
                                 via_hsqc = true;
                                 *shift = Some(format!("δ {ppm:.3}"));
                                 name.push('?');
+                            }
+                        }
+                    }
+                    let mut manual_atoms: Vec<u64> = Vec::new();
+                    for entry in &d.manual_assignments {
+                        if !manual_atoms.contains(&entry.atom_id) {
+                            manual_atoms.push(entry.atom_id);
+                        }
+                    }
+                    for &atom_id in &manual_atoms {
+                        let entries = d.manual_assignments_for_atom(atom_id);
+                        let (mut name, shift_text) = (self.site_name(atom_id), {
+                            if one {
+                                let shifts: Vec<f64> = entries
+                                    .iter()
+                                    .filter(|e| e.indirect_ppm.is_none())
+                                    .map(|e| e.ppm)
+                                    .collect();
+                                if shifts.len() >= 2 && m.is_ch2(atom_id) {
+                                    if !diastereotopic_atoms.contains(&atom_id) {
+                                        diastereotopic_atoms.push(atom_id);
+                                    }
+                                    (
+                                        Some("a/b"),
+                                        Some(format!("{:.3}/{:.3}", shifts[0], shifts[1])),
+                                    )
+                                } else if let Some(&first) = shifts.first() {
+                                    diastereotopic_atoms.retain(|&id| id != atom_id);
+                                    (None, Some(format!("δ {first:.3}")))
+                                } else {
+                                    diastereotopic_atoms.retain(|&id| id != atom_id);
+                                    (None, None)
+                                }
+                            } else {
+                                let pairs: Vec<(f64, f64)> = entries
+                                    .iter()
+                                    .filter_map(|e| e.indirect_ppm.map(|y| (e.ppm, y)))
+                                    .collect();
+                                if let Some(&(fx, fy)) = pairs.first() {
+                                    let extra = if pairs.len() > 1 {
+                                        format!(" +{}", pairs.len() - 1)
+                                    } else {
+                                        String::new()
+                                    };
+                                    (None, Some(format!("{fx:.2}/{fy:.1}{extra}")))
+                                } else {
+                                    (None, None)
+                                }
+                            }
+                        });
+                        if let Some(suffix) = shift_text.0 {
+                            name.push(' ');
+                            name.push_str(suffix);
+                        }
+                        if let Some(slot) = labels.iter_mut().find(|(id, _, _)| *id == atom_id) {
+                            slot.1 = name;
+                            slot.2 = shift_text.1;
+                        } else {
+                            labels.push((atom_id, name, shift_text.1));
+                        }
+                    }
+                    let mut symmetric: Vec<u64> = Vec::new();
+                    if let Some(focused) = self.focused_atom() {
+                        let canon = m.canonical_assignment_atom(focused).unwrap_or(focused);
+                        symmetric = m.symmetric_partners(canon);
+                        if let Some(pred) = predicted {
+                            for ids in &pred.atom_ids {
+                                if ids.contains(&canon) {
+                                    for &id in ids {
+                                        if id != canon
+                                            && m.atoms
+                                                .iter()
+                                                .any(|a| a.id == id && a.element != "H")
+                                            && !symmetric.contains(&id)
+                                        {
+                                            symmetric.push(id);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -228,11 +312,56 @@ impl Workspace {
                             }
                         }
                     }
+                    if self.assign_mode {
+                        let target_desc = match (one, self.selected, self.indirect_selected) {
+                            (true, Some(p), _) => format!("{:.3} ppm", d.manual_anchor_1d(p)),
+                            (false, Some(x), Some(y)) => format!("{x:.3} / {y:.3} ppm"),
+                            _ => "selected signal".into(),
+                        };
+                        let banner = container(
+                            row![
+                                txt(
+                                    format!("Assigning {target_desc} · click an atom"),
+                                    12.,
+                                    TEAL
+                                )
+                                .font(MED)
+                                .width(Fill),
+                                button(txt("Done", 12., TEAL).font(MED))
+                                    .padding([3, 8])
+                                    .style(flat(false))
+                                    .on_press(Msg::ToggleAssignMode),
+                            ]
+                            .align_y(Center)
+                            .spacing(6),
+                        )
+                        .padding([6, 9])
+                        .width(Fill)
+                        .style(|_| {
+                            container::Style::default().background(TEAL_PALE).border(
+                                Border::default()
+                                    .rounded(5)
+                                    .width(1)
+                                    .color(TEAL.scale_alpha(0.4)),
+                            )
+                        });
+                        items = items.push(banner);
+                    }
+                    let has_manual = !manual_atoms.is_empty();
+                    let has_diastereo = !diastereotopic_atoms.is_empty();
+                    let has_selected_symmetric = self.atom.is_some_and(|sel| {
+                        let canon = m.canonical_assignment_atom(sel).unwrap_or(sel);
+                        !m.symmetric_partners(canon).is_empty()
+                    });
                     let drawing = molecule::Drawing {
                         molecule: m,
                         selected: self.focused_atom(),
                         focus: self.structure_part,
                         labels,
+                        manual: manual_atoms,
+                        diastereotopic: diastereotopic_atoms,
+                        symmetric,
+                        assign_mode: self.assign_mode,
                     };
                     let h = if self.large_structure {
                         drawing
@@ -248,6 +377,19 @@ impl Workspace {
                         molecule::Action::Select(id) => Msg::Atom(id),
                         molecule::Action::Hover(id) => Msg::Hover(None, id),
                     }));
+                    let mut legend_parts = Vec::new();
+                    if has_manual {
+                        legend_parts.push("Teal · user-assigned");
+                    }
+                    if has_diastereo {
+                        legend_parts.push("Purple ring · CH₂ a/b");
+                    }
+                    if has_selected_symmetric {
+                        legend_parts.push("Blue ring · constitutionally equivalent");
+                    }
+                    if !legend_parts.is_empty() {
+                        items = items.push(sub(legend_parts.join(" · ")));
+                    }
                     if via_hsqc {
                         items = items.push(sub("δ on marked sites · tentative via HSQC"));
                     }
@@ -963,31 +1105,36 @@ impl Workspace {
                                         ].spacing(2).into();
                                         hint(legend,"Black measured · blue fit · purple site contribution. Coupling can give negative values. Site only rescales this inset.")
                                     } else {
-                                        txt(
-                                        if line {
-                                            if d.origin(p) != "Unexplained" {
-                                                d.origin(p).to_owned()
-                                            } else if d.picks.manual(p) {
-                                                "Manual".into()
-                                            } else {
-                                                "Auto".into()
-                                            }
+                                        let manual_label =
+                                            d.format_manual_atoms(p, None, self.molecule.as_ref());
+                                        let (badge_text, badge_color) = if let Some(m) = manual_label
+                                        {
+                                            (format!("Manual · {m}"), TEAL)
+                                        } else if line {
+                                            (
+                                                if d.origin(p) != "Unexplained" {
+                                                    d.origin(p).to_owned()
+                                                } else if d.picks.manual(p) {
+                                                    "Manual".into()
+                                                } else {
+                                                    "Auto".into()
+                                                },
+                                                MUTED,
+                                            )
                                         } else if let Some(site) = &fitted_site {
-                                            format!("Model · {site}")
+                                            (format!("Model · {site}"), MUTED)
                                         } else if let Some(tag) = d.signal_tag(p) {
-                                            tag.label().to_owned()
+                                            (tag.label().to_owned(), WARN)
                                         } else if d.origin(p) != "Unexplained" {
-                                            d.origin(p).to_owned()
+                                            (d.origin(p).to_owned(), MUTED)
                                         } else if let Some(g) = group {
-                                            pattern(d.display_multiplet_code(g)).to_owned()
+                                            (pattern(d.display_multiplet_code(g)).to_owned(), MUTED)
                                         } else if missing.is_some() {
-                                            "Incomplete".to_owned()
+                                            ("Incomplete".to_owned(), WARN)
                                         } else {
-                                            String::new()
-                                        },
-                                        13.,
-                                        MUTED
-                                    ).into()
+                                            (String::new(), MUTED)
+                                        };
+                                        txt(badge_text, 13., badge_color).into()
                                     }
                                 ]
                                 .spacing(5)
@@ -1144,6 +1291,7 @@ impl Workspace {
                         {
                             if d.spectrum.axes[0].nucleus == "13C"
                                 && d.analysis.is_none()
+                                && d.manual_assignments_at(p, None).is_empty()
                                 && let Some(id) = self.linked_site(d, p, None)
                             {
                                 items = items.push(txt(
@@ -1229,9 +1377,91 @@ impl Workspace {
                         }
                         if self.hover.is_none()
                             && matches!(self.sheet, Sheet::Signals | Sheet::Peaks)
+                            && let Some((tag_anchor, _)) = d.resolvable_manual_target(p, None)
                         {
-                            let tag_anchor = group.map_or(p, |g| g.ppm);
                             let current_tag = d.signal_tag(tag_anchor);
+                            if self.molecule.is_some() && current_tag.is_none() {
+                                let assigned_ids = d.manual_assignments_at(tag_anchor, None);
+                                let mut assign_row = row![].spacing(5).align_y(Center);
+                                for atom_id in assigned_ids {
+                                    let ab = d.manual_diastereotopic_label(
+                                        atom_id,
+                                        tag_anchor,
+                                        self.molecule.as_ref(),
+                                    );
+                                    let chip_label = match ab {
+                                        Some(s) => format!("{} ({s}) ×", self.site_name(atom_id)),
+                                        None => format!("{} ×", self.site_name(atom_id)),
+                                    };
+                                    assign_row = assign_row.push(hint(
+                                        button(txt(chip_label, 12., TEAL).font(MED))
+                                            .padding([4, 8])
+                                            .style(|_, s| button::Style {
+                                                background: Some(
+                                                    match s {
+                                                        button::Status::Hovered => color!(0xc5ede3),
+                                                        _ => TEAL_PALE,
+                                                    }
+                                                    .into(),
+                                                ),
+                                                text_color: TEAL,
+                                                border: Border::default()
+                                                    .rounded(5)
+                                                    .width(1)
+                                                    .color(TEAL.scale_alpha(0.45)),
+                                                ..Default::default()
+                                            })
+                                            .on_press(Msg::ClearManualAssignment(
+                                                tag_anchor, None, atom_id,
+                                            )),
+                                        "Remove this manual assignment",
+                                    ));
+                                }
+                                let toggle_btn = button(
+                                    txt(
+                                        if self.assign_mode {
+                                            "Done assigning"
+                                        } else {
+                                            "Assign to atom"
+                                        },
+                                        12.,
+                                        if self.assign_mode { WHITE } else { TEAL },
+                                    )
+                                    .font(MED),
+                                )
+                                .padding([5, 9])
+                                .style({
+                                    let on = self.assign_mode;
+                                    move |_, s| button::Style {
+                                        background: Some(
+                                            if on {
+                                                match s {
+                                                    button::Status::Hovered => color!(0x006556),
+                                                    _ => TEAL,
+                                                }
+                                            } else {
+                                                match s {
+                                                    button::Status::Hovered => TEAL_PALE,
+                                                    _ => PANEL,
+                                                }
+                                            }
+                                            .into(),
+                                        ),
+                                        text_color: if on { WHITE } else { TEAL },
+                                        border: Border::default()
+                                            .rounded(5)
+                                            .width(1)
+                                            .color(TEAL.scale_alpha(if on { 0.85 } else { 0.35 })),
+                                        ..Default::default()
+                                    }
+                                })
+                                .on_press(Msg::ToggleAssignMode);
+                                assign_row = assign_row.push(hint(
+                                    toggle_btn,
+                                    "Click an atom on the structure to pin this signal (click CH₂ twice for diastereotopic a/b)",
+                                ));
+                                items = items.push(hair()).push(assign_row.wrap());
+                            }
                             let mut tags = row![chip(
                                 "Analyte",
                                 Msg::TagSignal(tag_anchor, None),
@@ -1381,12 +1611,89 @@ impl Workspace {
                                     Msg::Follow(self.active, parent.x_ppm, Some(parent.y_ppm)),
                                     false,
                                 ));
+                        } else if let Some(manual_text) =
+                            d.format_manual_atoms(x, Some(y), self.molecule.as_ref())
+                        {
+                            items = items.push(
+                                txt(format!("Assigned · {manual_text}"), 13., TEAL).font(MED),
+                            );
                         } else if let Some(id) = self.linked_site(d, x, Some(y)) {
                             items = items.push(txt(
                                 format!("Near the ¹H fit for {} (±0.015 ppm)", self.site_name(id)),
                                 13.,
                                 BLUE,
                             ));
+                        }
+                        if self.molecule.is_some() {
+                            let assigned_ids = d.manual_assignments_at(x, Some(y));
+                            let mut assign_row = row![].spacing(5).align_y(Center);
+                            for atom_id in assigned_ids {
+                                assign_row = assign_row.push(hint(
+                                    button(
+                                        txt(format!("{} ×", self.site_name(atom_id)), 12., TEAL)
+                                            .font(MED),
+                                    )
+                                    .padding([4, 8])
+                                    .style(|_, s| button::Style {
+                                        background: Some(
+                                            match s {
+                                                button::Status::Hovered => color!(0xc5ede3),
+                                                _ => TEAL_PALE,
+                                            }
+                                            .into(),
+                                        ),
+                                        text_color: TEAL,
+                                        border: Border::default()
+                                            .rounded(5)
+                                            .width(1)
+                                            .color(TEAL.scale_alpha(0.45)),
+                                        ..Default::default()
+                                    })
+                                    .on_press(Msg::ClearManualAssignment(x, Some(y), atom_id)),
+                                    "Remove this manual assignment",
+                                ));
+                            }
+                            let on = self.assign_mode;
+                            assign_row = assign_row.push(hint(
+                                button(
+                                    txt(
+                                        if on {
+                                            "Done assigning"
+                                        } else {
+                                            "Assign to atom"
+                                        },
+                                        12.,
+                                        if on { WHITE } else { TEAL },
+                                    )
+                                    .font(MED),
+                                )
+                                .padding([5, 9])
+                                .style(move |_, s| button::Style {
+                                    background: Some(
+                                        if on {
+                                            match s {
+                                                button::Status::Hovered => color!(0x006556),
+                                                _ => TEAL,
+                                            }
+                                        } else {
+                                            match s {
+                                                button::Status::Hovered => TEAL_PALE,
+                                                _ => PANEL,
+                                            }
+                                        }
+                                        .into(),
+                                    ),
+                                    text_color: if on { WHITE } else { TEAL },
+                                    border: Border::default()
+                                        .rounded(5)
+                                        .width(1)
+                                        .color(TEAL.scale_alpha(if on { 0.85 } else { 0.35 })),
+                                    ..Default::default()
+                                })
+                                .on_press(Msg::ToggleAssignMode),
+                                "Click an atom on the structure to pin this cross-peak",
+                            ));
+                            items = items.push(assign_row.wrap());
                         }
                         items = items
                             .push(pair("Direct · F2", format!("{x:.4} ppm")))

@@ -138,6 +138,7 @@ impl Workspace {
         self.selected = s.selected;
         self.indirect_selected = s.indirect_selected;
         self.j_draft = None;
+        self.assign_mode = false;
         self.atom = s.atom;
         self.simulation = s.draft;
         self.spin_library = s.spin_library;

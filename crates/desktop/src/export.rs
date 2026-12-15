@@ -396,12 +396,19 @@ fn linked_experiments(out: &mut String, w: &Workspace) {
                 write!(out, "{:.1}\t", p.height.abs() * 100. / max).unwrap();
             }
             let note = cross_note(d, x, y);
+            let manual = d.format_manual_atoms(x, Some(y), w.molecule.as_ref());
             if !note.is_empty() {
-                writeln!(out, "{note}").unwrap();
+                if let Some(m) = manual {
+                    writeln!(out, "Manual: {m} · {note}").unwrap();
+                } else {
+                    writeln!(out, "{note}").unwrap();
+                }
                 continue;
             }
             let mut notes = Vec::new();
-            if let Some(id) = links.linked_site(d, x, Some(y)) {
+            if let Some(m) = manual {
+                notes.push(format!("Manual: {m}"));
+            } else if let Some(id) = links.linked_site(d, x, Some(y)) {
                 notes.push(format!(
                     "Near ¹H fit for {}",
                     site_name(w.molecule.as_ref(), id)
@@ -959,6 +966,9 @@ fn text_report(
             if let Some(missing) = missing {
                 notes.push(missing.note());
             }
+            if let Some(manual) = d.format_manual_atoms(m.ppm, None, molecule) {
+                notes.push(format!("Manual: {manual}"));
+            }
             if let Some(tag) = d.signal_tag(m.ppm) {
                 notes.push(format!("{} (tagged)", tag.label()));
             } else if reading.origin != "Unexplained" {
@@ -1044,6 +1054,43 @@ fn text_report(
             a.prediction.revision
         )
         .unwrap();
+    }
+    if !d.manual_assignments.is_empty() {
+        out.push_str("\nManual assignments (user-confirmed)\n");
+        let mut entries: Vec<&crate::work::ManualAssignment> =
+            d.manual_assignments.iter().collect();
+        entries.sort_by(|a, b| {
+            b.ppm
+                .total_cmp(&a.ppm)
+                .then_with(|| a.atom_id.cmp(&b.atom_id))
+        });
+        if d.spectrum.axes.len() == 2 {
+            out.push_str("Atom\tF2 (ppm)\tF1 (ppm)\n");
+            for e in entries {
+                let name = site_name(molecule, e.atom_id);
+                let y = e
+                    .indirect_ppm
+                    .map_or_else(|| "—".into(), |v| format!("{v:.4}"));
+                writeln!(out, "{name}\t{:.4}\t{y}", e.ppm).unwrap();
+            }
+        } else {
+            out.push_str("Atom\tShift (ppm)\tPattern\tJ (Hz)\n");
+            for e in entries {
+                let mut name = site_name(molecule, e.atom_id);
+                if let Some(ab) = d.manual_diastereotopic_label(e.atom_id, e.ppm, molecule) {
+                    name.push_str(&format!(" ({ab})"));
+                }
+                let (pat, j) = d.group(e.ppm).map_or_else(
+                    || ("—".to_owned(), "—".to_owned()),
+                    |g| {
+                        let p = d.display_multiplet_code(g).to_owned();
+                        let j = d.display_j_text(g, 2).unwrap_or_else(|| "—".into());
+                        (p, j)
+                    },
+                );
+                writeln!(out, "{name}\t{:.4}\t{pat}\t{j}", e.ppm).unwrap();
+            }
+        }
     }
     if let Some(a) = &d.analysis {
         let fit = &a.fit;
@@ -1849,6 +1896,7 @@ mod tests {
             linked: false,
             signal_tags: vec![],
             multiplet_overrides: vec![],
+            manual_assignments: vec![],
         };
         let (name, bytes) = encode(&d, false, "", None);
         assert_eq!(name, "HSQC-spectrum.csv");

@@ -222,3 +222,61 @@ fn mol_isotope_offsets_and_absolute_properties() {
     assert_eq!(iso.predict("1H").unwrap().system.spins[0].count, 4);
     assert!(parse(input.trim_end_matches("M  END")).is_err());
 }
+
+#[test]
+fn symmetric_partners_and_ch2_detection() {
+    // Ethyl acetoacetate: all 9 heavy atoms are topologically distinct, 2 CH2 carbons.
+    let eaa = parse("CC(=O)CC(=O)OCC").unwrap();
+    for a in &eaa.atoms {
+        assert!(
+            eaa.symmetric_partners(a.id).is_empty(),
+            "unexpected partner for {}{}",
+            a.element,
+            a.id
+        );
+    }
+    let ch2: Vec<u64> = eaa
+        .atoms
+        .iter()
+        .filter(|a| eaa.is_ch2(a.id))
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(ch2.len(), 2);
+
+    // para-Xylene: Kekule-normalized aromatic ring yields 2 equivalent methyls,
+    // 2 equivalent ipso carbons, and 4 equivalent ring CH carbons.
+    let xylene = parse("Cc1ccc(C)cc1").unwrap();
+    let methyls: Vec<u64> = xylene
+        .atoms
+        .iter()
+        .filter(|a| xylene.total_hydrogens(a.id) == 3)
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(methyls.len(), 2);
+    assert_eq!(xylene.symmetric_partners(methyls[0]), vec![methyls[1]]);
+
+    let ring_ch: Vec<u64> = xylene
+        .atoms
+        .iter()
+        .filter(|a| xylene.total_hydrogens(a.id) == 1)
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(ring_ch.len(), 4);
+    assert_eq!(xylene.symmetric_partners(ring_ch[0]).len(), 3);
+
+    // tert-Butanol: 3 equivalent methyl carbons.
+    let tbuoh = parse("CC(C)(C)O").unwrap();
+    let tbu_me: Vec<u64> = tbuoh
+        .atoms
+        .iter()
+        .filter(|a| tbuoh.total_hydrogens(a.id) == 3)
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(tbu_me.len(), 3);
+    assert_eq!(tbuoh.symmetric_partners(tbu_me[0]).len(), 2);
+
+    // Co-drawn cyclohexane and cyclopentane must NOT merge across components.
+    let rings = parse("C1CCCCC1.C1CCCC1").unwrap();
+    assert_eq!(rings.symmetric_partners(rings.atoms[0].id).len(), 5);
+    assert_eq!(rings.symmetric_partners(rings.atoms[6].id).len(), 4);
+}

@@ -28,6 +28,8 @@ const PANEL: Color = color!(0xf6f8fb);
 const WHITE: Color = Color::WHITE;
 const BLUE: Color = color!(0x245eea);
 const PALE: Color = color!(0xeaf1ff);
+const TEAL: Color = color!(0x007c69);
+const TEAL_PALE: Color = color!(0xdff5ef);
 const WARN: Color = color!(0x864607);
 const RED: Color = color!(0xb43145);
 const VIOLET: Color = color!(0x8051bb);
@@ -195,12 +197,17 @@ fn check<'a>(name: &str, active: bool, action: Msg, c: Color) -> El<'a> {
     .into()
 }
 fn status_text<'a>(s: &str) -> El<'a> {
-    let c = if s.starts_with("Opened")
+    let c = if s.starts_with("Assigning ") || s.starts_with("Assigned ") {
+        TEAL
+    } else if s.starts_with("Opened")
         || s.starts_with("Fit complete")
         || s.starts_with("Example")
         || s.ends_with("restored")
         || s.starts_with("Screened")
         || s.starts_with("Spectrum updated")
+        || s.starts_with("Unassigned")
+        || s.starts_with("Reassigned")
+        || s.starts_with("Cleared manual")
     {
         MUTED
     } else {
@@ -612,28 +619,73 @@ impl Workspace {
                 signal_tags: d.tagged_intervals(),
                 cross: &d.cross,
                 secondary_start: d.secondary_start,
-                assignments: d
-                    .analysis
-                    .iter()
-                    .filter(|_| self.sheet != Sheet::Couplings)
-                    .filter(|_| mixture.is_none())
-                    .flat_map(|a| {
-                        a.fit
-                            .system
-                            .spins
+                assignments: {
+                    let tol = d.annotation_tol();
+                    let mut out: Vec<(f64, String, bool)> = Vec::new();
+                    let mut seen_manual: Vec<f64> = Vec::new();
+                    if s.axes.len() == 1 {
+                        for m in &d.manual_assignments {
+                            if m.indirect_ppm.is_some() {
+                                continue;
+                            }
+                            if seen_manual.iter().any(|&p| (p - m.ppm).abs() <= tol) {
+                                continue;
+                            }
+                            seen_manual.push(m.ppm);
+                            if let Some(label) =
+                                d.format_manual_atoms(m.ppm, None, self.molecule.as_ref())
+                            {
+                                out.push((m.ppm, label, true));
+                            }
+                        }
+                    }
+                    if self.sheet != Sheet::Couplings
+                        && mixture.is_none()
+                        && let Some(a) = &d.analysis
+                    {
+                        for (i, x) in a.fit.system.spins.iter().enumerate() {
+                            if a.fit.support[i] < 0.4 {
+                                continue;
+                            }
+                            let site_atom = a.prediction.atom_ids[i][0];
+                            if d.manual_assignments_at(x.ppm, None).contains(&site_atom) {
+                                continue;
+                            }
+                            let mut label = crate::simulation::site_label(self, &a.prediction, i);
+                            if a.conflict() {
+                                label.push('?');
+                            }
+                            out.push((x.ppm, label, false));
+                        }
+                    }
+                    out
+                },
+                manual_cross: if s.axes.len() == 2 {
+                    let tol = d.annotation_tol();
+                    let y_tol = d.indirect_annotation_tol();
+                    let mut seen: Vec<(f64, f64)> = Vec::new();
+                    let mut out = Vec::new();
+                    for m in &d.manual_assignments {
+                        let Some(y) = m.indirect_ppm else {
+                            continue;
+                        };
+                        if seen
                             .iter()
-                            .enumerate()
-                            .filter(|(i, _)| a.fit.support[*i] >= 0.4)
-                            .map(|(i, x)| {
-                                let mut label =
-                                    crate::simulation::site_label(self, &a.prediction, i);
-                                if a.conflict() {
-                                    label.push('?');
-                                }
-                                (x.ppm, label)
-                            })
-                    })
-                    .collect(),
+                            .any(|&(sx, sy)| (sx - m.ppm).abs() <= tol && (sy - y).abs() <= y_tol)
+                        {
+                            continue;
+                        }
+                        seen.push((m.ppm, y));
+                        if let Some(label) =
+                            d.format_manual_atoms(m.ppm, Some(y), self.molecule.as_ref())
+                        {
+                            out.push((m.ppm, y, label));
+                        }
+                    }
+                    out
+                } else {
+                    Vec::new()
+                },
                 peaks: if self.hide_labels { &[] } else { &d.peaks },
                 auto_cutoff: d.picks.threshold,
                 peak_percent: d.picks.percent,

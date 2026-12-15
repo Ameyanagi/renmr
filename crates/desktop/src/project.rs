@@ -2,8 +2,8 @@
 use crate::{
     export, plot,
     work::{
-        AreaBasis, Document, MultipletOverride, ReferenceMarker, SavedMeasurements, SignalTag,
-        Workspace,
+        AreaBasis, Document, ManualAssignment, MultipletOverride, ReferenceMarker,
+        SavedMeasurements, SignalTag, Workspace,
     },
 };
 use renmr::{
@@ -112,6 +112,8 @@ struct SavedDoc {
     signal_tags: Vec<(f64, SignalTag)>,
     #[serde(default)]
     multiplet_overrides: Vec<MultipletOverride>,
+    #[serde(default)]
+    manual_assignments: Vec<ManualAssignment>,
     integral_units: Option<usize>,
     integral_basis: SavedAreaBasis,
     region_reference: Option<usize>,
@@ -253,6 +255,7 @@ pub(crate) fn prepare_save(w: &Workspace) -> Result<PendingSave> {
             },
             signal_tags: d.signal_tags.clone(),
             multiplet_overrides: d.multiplet_overrides.clone(),
+            manual_assignments: d.manual_assignments.clone(),
             integral_units: d.integral_units,
             integral_basis: d.integral_basis.into(),
             region_reference: d.region_reference,
@@ -390,6 +393,18 @@ pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
                 return Err(format!("Invalid multiplet override in experiment {label}."));
             }
         }
+        if saved.manual_assignments.len() > 2048 {
+            return Err(format!(
+                "Too many manual assignments in experiment {label}."
+            ));
+        }
+        for ma in &saved.manual_assignments {
+            if !ma.ppm.is_finite() || ma.indirect_ppm.is_some_and(|y| !y.is_finite()) {
+                return Err(format!(
+                    "Invalid manual assignment coordinate in experiment {label}."
+                ));
+            }
+        }
     }
 
     let datasets = read_datasets(bytes, manifest.docs.len())?;
@@ -441,6 +456,15 @@ pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
             }
         }
 
+        let is_2d = doc.spectrum.axes.len() == 2;
+        for ma in &saved.manual_assignments {
+            if ma.indirect_ppm.is_some() != is_2d {
+                return Err(format!(
+                    "Manual assignment dimensionality mismatch in experiment {label}."
+                ));
+            }
+        }
+
         if let Some(note) = doc.restore_measurements(SavedMeasurements {
             edits: saved.pick_edits,
             custom_ranges: saved.custom_ranges,
@@ -449,6 +473,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<RestoredStudy> {
             custom_groups: saved.custom_groups,
             signal_tags: saved.signal_tags,
             multiplet_overrides: saved.multiplet_overrides,
+            manual_assignments: saved.manual_assignments,
             regions: saved.regions,
             area_units: saved.area_units,
             area_basis: saved.area_basis.into(),
@@ -621,5 +646,261 @@ mod tests {
         assert_eq!(target.docs[two_d].cross.len(), expected_cross);
         assert!(target.docs[0].parked.edits.is_empty());
         assert!(target.simulation.edits.is_empty());
+    }
+
+    #[test]
+    fn manual_click_assignments_diastereotopic_and_study_roundtrip() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let mol = w.molecule.as_ref().expect("demo structure").clone();
+        // Find a CH2 carbon, a CH3 carbon, and a carbonyl oxygen on ethyl acetoacetate.
+        let ch2_id = mol
+            .atoms
+            .iter()
+            .find(|a| mol.is_ch2(a.id))
+            .expect("CH2 carbon")
+            .id;
+        let ch3_id = mol
+            .atoms
+            .iter()
+            .find(|a| a.element == "C" && mol.total_hydrogens(a.id) == 3)
+            .expect("CH3 carbon")
+            .id;
+        let o_id = mol
+            .atoms
+            .iter()
+            .find(|a| a.element == "O" && mol.total_hydrogens(a.id) == 0)
+            .expect("carbonyl oxygen")
+            .id;
+
+        // Pick three distinct 1H signals from ethyl acetoacetate.
+        assert!(w.docs[0].groups.len() >= 3);
+        let sig_a = w.docs[0].groups[0].ppm;
+        let sig_b = w.docs[0].groups[1].ppm;
+        let sig_c = w.docs[0].groups[2].ppm;
+
+        // Select sig_a and enter assign mode.
+        let _ = w.update(Msg::Plot(plot::Action::Select(sig_a)));
+        let _ = w.update(Msg::ToggleAssignMode);
+        assert!(w.assign_mode);
+
+        // Clicking carbonyl O (0 H) in 1H is refused.
+        let _ = w.update(Msg::Atom(o_id));
+        assert!(w.docs[0].manual_assignments.is_empty());
+        assert!(w.status.contains("has no attached ¹H"), "{}", w.status);
+
+        // Assign sig_a and sig_b to the same CH2 carbon (diastereotopic a/b pair).
+        let _ = w.update(Msg::Atom(ch2_id));
+        let _ = w.update(Msg::Plot(plot::Action::Select(sig_b)));
+        let _ = w.update(Msg::Atom(ch2_id));
+        assert_eq!(w.docs[0].manual_assignments.len(), 2);
+        assert_eq!(
+            w.docs[0].manual_diastereotopic_label(ch2_id, sig_a, w.molecule.as_ref()),
+            Some("a")
+        );
+        assert_eq!(
+            w.docs[0].manual_diastereotopic_label(ch2_id, sig_b, w.molecule.as_ref()),
+            Some("b")
+        );
+
+        // Third distinct 1H shift on the same CH2 is refused.
+        let _ = w.update(Msg::Plot(plot::Action::Select(sig_c)));
+        let _ = w.update(Msg::Atom(ch2_id));
+        assert_eq!(w.docs[0].manual_assignments.len(), 2);
+        assert!(
+            w.status.contains("already has two diastereotopic"),
+            "{}",
+            w.status
+        );
+
+        // Assign sig_c to CH3, then exit assign mode with Esc.
+        let _ = w.update(Msg::Atom(ch3_id));
+        assert_eq!(w.docs[0].manual_assignments.len(), 3);
+        let _ = w.update(Msg::Escape);
+        assert!(!w.assign_mode);
+
+        // Outside assign mode, clicking the diastereotopic CH2 atom cycles between a and b.
+        let _ = w.update(Msg::Atom(ch2_id));
+        assert_eq!(w.selected, Some(sig_a));
+        let _ = w.update(Msg::Atom(ch2_id));
+        assert_eq!(w.selected, Some(sig_b));
+        let _ = w.update(Msg::Atom(ch2_id));
+        assert_eq!(w.selected, Some(sig_a));
+
+        // Report includes dedicated user-confirmed manual assignments section with (a) and (b).
+        let (_, report_bytes) = export::workspace_report(&w);
+        let report = String::from_utf8(report_bytes).expect("utf-8 report");
+        assert!(report.contains("Manual assignments (user-confirmed)"));
+        assert!(report.contains(&format!("C{ch2_id} (a)")));
+        assert!(report.contains(&format!("C{ch2_id} (b)")));
+
+        // Also assign a 2D HSQC cross-peak.
+        let two_d = w
+            .docs
+            .iter()
+            .position(|d| d.spectrum.axes.len() == 2)
+            .expect("2D HSQC");
+        w.select(two_d);
+        let c0 = w.docs[two_d].cross[0];
+        let _ = w.update(Msg::Plot(plot::Action::CrossPeak(c0.x_ppm, c0.y_ppm)));
+        let _ = w.update(Msg::ToggleAssignMode);
+        let _ = w.update(Msg::Atom(ch2_id));
+        assert_eq!(w.docs[two_d].manual_assignments.len(), 1);
+        let _ = w.update(Msg::Escape);
+
+        // Save and reopen .renmr study: both 1D diastereotopic and 2D manual assignments persist.
+        let (_, bytes) = save(&w).expect("save study with manual assignments");
+        let mut reopened = Workspace::default();
+        reopened.apply_study(load(&bytes).expect("load study with manual assignments"));
+        assert_eq!(reopened.docs[0].manual_assignments.len(), 3);
+        assert_eq!(
+            reopened.docs[0].manual_diastereotopic_label(ch2_id, sig_a, reopened.molecule.as_ref()),
+            Some("a")
+        );
+        assert_eq!(
+            reopened.docs[0].manual_diastereotopic_label(ch2_id, sig_b, reopened.molecule.as_ref()),
+            Some("b")
+        );
+        assert_eq!(reopened.docs[two_d].manual_assignments.len(), 1);
+        assert_eq!(reopened.docs[two_d].manual_assignments[0].atom_id, ch2_id);
+
+        // Tagging a manually assigned signal as Solvent clears its manual assignment; Undo restores it.
+        reopened.select(0);
+        let _ = reopened.update(Msg::TagSignal(sig_c, Some(SignalTag::Solvent)));
+        assert!(
+            reopened.docs[0]
+                .manual_assignments_at(sig_c, None)
+                .is_empty()
+        );
+        let _ = reopened.update(Msg::Restore);
+        assert_eq!(
+            reopened.docs[0].manual_assignments_at(sig_c, None),
+            vec![ch3_id]
+        );
+
+        // Changing structure clears manual assignments; Undo restores them.
+        reopened.replace_structure("CCO".into());
+        assert!(reopened.docs[0].manual_assignments.is_empty());
+        let _ = reopened.update(Msg::Restore);
+        assert_eq!(reopened.docs[0].manual_assignments.len(), 3);
+    }
+
+    #[test]
+    fn manual_assignment_guards_predicted_shifts_hsqc_reprocess_and_corrupt_load() {
+        let mut w = Workspace::default();
+        let _ = w.update(Msg::Demo);
+        let mol = w.molecule.as_ref().expect("demo structure").clone();
+        let ch2_id = mol.atoms.iter().find(|a| mol.is_ch2(a.id)).unwrap().id;
+        let o_id = mol
+            .atoms
+            .iter()
+            .find(|a| a.element == "O" && mol.total_hydrogens(a.id) == 0)
+            .unwrap()
+            .id;
+
+        // B2: an unobserved predicted shift (not in groups or peaks) cannot enter assign mode.
+        w.selected = Some(8.7654);
+        let _ = w.update(Msg::ToggleAssignMode);
+        assert!(!w.assign_mode);
+        assert!(w.status.contains("observed signal"), "{}", w.status);
+
+        // B4: hovering an atom while in assign mode clears prior plot hover.
+        let sig_a = w.docs[0].groups[0].ppm;
+        let sig_b = w.docs[0].groups[1].ppm;
+        let _ = w.update(Msg::Plot(plot::Action::Select(sig_a)));
+        let _ = w.update(Msg::ToggleAssignMode);
+        assert!(w.assign_mode);
+        let _ = w.update(Msg::Hover(Some(sig_b), None));
+        assert_eq!(w.hover, Some((sig_b, None)));
+        let _ = w.update(Msg::Hover(None, Some(ch2_id)));
+        assert_eq!(w.hover, None);
+        assert_eq!(w.hover_atom, Some(ch2_id));
+        let _ = w.update(Msg::Escape);
+
+        // Important #7 & #5: HSQC refuses carbonyl O, accepts CH2, and report labels it Manual.
+        let two_d = w
+            .docs
+            .iter()
+            .position(|d| d.spectrum.axes.len() == 2)
+            .expect("2D HSQC");
+        w.select(two_d);
+        // B3: lower pick_percent to 1%, pick the weakest cross-peak, assign CH2, and reprocess.
+        w.docs[two_d].pick_percent = 1;
+        w.docs[two_d].repick();
+        let weak_cross = *w.docs[two_d].cross.last().expect("weak 1% cross-peak");
+        let _ = w.update(Msg::Plot(plot::Action::CrossPeak(
+            weak_cross.x_ppm,
+            weak_cross.y_ppm,
+        )));
+        let _ = w.update(Msg::ToggleAssignMode);
+        let _ = w.update(Msg::Atom(o_id));
+        assert!(w.docs[two_d].manual_assignments.is_empty());
+        assert!(w.status.contains("proton-bearing carbon"), "{}", w.status);
+        let _ = w.update(Msg::Atom(ch2_id));
+        assert_eq!(w.docs[two_d].manual_assignments.len(), 1);
+        let _ = w.update(Msg::Escape);
+
+        let (_, report_bytes) = export::workspace_report(&w);
+        let report = String::from_utf8(report_bytes).unwrap();
+        assert!(report.contains(&format!("Manual: C{ch2_id}")), "{report}");
+        assert!(!report.contains(&format!("Near ¹H fit for C{ch2_id}")));
+
+        // Simulate 2D reprocessing (default pick_percent=2 in new doc) and verify 1% cross-peak survives.
+        let reprocessed = Document::new(
+            w.docs[two_d].name.clone(),
+            w.docs[two_d].raw.clone(),
+            w.docs[two_d].settings.clone(),
+        )
+        .unwrap();
+        let _ = w.update(Msg::Finished(
+            w.job,
+            Ok(crate::work::Work::Process(Box::new(reprocessed), false)),
+        ));
+        assert_eq!(w.docs[two_d].pick_percent, 1);
+        assert_eq!(w.docs[two_d].manual_assignments.len(), 1);
+
+        // Important #4: loading duplicate/over-limit/wrong-element entries prunes them cleanly.
+        let sig_c = w.docs[0].groups[2].ppm;
+        w.docs[0].manual_assignments = vec![
+            ManualAssignment {
+                ppm: sig_a,
+                indirect_ppm: None,
+                atom_id: ch2_id,
+            },
+            // Duplicate of sig_a on same CH2
+            ManualAssignment {
+                ppm: sig_a,
+                indirect_ppm: None,
+                atom_id: ch2_id,
+            },
+            ManualAssignment {
+                ppm: sig_b,
+                indirect_ppm: None,
+                atom_id: ch2_id,
+            },
+            // 3rd shift on CH2 (over limit)
+            ManualAssignment {
+                ppm: sig_c,
+                indirect_ppm: None,
+                atom_id: ch2_id,
+            },
+            // Invalid atom (carbonyl O in 1H)
+            ManualAssignment {
+                ppm: sig_c,
+                indirect_ppm: None,
+                atom_id: o_id,
+            },
+        ];
+        let (_, bytes) = save(&w).expect("save study with dirty manual entries");
+        let mut clean = Workspace::default();
+        clean.apply_study(load(&bytes).expect("load study"));
+        assert_eq!(clean.docs[0].manual_assignments.len(), 2);
+        assert!(
+            clean
+                .status
+                .contains("3 invalid or duplicate manual assignments ignored"),
+            "{}",
+            clean.status
+        );
     }
 }

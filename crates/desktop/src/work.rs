@@ -91,6 +91,16 @@ impl MultipletOverride {
     }
 }
 
+/// User-confirmed manual assignment pinning a 1D signal/peak or 2D cross-peak
+/// to a structure atom ID.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ManualAssignment {
+    pub ppm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indirect_ppm: Option<f64>,
+    pub atom_id: u64,
+}
+
 /// Evidence on the original axis. Retain it when the user applies this
 /// exact offset so the study can distinguish a choice from a live suggestion.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -199,6 +209,7 @@ pub struct Document {
     pub(crate) linked: bool,
     pub(crate) signal_tags: Vec<(f64, SignalTag)>,
     pub(crate) multiplet_overrides: Vec<MultipletOverride>,
+    pub(crate) manual_assignments: Vec<ManualAssignment>,
 }
 impl Document {
     fn defaults(raw: &Dataset) -> Options {
@@ -274,6 +285,7 @@ impl Document {
             linked: false,
             signal_tags: Vec::new(),
             multiplet_overrides: Vec::new(),
+            manual_assignments: Vec::new(),
         };
         doc.regroup();
         doc.repick();
@@ -482,6 +494,203 @@ impl Document {
             .axes
             .first()
             .map_or(1e-4, |a| (a.step_ppm() * 2.0).max(1e-4))
+    }
+    pub(crate) fn indirect_annotation_tol(&self) -> f64 {
+        self.spectrum
+            .axes
+            .get(1)
+            .map_or(1e-3, |a| (a.step_ppm() * 2.0).max(1e-3))
+    }
+    pub(crate) fn manual_anchor_1d(&self, ppm: f64) -> f64 {
+        self.groups
+            .iter()
+            .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&ppm))
+            .map_or(ppm, |g| g.ppm)
+    }
+    /// Resolves `ppm` (and `indirect_ppm` for 2D) to an actual observed signal
+    /// group, picked peak, or 2D cross-peak. Returns `None` for unobserved
+    /// predicted shifts or arbitrary integral midpoints.
+    pub(crate) fn resolvable_manual_target(
+        &self,
+        ppm: f64,
+        indirect_ppm: Option<f64>,
+    ) -> Option<(f64, Option<f64>)> {
+        let tol = self.annotation_tol();
+        if self.spectrum.axes.len() == 2 {
+            let y = indirect_ppm?;
+            let y_tol = self.indirect_annotation_tol();
+            let c = self
+                .cross
+                .iter()
+                .filter(|c| (c.x_ppm - ppm).abs() <= tol && (c.y_ppm - y).abs() <= y_tol)
+                .min_by(|a, b| {
+                    (a.x_ppm - ppm)
+                        .hypot((a.y_ppm - y) * 0.1)
+                        .total_cmp(&(b.x_ppm - ppm).hypot((b.y_ppm - y) * 0.1))
+                })?;
+            Some((c.x_ppm, Some(c.y_ppm)))
+        } else {
+            if let Some(g) = self
+                .groups
+                .iter()
+                .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&ppm))
+            {
+                return Some((g.ppm, None));
+            }
+            let p = self
+                .peaks
+                .iter()
+                .copied()
+                .filter(|&p| (p - ppm).abs() <= tol)
+                .min_by(|a, b| (a - ppm).abs().total_cmp(&(b - ppm).abs()))?;
+            Some((p, None))
+        }
+    }
+    /// Validates whether `atom_id` is chemically compatible with this experiment's
+    /// observed nucleus (or HSQC heteronucleus + attached proton).
+    pub(crate) fn validate_manual_atom(
+        &self,
+        m: &structure::Molecule,
+        atom_id: u64,
+    ) -> std::result::Result<(), String> {
+        let atom = m
+            .atoms
+            .iter()
+            .find(|a| a.id == atom_id)
+            .ok_or_else(|| format!("Atom #{atom_id} is not in the current structure."))?;
+        let name = format!("{}{}", atom.element, atom.id);
+        let total_h = m.total_hydrogens(atom_id);
+        if self.spectrum.axes.len() == 1 {
+            match self.spectrum.axes[0].nucleus.as_str() {
+                "1H" if total_h == 0 && !(atom.element == "H" && atom.isotope <= 1) => {
+                    return Err(format!(
+                        "{name} has no attached ¹H · click a proton-bearing atom."
+                    ));
+                }
+                "13C" if atom.element != "C" => {
+                    return Err(format!("{name} is not a carbon · click a ¹³C atom."));
+                }
+                "31P" if atom.element != "P" => {
+                    return Err(format!("{name} is not phosphorus · click a ³¹P atom."));
+                }
+                "19F" if atom.element != "F" => {
+                    return Err(format!("{name} is not fluorine · click a ¹⁹F atom."));
+                }
+                "15N" if atom.element != "N" => {
+                    return Err(format!("{name} is not nitrogen · click a ¹⁵N atom."));
+                }
+                _ => {}
+            }
+        } else if self.hsqc() {
+            let f1 = self.spectrum.axes[1].nucleus.as_str();
+            let expected = match f1 {
+                "13C" => Some(("C", "proton-bearing carbon")),
+                "15N" => Some(("N", "proton-bearing nitrogen")),
+                _ => None,
+            };
+            if let Some((el, desc)) = expected
+                && (atom.element != el || total_h == 0)
+            {
+                return Err(format!(
+                    "{name} is not a {desc} · click an X–H atom for this HSQC cross-peak."
+                ));
+            }
+        }
+        Ok(())
+    }
+    pub fn manual_assignments_at(&self, ppm: f64, indirect_ppm: Option<f64>) -> Vec<u64> {
+        let tol = self.annotation_tol();
+        let mut ids = Vec::new();
+        if let Some(y) = indirect_ppm {
+            let y_tol = self.indirect_annotation_tol();
+            for m in &self.manual_assignments {
+                if let Some(my) = m.indirect_ppm
+                    && (m.ppm - ppm).abs() <= tol
+                    && (my - y).abs() <= y_tol
+                    && !ids.contains(&m.atom_id)
+                {
+                    ids.push(m.atom_id);
+                }
+            }
+        } else {
+            let anchor = self.manual_anchor_1d(ppm);
+            for m in &self.manual_assignments {
+                if m.indirect_ppm.is_none()
+                    && ((m.ppm - ppm).abs() <= tol || (m.ppm - anchor).abs() <= tol)
+                    && !ids.contains(&m.atom_id)
+                {
+                    ids.push(m.atom_id);
+                }
+            }
+        }
+        ids
+    }
+    pub fn manual_assignments_for_atom(&self, atom_id: u64) -> Vec<&ManualAssignment> {
+        let mut out: Vec<&ManualAssignment> = self
+            .manual_assignments
+            .iter()
+            .filter(|m| m.atom_id == atom_id)
+            .collect();
+        out.sort_by(|a, b| b.ppm.total_cmp(&a.ppm));
+        out
+    }
+    /// Returns `Some("a")` or `Some("b")` when `atom_id` is a `CH₂` carbon with
+    /// two distinct manually assigned 1D ¹H shifts (higher δ = `a`, lower δ = `b`).
+    pub fn manual_diastereotopic_label(
+        &self,
+        atom_id: u64,
+        ppm: f64,
+        molecule: Option<&structure::Molecule>,
+    ) -> Option<&'static str> {
+        if self.spectrum.axes.len() != 1 || self.spectrum.axes[0].nucleus != "1H" {
+            return None;
+        }
+        let m = molecule?;
+        if !m.is_ch2(atom_id) {
+            return None;
+        }
+        let entries = self.manual_assignments_for_atom(atom_id);
+        let one_d: Vec<f64> = entries
+            .into_iter()
+            .filter(|e| e.indirect_ppm.is_none())
+            .map(|e| e.ppm)
+            .collect();
+        if one_d.len() != 2 {
+            return None;
+        }
+        let tol = self.annotation_tol();
+        let anchor = self.manual_anchor_1d(ppm);
+        if (one_d[0] - ppm).abs() <= tol || (one_d[0] - anchor).abs() <= tol {
+            Some("a")
+        } else if (one_d[1] - ppm).abs() <= tol || (one_d[1] - anchor).abs() <= tol {
+            Some("b")
+        } else {
+            None
+        }
+    }
+    pub fn format_manual_atoms(
+        &self,
+        ppm: f64,
+        indirect_ppm: Option<f64>,
+        molecule: Option<&structure::Molecule>,
+    ) -> Option<String> {
+        let ids = self.manual_assignments_at(ppm, indirect_ppm);
+        if ids.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = ids
+            .into_iter()
+            .map(|id| {
+                let base = molecule
+                    .and_then(|m| m.atoms.iter().find(|a| a.id == id))
+                    .map_or_else(|| format!("#{id}"), |a| format!("{}{id}", a.element));
+                match self.manual_diastereotopic_label(id, ppm, molecule) {
+                    Some(ab) => format!("{base} ({ab})"),
+                    None => base,
+                }
+            })
+            .collect();
+        Some(parts.join(", "))
     }
     pub fn signal_tag(&self, ppm: f64) -> Option<SignalTag> {
         let tol = self.annotation_tol();
@@ -1312,6 +1521,8 @@ pub enum Msg {
     BrowserPaste(Result<String>),
     Pasted(Result<String>),
     Atom(u64),
+    ToggleAssignMode,
+    ClearManualAssignment(f64, Option<f64>, u64),
     ExpandStructure,
     ShowPart(Option<u64>),
     Pin(usize),
@@ -1417,6 +1628,7 @@ pub struct Workspace {
     pub indirect_selected: Option<f64>,
     pub(crate) j_draft: Option<(f64, String)>,
     pub(crate) edit_multiplet: bool,
+    pub assign_mode: bool,
     pub atom: Option<u64>,
     pub molecule: Option<structure::Molecule>,
     pub source: String,
@@ -1437,7 +1649,7 @@ pub struct Workspace {
     pub status: String,
     pub errors: Vec<String>,
     pub cache: iced::widget::canvas::Cache,
-    job: u64,
+    pub(crate) job: u64,
     pending: Files,
     stop: Arc<AtomicBool>,
 }
@@ -1692,9 +1904,79 @@ impl Workspace {
         self.results = None;
         self.closed = false;
         self.formula = study.formula;
+        self.assign_mode = false;
         self.status.clear();
+        let saved_manual: Vec<Vec<ManualAssignment>> = self
+            .docs
+            .iter_mut()
+            .map(|d| std::mem::take(&mut d.manual_assignments))
+            .collect();
         self.set_structure(study.source);
         let structure_note = std::mem::take(&mut self.status);
+        let mut dropped_manual = 0usize;
+        for (doc, entries) in self.docs.iter_mut().zip(saved_manual) {
+            if let Some(m) = &self.molecule {
+                let tol = doc.annotation_tol();
+                let y_tol = doc.indirect_annotation_tol();
+                let one = doc.spectrum.axes.len() == 1;
+                let is_proton = one && doc.spectrum.axes[0].nucleus == "1H";
+                for e in entries {
+                    let Some(atom_id) = m.canonical_assignment_atom(e.atom_id) else {
+                        dropped_manual += 1;
+                        continue;
+                    };
+                    if doc.validate_manual_atom(m, atom_id).is_err() {
+                        dropped_manual += 1;
+                        continue;
+                    }
+                    let Some((anchor, indirect)) =
+                        doc.resolvable_manual_target(e.ppm, e.indirect_ppm)
+                    else {
+                        dropped_manual += 1;
+                        continue;
+                    };
+                    if one && doc.signal_tag(anchor).is_some() {
+                        dropped_manual += 1;
+                        continue;
+                    }
+                    let duplicate = doc.manual_assignments.iter().any(|existing| {
+                        existing.atom_id == atom_id
+                            && match (existing.indirect_ppm, indirect) {
+                                (Some(ey), Some(y)) => {
+                                    (existing.ppm - anchor).abs() <= tol && (ey - y).abs() <= y_tol
+                                }
+                                (None, None) => (existing.ppm - anchor).abs() <= tol,
+                                _ => false,
+                            }
+                    });
+                    if duplicate {
+                        dropped_manual += 1;
+                        continue;
+                    }
+                    if one {
+                        let existing_count = doc
+                            .manual_assignments
+                            .iter()
+                            .filter(|existing| {
+                                existing.atom_id == atom_id && existing.indirect_ppm.is_none()
+                            })
+                            .count();
+                        let max_allowed = if is_proton && m.is_ch2(atom_id) { 2 } else { 1 };
+                        if existing_count >= max_allowed {
+                            dropped_manual += 1;
+                            continue;
+                        }
+                    }
+                    doc.manual_assignments.push(ManualAssignment {
+                        ppm: anchor,
+                        indirect_ppm: indirect,
+                        atom_id,
+                    });
+                }
+            } else if !entries.is_empty() {
+                dropped_manual += entries.len();
+            }
+        }
         self.select(study.active);
         self.overlay = study.overlay;
         self.tab = if self.molecule.is_some() {
@@ -1718,8 +2000,143 @@ impl Workspace {
             status.push_str(" · ");
             status.push_str(&note);
         }
+        if dropped_manual == 1 {
+            status.push_str(" · 1 invalid or duplicate manual assignment ignored");
+        } else if dropped_manual > 1 {
+            status.push_str(&format!(
+                " · {dropped_manual} invalid or duplicate manual assignments ignored"
+            ));
+        }
         self.status = status;
     }
+
+    fn toggle_manual_assignment(&mut self, clicked_id: u64) {
+        let Some(m) = &self.molecule else {
+            self.assign_mode = false;
+            return;
+        };
+        let Some(atom_id) = m.canonical_assignment_atom(clicked_id) else {
+            return;
+        };
+        let Some(atom) = m.atoms.iter().find(|a| a.id == atom_id) else {
+            return;
+        };
+        let is_ch2 = m.is_ch2(atom_id);
+        let name = format!("{}{atom_id}", atom.element);
+
+        let Some(d) = self.docs.get(self.active) else {
+            self.assign_mode = false;
+            return;
+        };
+        let one = d.spectrum.axes.len() == 1;
+        let Some(sel) = self.selected else {
+            self.assign_mode = false;
+            self.status = "Select an observed signal first.".into();
+            return;
+        };
+        let Some((anchor, indirect)) =
+            d.resolvable_manual_target(sel, if one { None } else { self.indirect_selected })
+        else {
+            self.assign_mode = false;
+            self.status = if one {
+                "Select an observed signal or picked peak before assigning.".into()
+            } else {
+                "Select a picked cross-peak before assigning.".into()
+            };
+            return;
+        };
+        let tol = d.annotation_tol();
+        let y_tol = d.indirect_annotation_tol();
+        let nucleus = d.spectrum.axes[0].nucleus.clone();
+
+        if one && let Some(tag) = d.signal_tag(anchor) {
+            self.assign_mode = false;
+            self.status = format!(
+                "Signal at {anchor:.3} ppm is tagged {}. Set it back to Analyte before assigning.",
+                tag.label()
+            );
+            return;
+        }
+        if let Err(msg) = d.validate_manual_atom(m, atom_id) {
+            self.status = msg;
+            return;
+        }
+
+        let same_entry = |e: &ManualAssignment| {
+            e.atom_id == atom_id
+                && match (e.indirect_ppm, indirect) {
+                    (Some(my), Some(y)) => (e.ppm - anchor).abs() <= tol && (my - y).abs() <= y_tol,
+                    (None, None) => (e.ppm - anchor).abs() <= tol,
+                    _ => false,
+                }
+        };
+        if d.manual_assignments.iter().any(same_entry) {
+            self.checkpoint("manual assignment");
+            let d = &mut self.docs[self.active];
+            d.manual_assignments.retain(|e| !same_entry(e));
+            self.status = match indirect {
+                Some(y) => format!("Unassigned {name} from {anchor:.3} / {y:.3} ppm"),
+                None => format!("Unassigned {name} from {anchor:.3} ppm"),
+            };
+            self.atom = self
+                .selected
+                .and_then(|p| self.linked_site(&self.docs[self.active], p, self.indirect_selected));
+            self.cache.clear();
+            return;
+        }
+
+        let mut moved_from: Option<f64> = None;
+        let mut pair_count = 1usize;
+        if one {
+            let existing: Vec<f64> = d
+                .manual_assignments
+                .iter()
+                .filter(|e| e.atom_id == atom_id && e.indirect_ppm.is_none())
+                .map(|e| e.ppm)
+                .collect();
+            if nucleus == "1H" && is_ch2 {
+                if existing.len() >= 2 {
+                    self.status = format!(
+                        "{name} already has two diastereotopic ¹H shifts (a/b). Clear one before assigning another."
+                    );
+                    return;
+                }
+                pair_count = existing.len() + 1;
+            } else if let Some(&prev) = existing.first() {
+                moved_from = Some(prev);
+            }
+        }
+
+        self.checkpoint("manual assignment");
+        let d = &mut self.docs[self.active];
+        if one && !(nucleus == "1H" && is_ch2) {
+            d.manual_assignments
+                .retain(|e| !(e.atom_id == atom_id && e.indirect_ppm.is_none()));
+        }
+        d.manual_assignments.push(ManualAssignment {
+            ppm: anchor,
+            indirect_ppm: indirect,
+            atom_id,
+        });
+        self.atom = Some(atom_id);
+        self.status = match indirect {
+            Some(y) => format!(
+                "Assigned {name} to {anchor:.3} / {y:.3} ppm · select another cross-peak or press Esc to finish"
+            ),
+            None if pair_count == 2 => format!(
+                "Assigned diastereotopic {name} (a/b) at {anchor:.3} ppm · press Esc to finish"
+            ),
+            None if moved_from.is_some() => format!(
+                "Reassigned {name} from {:.3} to {anchor:.3} ppm · press Esc to finish",
+                moved_from.unwrap()
+            ),
+            None => format!(
+                "Assigned {name} to {anchor:.3} ppm · select another signal or press Esc to finish"
+            ),
+        };
+        self.cache.clear();
+    }
+
     pub fn replace_structure(&mut self, source: String) {
         if source != self.source {
             self.checkpoint("structure change");
@@ -1895,6 +2312,15 @@ impl Workspace {
     // Only link explicitly included spectra or the bundled matched set. A
     // crowded proton coordinate cannot identify a unique carbon.
     pub fn linked_site(&self, d: &Document, x: f64, y: Option<f64>) -> Option<u64> {
+        if self.sheet == Sheet::Assignments
+            && d.analysis.is_some()
+            && let Some(id) = d.site(x)
+        {
+            return Some(id);
+        }
+        if let Some(id) = d.manual_assignments_at(x, y).into_iter().next() {
+            return Some(id);
+        }
         if d.analysis.is_some() {
             return d.site(x);
         }
@@ -1957,6 +2383,17 @@ impl Workspace {
     }
     fn position(&self, id: u64) -> Option<f64> {
         let d = self.docs.get(self.active)?;
+        let canonical = self
+            .molecule
+            .as_ref()
+            .and_then(|m| m.canonical_assignment_atom(id))
+            .unwrap_or(id);
+        if d.spectrum.axes.len() == 1 {
+            let manual = d.manual_assignments_for_atom(canonical);
+            if let Some(first) = manual.iter().find(|e| e.indirect_ppm.is_none()) {
+                return Some(first.ppm);
+            }
+        }
         if let Some(f) = &d.analysis {
             let mut sites = f
                 .prediction
@@ -2003,11 +2440,17 @@ impl Workspace {
         self.status.clear();
         self.molecule = None;
         self.atom = None;
+        self.assign_mode = false;
         let mut cleared_count = false;
+        let mut cleared_manual = false;
         for d in &mut self.docs {
             cleared_count |= d.replace_analysis(None);
             d.coupled.result = None;
             d.parked = Default::default();
+            if !d.manual_assignments.is_empty() {
+                d.manual_assignments.clear();
+                cleared_manual = true;
+            }
         }
         self.cache.clear();
         if !self.source.trim().is_empty() {
@@ -2020,9 +2463,16 @@ impl Workspace {
                 Err(e) => self.status = e,
             }
         }
-        if cleared_count && self.status.is_empty() {
-            self.status =
-                "Structure changed · model counts cleared. Confirm the reference again.".into();
+        if self.status.is_empty() {
+            if cleared_count && cleared_manual {
+                self.status =
+                    "Structure changed · model counts and manual assignments cleared.".into();
+            } else if cleared_count {
+                self.status =
+                    "Structure changed · model counts cleared. Confirm the reference again.".into();
+            } else if cleared_manual {
+                self.status = "Structure changed · manual assignments cleared.".into();
+            }
         }
     }
     pub fn select(&mut self, i: usize) {
@@ -2086,6 +2536,7 @@ impl Workspace {
             .and_then(|p| self.linked_site(d, p, self.indirect_selected));
         self.tool = Tool::Zoom;
         self.j_draft = None;
+        self.assign_mode = false;
         self.cache.clear();
     }
     fn cancel(&mut self) {
@@ -2290,6 +2741,12 @@ impl Workspace {
                 if self.busy.is_some() {
                     return self.update(Msg::Cancel);
                 }
+                if self.assign_mode {
+                    self.assign_mode = false;
+                    self.status.clear();
+                    self.cache.clear();
+                    return Task::none();
+                }
                 if self.tool != Tool::Zoom {
                     return self.update(Msg::Zoom);
                 }
@@ -2348,6 +2805,9 @@ impl Workspace {
                     self.atom = None;
                 }
                 self.sheet = sheet;
+                if !matches!(sheet, Sheet::Signals | Sheet::Peaks) {
+                    self.assign_mode = false;
+                }
                 if sheet == Sheet::Ripples {
                     let picks = &self.docs[self.active].picks;
                     self.selected = picks
@@ -2388,6 +2848,12 @@ impl Workspace {
             Msg::Redo => return self.restore_edit(true),
             Msg::Hover(p, id) => {
                 self.hover_atom = id;
+                if self.assign_mode && p.is_none() {
+                    if self.hover.take().is_some() {
+                        self.cache.clear();
+                    }
+                    return Task::none();
+                }
                 self.hover = p.or_else(|| self.position(id?)).map(|ppm| {
                     (
                         ppm,
@@ -2893,6 +3359,9 @@ impl Workspace {
                 return self.reveal_row();
             }
             Msg::Tab(t) => {
+                if t != Tab::Structure {
+                    self.assign_mode = false;
+                }
                 if t == Tab::Process {
                     self.tool = Tool::Zoom;
                 }
@@ -3410,6 +3879,7 @@ impl Workspace {
             Msg::Candidate(s) => {
                 self.tab = Tab::Structure;
                 self.replace_structure(s);
+                let cleared_note = self.status.contains("manual assignments cleared");
                 if let Some(results) = &self.results
                     && let Some((_, fit)) =
                         results.fits.iter().find(|(name, _)| name == &self.source)
@@ -3419,8 +3889,12 @@ impl Workspace {
                     self.atom = self.selected.and_then(|p| self.docs[self.active].site(p));
                     self.cache.clear();
                     self.sheet = Sheet::Assignments;
-                    self.status =
-                        "Candidate selected. Review the fit and alternative structures.".into();
+                    self.status = if cleared_note {
+                        "Candidate selected · prior manual assignments cleared. Review the fit and alternative structures."
+                    } else {
+                        "Candidate selected. Review the fit and alternative structures."
+                    }
+                    .into();
                 }
             }
             Msg::Pasted(Ok(s)) => {
@@ -3447,13 +3921,179 @@ impl Workspace {
                 }
                 .into();
             }
+            Msg::ToggleAssignMode => {
+                if self.assign_mode {
+                    self.assign_mode = false;
+                    self.status.clear();
+                    self.cache.clear();
+                    return Task::none();
+                }
+                if self.molecule.is_none() || self.docs.is_empty() {
+                    self.status = "Load a structure before assigning signals.".into();
+                    return Task::none();
+                }
+                let d = &self.docs[self.active];
+                let one = d.spectrum.axes.len() == 1;
+                let Some(sel) = self.selected else {
+                    self.status = if one {
+                        "Select an observed signal before assigning to an atom.".into()
+                    } else {
+                        "Select a cross-peak before assigning to an atom.".into()
+                    };
+                    return Task::none();
+                };
+                let Some((anchor, indirect)) = d
+                    .resolvable_manual_target(sel, if one { None } else { self.indirect_selected })
+                else {
+                    self.status = if one {
+                        "Select an observed signal or picked peak before assigning.".into()
+                    } else {
+                        "Select a picked cross-peak before assigning.".into()
+                    };
+                    return Task::none();
+                };
+                if one {
+                    if let Some(tag) = d.signal_tag(anchor) {
+                        self.status = format!(
+                            "Signal at {anchor:.3} ppm is tagged {}. Set it back to Analyte before assigning.",
+                            tag.label()
+                        );
+                        return Task::none();
+                    }
+                    self.status = format!(
+                        "Assigning {anchor:.3} ppm · click an atom on the structure (Esc to finish)"
+                    );
+                } else if let Some(y) = indirect {
+                    self.status = format!(
+                        "Assigning {anchor:.3} / {y:.3} ppm · click an atom on the structure (Esc to finish)"
+                    );
+                }
+                self.assign_mode = true;
+                self.tool = Tool::Zoom;
+                self.tab = Tab::Structure;
+                self.closed = false;
+                self.hover = None;
+                self.cache.clear();
+            }
+            Msg::ClearManualAssignment(ppm, indirect_ppm, atom_id) => {
+                if self.docs.is_empty() {
+                    return Task::none();
+                }
+                let d = &self.docs[self.active];
+                let tol = d.annotation_tol();
+                let y_tol = d.indirect_annotation_tol();
+                let anchor = if indirect_ppm.is_none() {
+                    d.manual_anchor_1d(ppm)
+                } else {
+                    ppm
+                };
+                let exists = d.manual_assignments.iter().any(|m| {
+                    m.atom_id == atom_id
+                        && match (m.indirect_ppm, indirect_ppm) {
+                            (Some(my), Some(y)) => {
+                                (m.ppm - ppm).abs() <= tol && (my - y).abs() <= y_tol
+                            }
+                            (None, None) => {
+                                (m.ppm - ppm).abs() <= tol || (m.ppm - anchor).abs() <= tol
+                            }
+                            _ => false,
+                        }
+                });
+                if !exists {
+                    return Task::none();
+                }
+                self.checkpoint("manual assignment");
+                let name = self.site_name(atom_id);
+                let d = &mut self.docs[self.active];
+                d.manual_assignments.retain(|m| {
+                    !(m.atom_id == atom_id
+                        && match (m.indirect_ppm, indirect_ppm) {
+                            (Some(my), Some(y)) => {
+                                (m.ppm - ppm).abs() <= tol && (my - y).abs() <= y_tol
+                            }
+                            (None, None) => {
+                                (m.ppm - ppm).abs() <= tol || (m.ppm - anchor).abs() <= tol
+                            }
+                            _ => false,
+                        })
+                });
+                self.status = match indirect_ppm {
+                    Some(y) => {
+                        format!("Cleared manual assignment {name} from {ppm:.3} / {y:.3} ppm")
+                    }
+                    None => format!("Cleared manual assignment {name} from {anchor:.3} ppm"),
+                };
+                self.atom = self.selected.and_then(|p| {
+                    self.linked_site(&self.docs[self.active], p, self.indirect_selected)
+                });
+                self.cache.clear();
+            }
             Msg::Atom(id) => {
-                self.atom = Some(id);
-                if let Some((x, y)) = self.linked_pair(id) {
+                if self.assign_mode {
+                    self.toggle_manual_assignment(id);
+                    return Task::none();
+                }
+                let canonical = self
+                    .molecule
+                    .as_ref()
+                    .and_then(|m| m.canonical_assignment_atom(id))
+                    .unwrap_or(id);
+                self.atom = Some(canonical);
+                if let Some(d) = self.docs.get(self.active) {
+                    let manual = d.manual_assignments_for_atom(canonical);
+                    if !manual.is_empty() {
+                        if d.spectrum.axes.len() == 2 {
+                            let pairs: Vec<(f64, f64)> = manual
+                                .iter()
+                                .filter_map(|e| e.indirect_ppm.map(|y| (e.ppm, y)))
+                                .collect();
+                            if !pairs.is_empty() {
+                                let tol = d.annotation_tol();
+                                let y_tol = d.indirect_annotation_tol();
+                                let next = self
+                                    .selected
+                                    .zip(self.indirect_selected)
+                                    .and_then(|(sx, sy)| {
+                                        pairs.iter().position(|&(x, y)| {
+                                            (x - sx).abs() <= tol && (y - sy).abs() <= y_tol
+                                        })
+                                    })
+                                    .map_or(0, |i| (i + 1) % pairs.len());
+                                self.selected = Some(pairs[next].0);
+                                self.indirect_selected = Some(pairs[next].1);
+                                self.cache.clear();
+                                return self.reveal_row();
+                            }
+                        } else {
+                            let shifts: Vec<f64> = manual
+                                .iter()
+                                .filter(|e| e.indirect_ppm.is_none())
+                                .map(|e| e.ppm)
+                                .collect();
+                            if !shifts.is_empty() {
+                                let tol = d.annotation_tol();
+                                let next = self
+                                    .selected
+                                    .and_then(|sp| {
+                                        let anchor = d.manual_anchor_1d(sp);
+                                        shifts.iter().position(|&p| {
+                                            (p - sp).abs() <= tol || (p - anchor).abs() <= tol
+                                        })
+                                    })
+                                    .map_or(0, |i| (i + 1) % shifts.len());
+                                self.selected = Some(shifts[next]);
+                                self.indirect_selected = None;
+                                self.cache.clear();
+                                return self.reveal_row();
+                            }
+                        }
+                    }
+                }
+                if let Some((x, y)) = self.linked_pair(canonical) {
                     self.selected = Some(x);
                     self.indirect_selected = Some(y);
                 } else {
-                    self.selected = self.position(id);
+                    self.selected = self.position(canonical);
                     self.indirect_selected = None;
                 }
                 self.cache.clear();
@@ -3585,7 +4225,13 @@ impl Workspace {
                     Err(e) => self.status = e,
                     Ok((source, model)) => {
                         self.checkpoint("model import");
-                        self.set_structure(source);
+                        let mut cleared_manual = false;
+                        if source != self.source {
+                            self.set_structure(source);
+                            cleared_manual = self.status.contains("manual assignments cleared");
+                        } else {
+                            self.assign_mode = false;
+                        }
                         self.docs[self.active].mixture = None;
                         self.component = None;
                         self.simulation.model = Some(model);
@@ -3594,7 +4240,12 @@ impl Workspace {
                         self.closed = false;
                         self.sheet_hidden = false;
                         self.sheet = Sheet::Simulation;
-                        self.status="Structure and starting parameters loaded. Check site labels, then choose Fit near starts.".into();
+                        self.status = if cleared_manual {
+                            "Structure and starting parameters loaded · prior manual assignments cleared. Check site labels, then choose Fit near starts."
+                        } else {
+                            "Structure and starting parameters loaded. Check site labels, then choose Fit near starts."
+                        }
+                        .into();
                     }
                 }
             }
@@ -3897,6 +4548,7 @@ impl Workspace {
                         self.hide_residual = false;
                         self.sheet_hidden = false;
                         self.sheet = Sheet::Simulation;
+                        self.assign_mode = false;
                         self.phase_preview = None;
                         self.tab = Tab::Mixture;
                         self.status =
@@ -4001,12 +4653,28 @@ impl Workspace {
                         }
                         d.include = old.include;
                         d.linked = old.linked;
+                        if old.pick_percent != d.pick_percent {
+                            d.pick_percent = old.pick_percent;
+                            d.repick();
+                        }
                         d.signal_tags = old.signal_tags.clone();
                         d.multiplet_overrides = old.multiplet_overrides.clone();
-                        let mut annotation_notes =
-                            d.reanchor_annotations(offset, &old.groups, &old.peaks);
+                        d.manual_assignments = old.manual_assignments.clone();
+                        let indirect_offset = if d.spectrum.axes.len() == 2
+                            && old.spectrum.axes.len() == 2
+                        {
+                            Some(d.spectrum.axes[1].center_ppm - old.spectrum.axes[1].center_ppm)
+                        } else {
+                            None
+                        };
+                        let mut annotation_notes = d.reanchor_annotations(
+                            offset,
+                            indirect_offset,
+                            &old.groups,
+                            &old.peaks,
+                        );
                         if old.adjusted_signals {
-                            annotation_notes.push("manual grouping reset");
+                            annotation_notes.push("manual grouping reset".to_owned());
                         }
                         d.reset_area();
                         // Partner decoupling is specific to the acquisition, not to phase or baseline.
@@ -4064,10 +4732,6 @@ impl Workspace {
                                     " · integration reference lost, reset to area ratios";
                             }
                         }
-                        if old.pick_percent != d.pick_percent {
-                            d.pick_percent = old.pick_percent;
-                            d.repick();
-                        }
                         let shared = d.include;
                         *old = *d;
                         if shared {
@@ -4112,6 +4776,7 @@ impl Workspace {
                         self.sheet_hidden = false;
                         self.tab = Tab::Structure;
                         self.tool = Tool::Zoom;
+                        self.assign_mode = false;
                         self.closed = false;
                         self.status = if a.fragment==Some(FragmentStatus::Ambiguous){
                             "Ambiguous fragment. Another assignment fits similarly. Check independent correlations."
