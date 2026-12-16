@@ -1659,6 +1659,7 @@ mod tests {
             peaks: vec![],
             model: vec![0.0; ppm.len()],
             width_factors: vec![],
+            gaussian_fraction: 0.0,
             evaluations: 0,
         };
         assert!(trace.read_multiplet(&system, 2, &regions).is_none());

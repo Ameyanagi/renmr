@@ -12,7 +12,7 @@ cargo run --locked --release -p renmr --example pgmea > PGMEA-proton.dx
 
 ## Does the fit optimize linewidth?
 
-**Yes.** Look for **FWHM · Start → fit** in **Simulation**. Full width at half maximum (FWHM) is the width in Hz of a single transition measured halfway up its peak. ReNMR first optimizes one shared Lorentzian width alongside free shifts and couplings. In whole-structure ¹H assignment, it can then refine effective widths for separated groups. A quartet's total span includes the coupling and is much wider than the linewidth.
+**Yes.** Look for **FWHM · Start → fit** in **Simulation**. Full width at half maximum (FWHM) is the width in Hz of a single transition measured halfway up its peak. ReNMR first optimizes one shared width alongside free shifts and couplings, and tests an area-preserving, FWHM-preserving shared pseudo-Voigt Gaussian fraction (`% G`) when Gaussian shimming or apodization improves the fit on both interleaved sample halves. In whole-structure ¹H assignment, it can also refine effective widths for separated groups (up to 3× for coupled or crowded groups, and up to 8× — gated on ≥80% recovered area and empirical half-height width above 2.7× the base width — for genuinely broad isolated uncoupled singlets such as bridging hydrides). A quartet's total span includes the coupling and is much wider than the linewidth.
 
 | Setting | What it changes |
 | --- | --- |
@@ -166,7 +166,7 @@ When a spectrum contains intense signals outside the model, use **Fit near start
 
 1. Paste a ReShiki drawing or enter SMILES under **Structure**. Check the atom numbers and the hydrogen counts. For a fragment, specify the hydrogen count at any cut bond so the program does not add a spurious proton.
 2. Choose **Simulation → Edit model…**. Split an inequivalent CH₂ pair, remove unwanted couplings or add missing long-range pairs. The suffixes a and b identify separate sites on a common parent, without assigning stereochemistry.
-3. Choose **Done**. Enter approximate shifts in ppm, signed J values and the starting FWHM in Hz. Click **Fit near starts**. The fit uses the union of ±22 Hz windows centered on the entered shifts, counting overlaps once. It jointly refines the free shifts, coupling magnitudes, shared Lorentzian width and amplitude using the quantum model. The spin fit uses only those windows. If you supply external satellite pairs, their calibration uses separate regions described below.
+3. Choose **Done**. Enter approximate shifts in ppm, signed J values and the starting FWHM in Hz. Click **Fit near starts**. The fit uses the union of ±22 Hz windows centered on the entered shifts, counting overlaps once. It jointly refines the free shifts, coupling magnitudes, shared width (with optional pseudo-Voigt mixing) and amplitude using the quantum model. The spin fit uses only those windows. If you supply external satellite pairs, their calibration uses separate regions described below.
 4. Click a fitted site label in **Simulation** to zoom to the corresponding signal. Compare the measured trace, fit and residual. **Start windows** reports the error over the original windows. **Residual · full trace** includes everything outside them. A fragment fit cannot establish the identity of the whole molecule.
 5. To compare signs, repeat from the same starting parameters and reverse only the trial J. Check both residuals in the same windows. Changing just one fitted value and refitting starts the other parameters at their most recent values and can shift the windows.
 

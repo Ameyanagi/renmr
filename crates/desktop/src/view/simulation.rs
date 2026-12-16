@@ -397,11 +397,21 @@ impl Workspace {
             row![
                 sub(fitted.map_or_else(
                     || "FWHM".into(),
-                    |a| if a.fit.group_widths.is_some() {
-                        format!("{:.3} → groups", a.initial.linewidth_hz)
-                    } else {
-                        format!("{:.3} → {:.3}", a.initial.linewidth_hz, system.linewidth_hz)
-                    }
+                    |a| {
+                        let voigt = if a.fit.gaussian_fraction > 0. {
+                            format!(" · {:.0}% G", 100. * a.fit.gaussian_fraction)
+                        } else {
+                            String::new()
+                        };
+                        if a.fit.group_widths.is_some() {
+                            format!("{:.3} → groups{voigt}", a.initial.linewidth_hz)
+                        } else {
+                            format!(
+                                "{:.3} → {:.3}{voigt}",
+                                a.initial.linewidth_hz, system.linewidth_hz
+                            )
+                        }
+                    },
                 ))
                 .font(NUM_FONT),
                 gap(),

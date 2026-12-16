@@ -853,6 +853,7 @@ mod tests {
         let mut widths = crate::spin::GroupWidths {
             hz: vec![4.; s.spins.len()],
             shared_hz: 1.5,
+            shared_gaussian_fraction: 0.,
             shared_error: 0.3,
             limited: vec![false; s.spins.len()],
         };

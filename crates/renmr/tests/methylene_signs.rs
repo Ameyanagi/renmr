@@ -182,3 +182,71 @@ fn no_alternative_for_nominal_or_coarsely_sampled_data() {
     ));
     assert!(coarse.methylene_alternative.is_none());
 }
+
+#[test]
+fn pseudo_voigt_methylene_checks_signs_and_leftover_threshold() {
+    let mut model = structure::parse(SMILES).unwrap().predict("1H").unwrap();
+    let mut truth = model.system.clone();
+    model.split_proton_pair(2, &mut truth).unwrap();
+    for (spin, ppm) in truth
+        .spins
+        .iter_mut()
+        .zip([1.2254, 5.0387, 3.4567, 3.3682, 2.0322, 3.5138])
+    {
+        spin.ppm = ppm;
+    }
+    for (edge, j) in truth.couplings.iter_mut().zip([6.3, -3.8, 6.8, -11.1]) {
+        edge.hz = j;
+    }
+    truth.linewidth_hz = 1.5;
+    let ppm: Vec<_> = (0..=32000).map(|i| 8. - i as f64 / 4000.).collect();
+    let mut y = spin::simulate_voigt(&truth, &ppm, FIELD, 0.80).unwrap();
+    let mut seed = 73129_u32;
+    for yi in &mut y {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *yi += 0.002 * (seed as f64 / u32::MAX as f64 - 0.5);
+    }
+    // 1. Reversed vicinal sign under an 80% Gaussian Voigt trace must still be
+    //    detected cleanly by check_signs (not dropped to PoorProfiles).
+    let fit = assign((ppm.clone(), y.clone()));
+    assert!(
+        fit.gaussian_fraction > 0.65,
+        "expected Voigt fraction ~0.80, got {}",
+        fit.gaussian_fraction
+    );
+    assert!(
+        sign_warning(&fit),
+        "expected reversed-sign warning on Voigt trace: {:?} {:?}",
+        fit.methylene,
+        fit.warnings
+    );
+
+    // 2. A small impurity inside the CH₂ window whose height sits between the
+    //    Lorentzian 1/4-component threshold and the taller Voigt threshold
+    //    (0.20 * h_V ≈ 0.28 * h_L) must NOT trigger local_residual under Voigt.
+    for (edge, j) in truth.couplings.iter_mut().zip([6.3, 3.8, 6.8, -11.1]) {
+        edge.hz = j;
+    }
+    let mut y_imp = spin::simulate_voigt(&truth, &ppm, FIELD, 0.90).unwrap();
+    let apex_norm_v = 0.10 * (2.0 / std::f64::consts::PI)
+        + 0.90 * 2.0 * (std::f64::consts::LN_2 / std::f64::consts::PI).sqrt();
+    // 0.20 * (1/4) * apex_norm_v / width: below 0.25 * h_V, above 0.25 * h_L!
+    let bump = 0.20 * 0.25 * apex_norm_v / truth.linewidth_hz;
+    for (&p, v) in ppm.iter().zip(&mut y_imp) {
+        let t = (p - 3.412) * FIELD / (0.5 * 0.8);
+        *v += bump * (-std::f64::consts::LN_2 * t * t).exp();
+    }
+    let fit_imp = assign((ppm, y_imp));
+    assert!(fit_imp.gaussian_fraction > 0.75);
+    assert!(
+        matches!(
+            fit_imp.methylene,
+            Some(MethyleneReview::Split {
+                local_residual: false,
+                ..
+            })
+        ),
+        "bump below Voigt 1/4-component height should not trigger local_residual: {:?}",
+        fit_imp.methylene
+    );
+}

@@ -1904,21 +1904,48 @@ fn text_report(
         warnings.extend(&pred.warnings);
         warnings.extend(&fit.warnings);
         out.push_str("Model   Isotropic spin-½ Hamiltonian with full scalar coupling, including second-order effects.\n");
+        let format_shape = |g: f64| {
+            if g > 0. {
+                format!("pseudo-Voigt ({:.0}% Gaussian)", 100. * g)
+            } else {
+                "Lorentzian".into()
+            }
+        };
+        let lineshape = format_shape(fit.gaussian_fraction);
         if let Some(error) = a.local_error {
-            writeln!(out,"Fit   Local refinement with a shared Lorentzian linewidth. Residual within ±22 Hz of initial shifts {:.2}% (overlaps counted once). Whole-trace residual includes unmodeled signals. No identity test.",100.*error).unwrap();
+            writeln!(out,"Fit   Local refinement with a shared {lineshape} linewidth. Residual within ±22 Hz of initial shifts {:.2}% (overlaps counted once). Whole-trace residual includes unmodeled signals. No identity test.",100.*error).unwrap();
         } else if let Some(widths) = &fit.group_widths {
-            writeln!(out, "Fit   Effective Lorentzian width by group, one area scale. Common-width fit {:.3} Hz, residual {:.2}%.", widths.shared_hz, widths.shared_error*100.).unwrap();
+            let common_shape =
+                if (widths.shared_gaussian_fraction - fit.gaussian_fraction).abs() >= 0.005 {
+                    format!(" ({})", format_shape(widths.shared_gaussian_fraction))
+                } else {
+                    String::new()
+                };
+            writeln!(
+                out,
+                "Fit   Effective {lineshape} width by group, one area scale. Common-width fit {:.3} Hz{common_shape}, residual {:.2}%.",
+                widths.shared_hz,
+                widths.shared_error * 100.
+            )
+            .unwrap();
         } else {
-            out.push_str(
-                "Fit   Multistart whole-trace optimization with a shared Lorentzian linewidth.\n",
-            );
+            writeln!(
+                out,
+                "Fit   Multistart whole-trace optimization with a shared {lineshape} linewidth."
+            )
+            .unwrap();
         }
         if fit.clustered {
             out.push_str("Local quantum cluster approximation. Review J before use. Any boundary pairs in the review notes refer to the numbered sites below.\n");
         }
         writeln!(out, "Initial linewidth {:.4} Hz", a.initial.linewidth_hz).unwrap();
         out.push_str("Loss is dimensionless robust error relative to a blank model plus prior penalties. Lower values favor a fit on the same data.\n");
-        writeln!(out,"Fit loss {:.5}   Full-trace residual {:.2}%   {} {:.3} Hz   Scale {:.6e}   {} evaluations",
+        let voigt_summary = if fit.gaussian_fraction > 0. {
+            format!("   Voigt {:.0}% G", 100. * fit.gaussian_fraction)
+        } else {
+            String::new()
+        };
+        writeln!(out,"Fit loss {:.5}   Full-trace residual {:.2}%   {} {:.3} Hz{voigt_summary}   Scale {:.6e}   {} evaluations",
             fit.score,fit.relative_error*100.,if fit.group_widths.is_some() {"Base width"} else {"Linewidth"},fit.system.linewidth_hz,fit.scale,fit.evaluations).unwrap();
         if let Some(e) = fit.site_error {
             writeln!(out, "Residual in fitted windows (±20 Hz from supported sites, overlaps counted once) {:.2}%",e*100.).unwrap();
@@ -2496,7 +2523,8 @@ mod tests {
             "3.00\t3",
             "Differs by >15% from model H",
             "Observed intensity\tLocal residual",
-            "4 unassigned lines   3 near fitted sites",
+            "pseudo-Voigt",
+            "4 unassigned lines   4 near fitted sites",
             "Near C3 fit",
         ] {
             assert!(report.contains(label), "{label}");
