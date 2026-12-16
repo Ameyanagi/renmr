@@ -557,8 +557,10 @@ fn check_signs(
         mhz,
         grid: Grid::new(ppm, mhz)?,
         windows,
+        sample_scale: vec![1.0; data.len()],
         data,
         blank,
+        unweighted_blank: blank,
         peaks: vec![],
         model: vec![0.; ppm.len()],
         width_factors: vec![],
@@ -651,12 +653,9 @@ fn profiles(
     for (mask, errors) in profile.iter_mut().enumerate() {
         let mut trial = sys.clone();
         let mut coord = |parameter, center, radius| {
-            trace.coordinates.push(Coordinate {
-                parameter,
-                center,
-                radius,
-                penalty: 0.,
-            })
+            trace
+                .coordinates
+                .push(Coordinate::new(parameter, center, radius, 0.))
         };
         for (i, s) in sys.spins.iter().enumerate() {
             coord(Parameter::Shift(i), s.ppm, 2. * width / mhz);

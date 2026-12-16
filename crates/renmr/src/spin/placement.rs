@@ -4,7 +4,8 @@
 //! The experiments may be nonquantitative. These guesses compete with the
 //! height-based starts under exactly the same quantum objective.
 use super::{
-    Coupling, Parameter, Result, System, Trace, free, regions::Region, seed_template, splittings,
+    Coupling, HUBER, Parameter, Result, System, Trace, free, loss, regions::Region, seed_template,
+    splittings,
 };
 use std::ops::Range;
 
@@ -310,6 +311,488 @@ impl Trace<'_> {
         Ok(model)
     }
 
+    // Fast broadened area-balanced basin-hopping on a ~1 Hz/bin Gaussian-
+    // smoothed trace (σ = 5.5 Hz, FWHM ≈ 13 Hz). At this resolution every
+    // multiplet is a smooth area-preserving hump and exact J values do not
+    // matter, so placing an extra 1H site on a 3H methyl creates a large area
+    // overshoot while leaving an unfitted multiplet hollow. Multi-start global
+    // coordinate scans plus all-pairs 2-opt swaps escape empty-baseline and
+    // swapped-multiplet local minima in a few milliseconds.
+    pub(super) fn broad_basin_starts(&self, cancelled: &impl Fn() -> bool) -> Result<Vec<System>> {
+        let n_sites = self.prior.spins.len();
+        if !(3..=32).contains(&n_sites) || self.data.is_empty() || self.peaks.is_empty() {
+            return Ok(vec![]);
+        }
+        let stride = (1.0 / self.grid.hz).round().max(1.) as usize;
+        let bin = stride as f64 * self.grid.hz;
+        let sigma_hz = 5.5;
+        let sigma = sigma_hz / bin;
+        let blur = (3. * sigma).ceil() as isize;
+        let kernel = |d: f64, s: f64| (-0.5 * (d / s).powi(2)).exp();
+        let weights: Vec<_> = (-blur..=blur).map(|d| kernel(d as f64, sigma)).collect();
+        let len = self.data.len().div_ceil(stride);
+        if len < 4 {
+            return Ok(vec![]);
+        }
+        let mut valid = vec![false; len];
+        let margin = (20. / bin).ceil() as usize;
+        for &point in &self.peaks {
+            let c = point / stride;
+            valid[c.saturating_sub(margin)..(c + margin + 1).min(len)].fill(true);
+        }
+        let mut target = vec![0.0_f64; len];
+        for (i, chunk) in self
+            .data
+            .chunks(stride)
+            .enumerate()
+            .filter(|(i, _)| valid[*i])
+        {
+            let area = chunk.iter().sum::<f64>().max(0.);
+            for (j, &w) in weights.iter().enumerate() {
+                let k = (i as isize + j as isize - blur) as usize;
+                if k < len {
+                    target[k] += w * area;
+                }
+            }
+        }
+        let target_max = target.iter().copied().fold(0.0_f64, f64::max);
+        if target_max <= 0. {
+            return Ok(vec![]);
+        }
+        for v in &mut target {
+            *v /= target_max;
+        }
+        // Envelope scaling on the broadened trace so 1H multiplets carry
+        // area-comparable weight beside tall methyl/tBu/Cp* singlets.
+        let half_env = (15.0 / bin).round().max(1.0) as usize;
+        let mut b_scale = vec![1.0_f64; len];
+        let mut deque: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        let push = |deque: &mut std::collections::VecDeque<usize>, idx: usize| {
+            let v = target[idx];
+            while let Some(&back) = deque.back() {
+                if target[back] <= v {
+                    deque.pop_back();
+                } else {
+                    break;
+                }
+            }
+            deque.push_back(idx);
+        };
+        for idx in 0..half_env.min(len) {
+            push(&mut deque, idx);
+        }
+        let env_floor = 0.04;
+        for (i, slot) in b_scale.iter_mut().enumerate() {
+            let add = i + half_env;
+            if add < len {
+                push(&mut deque, add);
+            }
+            let lo = i.saturating_sub(half_env);
+            while let Some(&front) = deque.front() {
+                if front < lo {
+                    deque.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let env = deque.front().map_or(0.0, |&j| target[j]);
+            *slot = ((1.0 + env_floor) / (env + env_floor)).sqrt();
+        }
+        let blank: f64 = target
+            .iter()
+            .zip(&b_scale)
+            .map(|(&y, &s)| loss(s * y))
+            .sum();
+        if blank <= 0. {
+            return Ok(vec![]);
+        }
+
+        let midpoint = 0.5 * (stride - 1) as f64;
+        let at = |p: f64| (self.grid.index(p) - midpoint) / stride as f64;
+        let bin_ppm =
+            |k: usize| self.grid.start + (k as f64 * stride as f64 + midpoint) * self.grid.step;
+        let has_upfield_site = self
+            .prior
+            .spins
+            .iter()
+            .any(|s| (-0.5..=0.35).contains(&s.ppm));
+
+        // Calibrate a reference area-per-1H scale within the prior bands.
+        let mut in_band = vec![false; len];
+        for s in &self.prior.spins {
+            let prior = at(s.ppm);
+            let half = if free(s) {
+                3.5 * s.sigma_ppm * self.mhz / bin
+            } else {
+                20. / bin
+            };
+            let lo = (prior - half).ceil().max(0.) as usize;
+            let hi = ((prior + half).floor().max(-1.) as isize + 1).clamp(0, len as isize) as usize;
+            if lo < hi {
+                in_band[lo..hi].fill(true);
+            }
+        }
+        let band_area: f64 = target
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| in_band[k] && (has_upfield_site || bin_ppm(k).abs() >= 0.08))
+            .map(|(_, &v)| v)
+            .sum();
+        let total_nuclei: f64 = self.prior.spins.iter().map(|s| s.nuclei() as f64).sum();
+        let band_scale = if band_area > 0. && total_nuclei > 0. {
+            band_area / total_nuclei
+        } else {
+            return Ok(vec![]);
+        };
+
+        // Precompute each site's broadened Gaussian hump (unit area * nuclei).
+        let mut profiles: Vec<Profile> = Vec::with_capacity(n_sites);
+        for (i, s) in self.prior.spins.iter().enumerate() {
+            let span_hz: f64 = self
+                .prior
+                .couplings
+                .iter()
+                .filter(|j| j.a == i || j.b == i)
+                .map(|j| j.hz.abs() * self.prior.spins[j.a + j.b - i].count as f64)
+                .sum();
+            let site_sigma = (sigma_hz.hypot(0.25 * span_hz)).min(10.0) / bin;
+            let radius = (3.0 * site_sigma).ceil().max(1.0) as isize;
+            let mut weight: Vec<f64> = (-radius..=radius)
+                .map(|d| kernel(d as f64, site_sigma))
+                .collect();
+            let sum: f64 = weight.iter().sum();
+            let mult = s.nuclei() as f64 / sum.max(1e-12);
+            for w in &mut weight {
+                *w *= mult;
+            }
+            profiles.push(Profile { weight, radius });
+        }
+
+        let prior_bins: Vec<Option<usize>> = self
+            .prior
+            .spins
+            .iter()
+            .map(|s| {
+                let p = at(s.ppm).round();
+                (p >= 0. && p < len as f64).then_some(p as usize)
+            })
+            .collect();
+        let cand_stride = (2.0 / bin).round().max(1.) as usize;
+        let mut candidates: Vec<Vec<usize>> = Vec::with_capacity(n_sites);
+        for (i, s) in self.prior.spins.iter().enumerate() {
+            if !free(s) {
+                candidates.push(prior_bins[i].into_iter().collect());
+                continue;
+            }
+            let p = at(s.ppm);
+            let sd = s.sigma_ppm * self.mhz / bin;
+            let lo = (p - 3.5 * sd).ceil().max(0.) as usize;
+            let hi = ((p + 3.5 * sd).floor().max(-1.) as isize + 1).clamp(0, len as isize) as usize;
+            let mut list: Vec<usize> = (lo..hi)
+                .step_by(cand_stride)
+                .filter(|&c| target[c] >= 0.004 && (has_upfield_site || bin_ppm(c).abs() >= 0.08))
+                .collect();
+            if let Some(pb) = prior_bins[i]
+                && (list.is_empty() || (pb >= lo && pb < hi && !list.contains(&pb)))
+            {
+                list.push(pb);
+            }
+            candidates.push(list);
+        }
+
+        let shift_penalty = |i: usize, c: usize| -> f64 {
+            let s = &self.prior.spins[i];
+            if !free(s) {
+                return 0.0;
+            }
+            let d = bin_ppm(c) - s.ppm;
+            0.025 / n_sites as f64 * (d / s.sigma_ppm).powi(2)
+        };
+        let inside_prior = |i: usize, c: usize| -> bool {
+            let s = &self.prior.spins[i];
+            free(s) && (bin_ppm(c) - s.ppm).abs() <= 3.5 * s.sigma_ppm
+        };
+
+        let project_scale = |model: &[f64]| -> f64 {
+            let mut scale = band_scale;
+            for iter in 0..2 {
+                let (mut xy, mut xx) = (0.0, 0.0);
+                for k in 0..len {
+                    let x = model[k];
+                    if x == 0.0 {
+                        continue;
+                    }
+                    let s = b_scale[k];
+                    let r = s * (target[k] - x * scale);
+                    let w = s
+                        * s
+                        * if iter == 0 || r.abs() <= HUBER {
+                            1.0
+                        } else {
+                            HUBER / r.abs()
+                        };
+                    xy += w * x * target[k];
+                    xx += w * x * x;
+                }
+                if xx > 0.0 {
+                    scale = (xy / xx).clamp(0.25 * band_scale, 4.0 * band_scale);
+                }
+            }
+            scale
+        };
+
+        let full_objective = |pos: &[Option<usize>], model: &[f64], scale: f64| -> f64 {
+            let err: f64 = (0..len)
+                .map(|k| loss(b_scale[k] * (target[k] - scale * model[k])))
+                .sum::<f64>()
+                / blank;
+            let pen: f64 = (0..n_sites)
+                .filter_map(|i| pos[i].map(|c| shift_penalty(i, c)))
+                .sum();
+            err + pen
+        };
+
+        let add_profile = |model: &mut [f64], i: usize, c: usize, sign: f64| {
+            for (k, w) in profiles[i].at(c as isize, len) {
+                model[k] += sign * w;
+            }
+        };
+
+        let settle_broad = |pos: &mut [Option<usize>], order: &[usize]| -> (f64, Vec<f64>, f64) {
+            let mut model = vec![0.0_f64; len];
+            for (i, &slot) in pos.iter().enumerate() {
+                if let Some(c) = slot {
+                    add_profile(&mut model, i, c, 1.0);
+                }
+            }
+            let mut scale = band_scale;
+            for sweep in 0..6 {
+                if sweep > 0 {
+                    scale = project_scale(&model);
+                }
+                let mut moved = false;
+                // 1. Exact incremental global 1D scan for every free site.
+                for &i in order {
+                    if !free(&self.prior.spins[i]) || candidates[i].is_empty() {
+                        continue;
+                    }
+                    let old_c = pos[i];
+                    if let Some(c) = old_c {
+                        add_profile(&mut model, i, c, -1.0);
+                    }
+                    let mut best_c = old_c;
+                    let mut best_delta = f64::INFINITY;
+                    for &c in &candidates[i] {
+                        let mut delta = 0.0;
+                        for (k, w) in profiles[i].at(c as isize, len) {
+                            let s = b_scale[k];
+                            let r0 = target[k] - scale * model[k];
+                            let r1 = r0 - scale * w;
+                            delta += loss(s * r1) - loss(s * r0);
+                        }
+                        let total = delta / blank + shift_penalty(i, c);
+                        if total < best_delta {
+                            best_delta = total;
+                            best_c = Some(c);
+                        }
+                    }
+                    pos[i] = best_c;
+                    if let Some(c) = best_c {
+                        add_profile(&mut model, i, c, 1.0);
+                    }
+                    if best_c != old_c {
+                        moved = true;
+                    }
+                }
+                scale = project_scale(&model);
+                // 2. All-pairs 2-opt swaps on the broadened trace.
+                for i in 0..n_sites {
+                    if !free(&self.prior.spins[i]) {
+                        continue;
+                    }
+                    for j in 0..i {
+                        if !free(&self.prior.spins[j]) {
+                            continue;
+                        }
+                        let (Some(ci), Some(cj)) = (pos[i], pos[j]) else {
+                            continue;
+                        };
+                        if ci == cj || !inside_prior(i, cj) || !inside_prior(j, ci) {
+                            continue;
+                        }
+                        let before_pen = shift_penalty(i, ci) + shift_penalty(j, cj);
+                        let after_pen = shift_penalty(i, cj) + shift_penalty(j, ci);
+                        // Evaluate exact loss change over the affected bins.
+                        let mut before_err = 0.0;
+                        let mut after_err = 0.0;
+                        let mut touched = [
+                            (ci.saturating_sub(profiles[i].radius as usize))
+                                ..(ci + profiles[i].radius as usize + 1).min(len),
+                            (cj.saturating_sub(profiles[j].radius as usize))
+                                ..(cj + profiles[j].radius as usize + 1).min(len),
+                            (cj.saturating_sub(profiles[i].radius as usize))
+                                ..(cj + profiles[i].radius as usize + 1).min(len),
+                            (ci.saturating_sub(profiles[j].radius as usize))
+                                ..(ci + profiles[j].radius as usize + 1).min(len),
+                        ];
+                        touched.sort_unstable_by_key(|r| r.start);
+                        let mut merged: Vec<Range<usize>> = Vec::with_capacity(4);
+                        for r in touched {
+                            if let Some(last) = merged.last_mut()
+                                && r.start <= last.end
+                            {
+                                last.end = last.end.max(r.end);
+                                continue;
+                            }
+                            merged.push(r);
+                        }
+                        for r in &merged {
+                            for k in r.clone() {
+                                before_err += loss(b_scale[k] * (target[k] - scale * model[k]));
+                            }
+                        }
+                        add_profile(&mut model, i, ci, -1.0);
+                        add_profile(&mut model, j, cj, -1.0);
+                        add_profile(&mut model, i, cj, 1.0);
+                        add_profile(&mut model, j, ci, 1.0);
+                        for r in &merged {
+                            for k in r.clone() {
+                                after_err += loss(b_scale[k] * (target[k] - scale * model[k]));
+                            }
+                        }
+                        if (after_err - before_err) / blank + (after_pen - before_pen) < -1e-6 {
+                            pos[i] = Some(cj);
+                            pos[j] = Some(ci);
+                            moved = true;
+                        } else {
+                            add_profile(&mut model, i, cj, -1.0);
+                            add_profile(&mut model, j, ci, -1.0);
+                            add_profile(&mut model, i, ci, 1.0);
+                            add_profile(&mut model, j, cj, 1.0);
+                        }
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+            scale = project_scale(&model);
+            let score = full_objective(pos, &model, scale);
+            (score, model, scale)
+        };
+
+        // Orderings: largest/tightest first, and reverse (weakest first).
+        let mut forward: Vec<usize> = (0..n_sites).collect();
+        forward.sort_by(|&a, &b| {
+            let sa = &self.prior.spins[a];
+            let sb = &self.prior.spins[b];
+            (sb.nuclei() as f64 / sb.sigma_ppm).total_cmp(&(sa.nuclei() as f64 / sa.sigma_ppm))
+        });
+        let reverse: Vec<usize> = forward.iter().rev().copied().collect();
+
+        let mut best_results: Vec<(f64, Vec<Option<usize>>)> = Vec::new();
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_usize = |bound: usize| -> usize {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((rng >> 33) as usize) % bound.max(1)
+        };
+
+        let mut base_pos = prior_bins.clone();
+        let mut base_model = vec![0.0_f64; len];
+        let mut base_scale = band_scale;
+
+        for start_idx in 0..6 {
+            if cancelled() {
+                return Err("Fit cancelled".into());
+            }
+            let (mut pos, order) = match start_idx {
+                0 => (prior_bins.clone(), &forward),
+                1 => (prior_bins.clone(), &reverse),
+                _ => {
+                    // Basin-hopping kick from the best broadened solution so far:
+                    // relocate 1-2 free sites onto highest positive-residual
+                    // candidate bins (weighted by b_scale) and re-converge.
+                    let mut kicked = base_pos.clone();
+                    let free_sites: Vec<usize> = (0..n_sites)
+                        .filter(|&i| free(&self.prior.spins[i]) && candidates[i].len() > 1)
+                        .collect();
+                    if free_sites.is_empty() {
+                        break;
+                    }
+                    let kicks = if start_idx % 2 == 0 {
+                        1
+                    } else {
+                        2.min(free_sites.len())
+                    };
+                    for _ in 0..kicks {
+                        let site = free_sites[next_usize(free_sites.len())];
+                        let mut ranked_c: Vec<(usize, f64)> = candidates[site]
+                            .iter()
+                            .filter(|&&c| {
+                                kicked[site]
+                                    .is_none_or(|old| (c.abs_diff(old) as f64) * bin >= 10.0)
+                            })
+                            .map(|&c| {
+                                let res = (target[c] - base_scale * base_model[c]).max(0.0);
+                                (c, b_scale[c] * res)
+                            })
+                            .collect();
+                        ranked_c.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        let top = ranked_c.len().min(3);
+                        if top > 0 {
+                            kicked[site] = Some(ranked_c[next_usize(top)].0);
+                        }
+                    }
+                    let ord = if start_idx % 2 == 0 {
+                        &forward
+                    } else {
+                        &reverse
+                    };
+                    (kicked, ord)
+                }
+            };
+            let (score, model, scale) = settle_broad(&mut pos, order);
+            if best_results.is_empty() || score < best_results[0].0 {
+                base_pos = pos.clone();
+                base_model = model;
+                base_scale = scale;
+            }
+            best_results.push((score, pos));
+            best_results.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+
+        // Convert top two distinct broadened solutions into Systems.
+        let mut out: Vec<System> = Vec::new();
+        for (_, pos) in best_results {
+            let mut sys = self.prior.clone();
+            for (i, &slot) in pos.iter().enumerate() {
+                if let Some(c) = slot
+                    && free(&self.prior.spins[i])
+                {
+                    sys.spins[i].ppm = bin_ppm(c).clamp(
+                        self.prior.spins[i].ppm - 3.5 * self.prior.spins[i].sigma_ppm,
+                        self.prior.spins[i].ppm + 3.5 * self.prior.spins[i].sigma_ppm,
+                    );
+                }
+            }
+            let distinct = out.iter().all(|prev| {
+                prev.spins
+                    .iter()
+                    .zip(&sys.spins)
+                    .any(|(a, b)| (a.ppm - b.ppm).abs() * self.mhz > 12.)
+            });
+            if distinct {
+                out.push(sys);
+                if out.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     // A single shift step cannot cross the loss barrier when the destination
     // peak is already occupied. Exchange two free, equal-count shifts while
     // keeping their coupling networks, atom identities and prior bounds fixed.
@@ -325,6 +808,7 @@ impl Trace<'_> {
         }
         let mut best = score;
         let mut proposal = None;
+        let mut near_misses: Vec<(f64, usize, usize, System)> = Vec::new();
         for (i, a) in self.prior.spins.iter().enumerate() {
             for (j, b) in self.prior.spins[..i].iter().enumerate() {
                 let x = system.spins[i].ppm;
@@ -348,6 +832,33 @@ impl Trace<'_> {
                 if value < best && score - value > 1e-6 {
                     best = value;
                     proposal = Some((trial, value));
+                } else if value < score + 0.008 {
+                    near_misses.push((value, i, j, trial));
+                }
+            }
+        }
+        // A swapped multiplet pair whose sharp lines miss by a few Hz can look
+        // slightly worse before local shift settling. Briefly polish just the
+        // two swapped shifts on the top near-miss pairs.
+        if !near_misses.is_empty() {
+            near_misses.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (value, i, j, trial) in near_misses.into_iter().take(4) {
+                if cancelled() {
+                    return Err("Fit cancelled".into());
+                }
+                let pair_coords: Vec<usize> = (0..self.coordinates.len())
+                    .filter(|&k| {
+                        matches!(self.coordinates[k].parameter, Parameter::Shift(s) if s == i || s == j)
+                    })
+                    .collect();
+                if pair_coords.is_empty() {
+                    continue;
+                }
+                let (settled, settled_val) =
+                    self.refine_subset(trial, value, &pair_coords, cancelled)?;
+                if settled_val < best && score - settled_val > 1e-6 {
+                    best = settled_val;
+                    proposal = Some((settled, settled_val));
                 }
             }
         }
@@ -559,6 +1070,8 @@ impl Trace<'_> {
             Parameter::Width => false,
         });
         let whole = std::mem::take(&mut self.windows);
+        let whole_scale = std::mem::replace(&mut self.sample_scale, vec![1.0; self.data.len()]);
+        let whole_blank = std::mem::replace(&mut self.blank, self.unweighted_blank);
         let refine = |trace: &mut Self,
                       trial: System,
                       windows: &Vec<Range<usize>>,
@@ -632,6 +1145,8 @@ impl Trace<'_> {
             Ok((incumbent, settled))
         })();
         self.windows = whole;
+        self.sample_scale = whole_scale;
+        self.blank = whole_blank;
         let (incumbent, settled) = result?;
         // Distance of the group's couplings from their priors.
         let strain = |system: &System| {
@@ -666,11 +1181,16 @@ impl Trace<'_> {
                     Parameter::Shift(_) => width.max(1.) / self.mhz / 3.5,
                     _ => MEASURED_HZ,
                 };
-                // Never widen a narrower prior.
-                if 3.5 * sigma < c.radius {
-                    c.penalty *= (c.radius / (3.5 * sigma)).powi(2);
-                    c.radius = 3.5 * sigma;
-                    c.center = c.parameter.value(current);
+                // Never widen a narrower prior or extend past the original bounds,
+                // while keeping the penalty centered on the measured value.
+                let new_radius = 3.5 * sigma;
+                if new_radius < c.radius {
+                    let val = c.parameter.value(current);
+                    c.penalty *= (c.radius / new_radius).powi(2);
+                    c.radius = new_radius;
+                    c.center = val;
+                    c.lo = c.lo.max(val - new_radius);
+                    c.hi = c.hi.min(val + new_radius);
                 }
             }
         }
@@ -942,7 +1462,7 @@ impl Trace<'_> {
             // so broad unfitted multiplets outrank narrow line-shape flanks.
             let mut prefix = vec![0.0_f64; n + 1];
             for k in 0..n {
-                let pos = (self.data[k] - scale * self.model[k]).max(0.0);
+                let pos = self.sample_scale[k] * (self.data[k] - scale * self.model[k]).max(0.0);
                 prefix[k + 1] = prefix[k] + pos;
             }
             let smoothed = |k: usize| -> f64 {
@@ -992,7 +1512,7 @@ impl Trace<'_> {
                 }
                 let cur_ppm = current.spins[i].ppm;
                 // Rank candidate targets per site by residual mass minus prior penalty
-                // and probe only the top 4 targets (bounds worst-case evaluations).
+                // and probe only the top 6 targets (bounds worst-case evaluations).
                 let mut site_targets: Vec<(f64, f64)> = targets
                     .iter()
                     .filter_map(|&(_, center_ppm, mass)| {
@@ -1007,7 +1527,7 @@ impl Trace<'_> {
                     })
                     .collect();
                 site_targets.sort_by(|a, b| b.1.total_cmp(&a.1));
-                for &(center_ppm, _) in site_targets.iter().take(4) {
+                for &(center_ppm, _) in site_targets.iter().take(6) {
                     for offset in [0.0, -probe_step, probe_step] {
                         let target_ppm = (center_ppm + offset).clamp(
                             prior.ppm - 3.5 * prior.sigma_ppm,
@@ -1043,12 +1563,7 @@ mod tests {
     use crate::spin::Coordinate;
 
     fn reading(site: usize, edges: &[usize], options: &[&[f64]]) -> Reading {
-        let coordinate = |k: usize| Coordinate {
-            parameter: Parameter::Coupling(k),
-            center: 0.,
-            radius: 15.,
-            penalty: 0.,
-        };
+        let coordinate = |k: usize| Coordinate::new(Parameter::Coupling(k), 0., 15., 0.);
         Reading {
             site,
             window: 0..1,
@@ -1085,5 +1600,67 @@ mod tests {
         // 7.5 against 7.6 Hz agrees better than 8.0 against 7.6 Hz. A 2 Hz
         // reading of the shared coupling fits neither.
         assert_eq!(consistent(&group), [[1, 0], [0, 0]]);
+    }
+
+    #[test]
+    fn empty_option_reading_from_read_multiplet_is_dropped() {
+        // Build a real Trace where sites 0 and 1 share a 7 Hz doublet (in-bounds)
+        // and site 2 shares an 8 Hz coupling with site 0 whose prior bound is
+        // far away (center 20 Hz, radius 1 Hz). read_multiplet must return None
+        // for site 2 so it cannot poison the linked (0, 1) reading group.
+        let site = |ppm| super::super::Spin {
+            ppm,
+            count: 1,
+            sigma_ppm: 0.2,
+            pinned: false,
+            copies: 1,
+        };
+        let system = System {
+            spins: vec![site(1.5), site(2.5), site(3.5)],
+            couplings: vec![
+                Coupling {
+                    a: 0,
+                    b: 1,
+                    hz: 7.0,
+                    sigma_hz: 2.0,
+                },
+                Coupling {
+                    a: 0,
+                    b: 2,
+                    hz: 8.0,
+                    sigma_hz: 2.0,
+                },
+            ],
+            linewidth_hz: 0.8,
+        };
+        let ppm: Vec<f64> = (0..=8_000).map(|i| 0.5 + i as f64 * 5e-4).collect();
+        let mhz = 400.0;
+        let measured = super::super::simulate(&system, &ppm, mhz).unwrap();
+        let max = measured.iter().copied().fold(0.0_f64, f64::max);
+        let data: Vec<f64> = measured.iter().map(|&y| y / max).collect();
+        let regions = super::super::regions::discover(&ppm, &measured, mhz);
+        let grid = super::super::Grid::new(&ppm, mhz).unwrap();
+        let blank: f64 = data.iter().copied().map(loss).sum();
+        let trace = Trace {
+            prior: &system,
+            quantum: super::super::quantum::Hamiltonian::new(&system, true).unwrap(),
+            coordinates: vec![
+                Coordinate::new(Parameter::Coupling(0), 7.0, 7.0, 0.),
+                // Out-of-bounds tight bound on coupling 1 so site 2 has zero valid options.
+                Coordinate::new(Parameter::Coupling(1), 25.0, 1.0, 0.),
+            ],
+            mhz,
+            grid,
+            windows: std::iter::once(0..data.len()).collect(),
+            sample_scale: vec![1.0; data.len()],
+            data,
+            blank,
+            unweighted_blank: blank,
+            peaks: vec![],
+            model: vec![0.0; ppm.len()],
+            width_factors: vec![],
+            evaluations: 0,
+        };
+        assert!(trace.read_multiplet(&system, 2, &regions).is_none());
     }
 }
