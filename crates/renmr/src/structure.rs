@@ -4,6 +4,7 @@
 use crate::{Result, spin::System};
 use std::collections::{BTreeMap, HashSet};
 
+mod chair;
 pub mod heteronuclear;
 mod predict;
 mod read;

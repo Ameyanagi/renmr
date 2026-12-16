@@ -3,7 +3,10 @@
 //! During placement each proposed site spends part of the observed area.
 //! The experiments may be nonquantitative. These guesses compete with the
 //! height-based starts under exactly the same quantum objective.
-use super::{Parameter, Result, System, Trace, free, regions::Region, seed_template, splittings};
+use super::{
+    Coupling, Parameter, Result, System, Trace, free, regions::Region, seed_template, splittings,
+};
+use std::ops::Range;
 
 struct Profile {
     weight: Vec<f64>,
@@ -18,6 +21,110 @@ impl Profile {
             (k < len).then_some((k, w))
         })
     }
+}
+
+/// A resolved multiplet read as first-order splittings of one site.
+struct Reading {
+    site: usize,
+    /// Samples spanned by the picked lines.
+    window: Range<usize>,
+    /// Median FWHM in Hz of the picked lines.
+    width: f64,
+    /// Overlap of the best first-order pattern with the picked lines, at most one.
+    similarity: f64,
+    /// Search coordinate and index of each coupling of the site.
+    edges: Vec<(super::Coordinate, usize)>,
+    /// Pattern midpoint in ppm and signed J per edge, for every attribution
+    /// of a guess within the bounds.
+    options: Vec<(f64, Vec<f64>)>,
+}
+
+/// Apparent splittings of one coupling in two multiplets differ by
+/// second-order shifts of roughly J²/2Δν and by errors in the picked maxima.
+const SHARED_HZ: f64 = 0.75;
+/// Exact evaluations spent on the attributions of one group of multiplets.
+const JOINT_TRIALS: usize = 48;
+/// Least overlap of a first-order pattern with its lines to count as read.
+const MATCHED: f64 = 0.9;
+/// Relative misfit difference below which two attributions fit alike.
+const TIE: f64 = 0.1;
+/// Standard deviation of a coupling measured from a matched multiplet.
+const MEASURED_HZ: f64 = 0.3;
+
+/// Groups of two or more readings connected through shared couplings.
+fn linked(readings: &[Reading]) -> Vec<Vec<&Reading>> {
+    let mut group: Vec<_> = (0..readings.len()).collect();
+    for (i, a) in readings.iter().enumerate() {
+        for (j, b) in readings[..i].iter().enumerate() {
+            if a.edges.iter().any(|e| b.edges.iter().any(|f| e.1 == f.1)) {
+                let (from, to) = (group[i], group[j]);
+                for g in &mut group {
+                    if *g == from {
+                        *g = to;
+                    }
+                }
+            }
+        }
+    }
+    (0..readings.len())
+        .map(|g| {
+            readings
+                .iter()
+                .zip(&group)
+                .filter_map(|(r, &k)| (k == g).then_some(r))
+                .collect::<Vec<_>>()
+        })
+        .filter(|members| members.len() > 1)
+        .collect()
+}
+
+/// One option per reading such that every coupling shared by two readings
+/// agrees within SHARED_HZ, best agreement first. A bounded depth-first
+/// search: a reading contradicting an earlier choice prunes its subtree.
+fn consistent(group: &[&Reading]) -> Vec<Vec<usize>> {
+    fn extend(
+        group: &[&Reading],
+        choice: &mut Vec<usize>,
+        cost: f64,
+        budget: &mut usize,
+        found: &mut Vec<(f64, Vec<usize>)>,
+    ) {
+        let Some(reading) = group.get(choice.len()) else {
+            found.push((cost, choice.clone()));
+            return;
+        };
+        for (pick, option) in reading.options.iter().enumerate() {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            let mut total = cost;
+            for (earlier, &chosen) in group.iter().zip(choice.iter()) {
+                for (e, hz) in reading.edges.iter().zip(&option.1) {
+                    for (f, other) in earlier.edges.iter().zip(&earlier.options[chosen].1) {
+                        if e.1 == f.1 {
+                            let gap = (hz - other).abs();
+                            total += if gap <= SHARED_HZ {
+                                gap * gap
+                            } else {
+                                f64::INFINITY
+                            };
+                        }
+                    }
+                }
+            }
+            if total.is_finite() {
+                choice.push(pick);
+                extend(group, choice, total, budget, found);
+                choice.pop();
+            }
+        }
+    }
+    let mut found = Vec::new();
+    extend(group, &mut Vec::new(), 0., &mut 100_000, &mut found);
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.truncate(JOINT_TRIALS);
+    found.into_iter().map(|(_, choice)| choice).collect()
 }
 
 impl Trace<'_> {
@@ -245,6 +352,369 @@ impl Trace<'_> {
             }
         }
         Ok(proposal)
+    }
+
+    // Read one resolved one-proton multiplet with up to four single-proton
+    // partners as a first-order pattern: its center and every attribution of
+    // its splittings to the site's couplings that stays within their bounds.
+    fn read_multiplet(&self, current: &System, s: usize, regions: &[Region]) -> Option<Reading> {
+        let prior = &self.prior.spins[s];
+        let touches = |j: &&super::Coupling| j.a == s || j.b == s;
+        let edges: Vec<_> = self
+            .coordinates
+            .iter()
+            .filter_map(|c| match c.parameter {
+                Parameter::Coupling(k) => touches(&&current.couplings[k]).then_some((*c, k)),
+                _ => None,
+            })
+            .collect();
+        if !free(prior)
+            || prior.count != 1
+            || !(1..=splittings::MAX_DEGREE).contains(&edges.len())
+            || current.couplings.iter().filter(touches).count() != edges.len()
+            || current
+                .couplings
+                .iter()
+                .filter(touches)
+                .any(|j| current.spins[j.a + j.b - s].count != 1)
+        {
+            return None;
+        }
+        let span = |r: &Region| {
+            let ppm = r.peaks.iter().map(|p| p.0);
+            let margin = 3. / self.mhz;
+            ppm.clone().fold(f64::INFINITY, f64::min) - margin
+                ..=ppm.fold(f64::NEG_INFINITY, f64::max) + margin
+        };
+        // Other sites in the same envelope make its line pattern ambiguous.
+        let region = regions.iter().find(|r| {
+            let span = span(r);
+            (0..current.spins.len()).all(|i| span.contains(&current.spins[i].ppm) == (i == s))
+        })?;
+        let pattern = splittings::proposals(&region.peaks, self.mhz, edges.len(), region.width);
+        let mut orders = vec![vec![]];
+        for _ in 0..edges.len() {
+            let mut longer = Vec::new();
+            for order in &orders {
+                for pick in (0..edges.len()).filter(|pick| !order.contains(pick)) {
+                    longer.push([order.as_slice(), &[pick]].concat());
+                }
+            }
+            orders = longer;
+        }
+        let mut options: Vec<(f64, Vec<f64>)> = Vec::new();
+        for (guess, &center) in pattern.guesses.iter().zip(&pattern.centers) {
+            let center = center.clamp(
+                prior.ppm - 3.5 * prior.sigma_ppm,
+                prior.ppm + 3.5 * prior.sigma_ppm,
+            );
+            for order in &orders {
+                let option: Vec<_> = edges
+                    .iter()
+                    .zip(order)
+                    .map(|((c, _), &pick)| guess[pick].copysign(c.center))
+                    .collect();
+                let inside = option
+                    .iter()
+                    .zip(&edges)
+                    .all(|(hz, (c, _))| (hz - c.center).abs() <= c.radius);
+                if inside && options.iter().all(|old| old.1 != option) {
+                    options.push((center, option));
+                }
+            }
+        }
+        if options.is_empty() {
+            return None;
+        }
+        let bound = |ppm: f64| (self.grid.index(ppm).round().max(0.) as usize).min(self.data.len());
+        let (a, b) = (bound(*span(region).start()), bound(*span(region).end()));
+        Some(Reading {
+            site: s,
+            window: a.min(b)..a.max(b),
+            width: region.width,
+            similarity: pattern.similarity,
+            edges,
+            options,
+        })
+    }
+
+    // A sharp tall singlet fixes the shared linewidth. Multiplets broadened
+    // by unresolved couplings or exchange then look alike under every
+    // attribution of their splittings: no narrow model line fits a broad
+    // measured one. Start each width group holding a resolved multiplet at
+    // the measured width of its lines. test_widths refines these factors and
+    // decides whether they are kept.
+    fn measure_widths(&mut self, system: &System, readings: &[Reading]) {
+        if system.linewidth_hz < 1.4 * self.grid.hz {
+            return;
+        }
+        let mut factors = vec![1.; system.spins.len()];
+        let floor = (1.3 * self.grid.hz / system.linewidth_hz).max(1. / 3.);
+        for group in self.width_groups(system) {
+            let read: Vec<_> = readings
+                .iter()
+                .filter(|r| group.contains(&r.site))
+                .map(|r| r.width)
+                .collect();
+            if read.is_empty() {
+                continue;
+            }
+            let mean = read.iter().sum::<f64>() / read.len() as f64;
+            let factor = (mean / system.linewidth_hz).clamp(floor, 3.);
+            for i in group {
+                factors[i] = factor;
+            }
+        }
+        if factors.iter().any(|f| f.ln().abs() > 0.12) {
+            self.width_factors = factors;
+        }
+    }
+
+    // How well the model reproduces the shape of each window, whatever its
+    // height: the sum over windows of 1 - cos² between model and data.
+    fn shape_misfit(&self, windows: &[Range<usize>]) -> f64 {
+        let term = |w: &Range<usize>| {
+            let (mut xy, mut xx, mut yy) = (0., 0., 0.);
+            for i in w.clone() {
+                xy += self.model[i] * self.data[i];
+                xx += self.model[i].powi(2);
+                yy += self.data[i].powi(2);
+            }
+            if xx > 0. && yy > 0. {
+                1. - xy.max(0.).powi(2) / (xx * yy)
+            } else {
+                1.
+            }
+        };
+        windows.iter().map(term).sum()
+    }
+
+    // Settle and compare trial attributions for a group of linked multiplets.
+    // Under the whole-trace score a one-proton multiplet beside a tall
+    // singlet weighs next to nothing, and an overlapped partner can gain more
+    // from an unrelated peak than the resolved lines lose. So refine the
+    // group on its own samples, and judge each trial by the shape of every
+    // multiplet it touches, each counting alike: the group's own and those of
+    // its coupling partners, which tell which neighbor causes which splitting.
+    fn settle(
+        &mut self,
+        current: &mut System,
+        group: &[&Reading],
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<bool> {
+        let read = |site: usize| group.iter().any(|r| r.site == site);
+        let edge = |k: usize| group.iter().any(|r| r.edges.iter().any(|e| e.1 == k));
+        let partner = |site: usize| {
+            !read(site)
+                && current
+                    .couplings
+                    .iter()
+                    .enumerate()
+                    .any(|(k, j)| edge(k) && (j.a == site || j.b == site))
+        };
+        let merge = |windows: &mut Vec<Range<usize>>| {
+            windows.sort_unstable_by_key(|w| w.start);
+            windows.dedup_by(|next, last| {
+                let overlap = next.start <= last.end;
+                if overlap {
+                    last.end = last.end.max(next.end);
+                }
+                overlap
+            });
+        };
+        let mut own: Vec<_> = group.iter().map(|r| r.window.clone()).collect();
+        let half = 20. / self.grid.hz;
+        let bound = |x: f64| (x.round().max(0.) as usize).min(self.data.len());
+        let mut partners: Vec<_> = (0..current.spins.len())
+            .filter(|&site| partner(site))
+            .map(|site| {
+                let center = self.grid.index(current.spins[site].ppm);
+                bound(center - half)..bound(center + half)
+            })
+            .collect();
+        merge(&mut partners);
+        let judged = [own.as_slice(), &partners].concat();
+        merge(&mut own);
+        let mut all = judged.clone();
+        merge(&mut all);
+        let subset = |trace: &Self, keep: &dyn Fn(Parameter) -> bool| -> Vec<usize> {
+            (0..trace.coordinates.len())
+                .filter(|&i| keep(trace.coordinates[i].parameter))
+                .collect()
+        };
+        let measured = subset(self, &|p| match p {
+            Parameter::Shift(site) => read(site),
+            Parameter::Coupling(k) => edge(k),
+            Parameter::Width => false,
+        });
+        // An unresolved partner still shapes these lines through strong
+        // coupling to another partner. Let its shift and that coupling
+        // follow, on its own samples too so that it stays on its signal.
+        let nuisance = subset(self, &|p| match p {
+            Parameter::Shift(site) => partner(site),
+            Parameter::Coupling(k) => {
+                let j = &current.couplings[k];
+                partner(j.a) && partner(j.b)
+            }
+            Parameter::Width => false,
+        });
+        let whole = std::mem::take(&mut self.windows);
+        let refine = |trace: &mut Self,
+                      trial: System,
+                      windows: &Vec<Range<usize>>,
+                      coordinates: &[usize]|
+         -> Result<(f64, System)> {
+            trace.windows.clone_from(windows);
+            let value = trace.evaluate(&trial)?.0;
+            let trial = trace.refine_subset(trial, value, coordinates, cancelled)?.0;
+            trace.evaluate(&trial)?;
+            Ok((trace.shape_misfit(&judged), trial))
+        };
+        let settle = |trace: &mut Self, trial: System| -> Result<(f64, System)> {
+            let trial = refine(trace, trial, &own, &measured)?.1;
+            // Two strongly coupled partners split the lines of this group
+            // further. Clean first-order multiplets rule that out, and no
+            // small step leaves it, so also try their coupling near zero.
+            let mut weak = trial.clone();
+            for &i in &nuisance {
+                let c = trace.coordinates[i];
+                if matches!(c.parameter, Parameter::Coupling(_)) {
+                    let value = c.parameter.value(&weak);
+                    c.move_by(&mut weak, -value);
+                }
+            }
+            let mut best = refine(trace, trial, &all, &nuisance)?;
+            if !nuisance.is_empty() {
+                let other = refine(trace, weak, &all, &nuisance)?;
+                if other.0 < best.0 {
+                    best = other;
+                }
+            }
+            refine(trace, best.1, &own, &measured)
+        };
+        let result = (|| -> Result<(f64, Vec<(f64, System)>)> {
+            let mut ranked = Vec::new();
+            for choice in consistent(group) {
+                if cancelled() {
+                    return Err("Fit cancelled".into());
+                }
+                let mut trial = current.clone();
+                let mut seen = vec![0.; trial.couplings.len()];
+                for (reading, &pick) in group.iter().zip(&choice) {
+                    let (center, option) = &reading.options[pick];
+                    trial.spins[reading.site].ppm = *center;
+                    for (&(_, k), &hz) in reading.edges.iter().zip(option) {
+                        // Average the two readings of a shared coupling.
+                        let j = &mut trial.couplings[k].hz;
+                        *j = (*j * seen[k] + hz) / (seen[k] + 1.);
+                        seen[k] += 1.;
+                    }
+                }
+                self.evaluate(&trial)?;
+                ranked.push((self.shape_misfit(&judged), trial));
+            }
+            ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // A trial that reads every coupling as the incumbent has it
+            // would only settle the incumbent again.
+            ranked.retain(|(_, trial)| {
+                let moved = |(j, k): (&Coupling, &Coupling)| (j.hz - k.hz).abs() > SHARED_HZ;
+                trial.couplings.iter().zip(&current.couplings).any(moved)
+            });
+            if ranked.is_empty() {
+                return Ok((0., vec![]));
+            }
+            // The incumbent competes on equal terms, settled in the same way.
+            let incumbent = settle(self, current.clone())?.0;
+            let mut settled = Vec::new();
+            for (_, trial) in ranked.into_iter().take(2) {
+                settled.push(settle(self, trial)?);
+            }
+            Ok((incumbent, settled))
+        })();
+        self.windows = whole;
+        let (incumbent, settled) = result?;
+        // Distance of the group's couplings from their priors.
+        let strain = |system: &System| {
+            self.coordinates
+                .iter()
+                .filter(|c| matches!(c.parameter, Parameter::Coupling(k) if edge(k)))
+                .map(|c| ((c.parameter.value(system) - c.center) / c.radius).powi(2))
+                .sum::<f64>()
+        };
+        let least = settled.iter().map(|t| t.0).fold(f64::INFINITY, f64::min);
+        if least >= (1. - TIE) * incumbent {
+            return Ok(false);
+        }
+        // Lines cannot always tell which neighbor causes which splitting.
+        // Among attributions that fit alike, prefer the one nearest the priors.
+        let Some((_, chosen)) = settled
+            .into_iter()
+            .filter(|t| t.0 <= (1. + TIE) * least)
+            .min_by(|a, b| strain(&a.1).total_cmp(&strain(&b.1)))
+        else {
+            return Ok(false);
+        };
+        *current = chosen;
+        // A coupling read alike in two clean multiplets is a measurement.
+        // Hold these multiplets near the measured values, so that the
+        // whole-trace refinement cannot trade them for an overlapped region.
+        if group.iter().all(|r| r.similarity >= MATCHED) {
+            let width = current.linewidth_hz;
+            for i in measured {
+                let c = &mut self.coordinates[i];
+                let sigma = match c.parameter {
+                    Parameter::Shift(_) => width.max(1.) / self.mhz / 3.5,
+                    _ => MEASURED_HZ,
+                };
+                // Never widen a narrower prior.
+                if 3.5 * sigma < c.radius {
+                    c.penalty *= (c.radius / (3.5 * sigma)).powi(2);
+                    c.radius = 3.5 * sigma;
+                    c.center = c.parameter.value(current);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    // A coupling seen in two resolved multiplets must read the same in both.
+    // Changing one multiplet alone would spoil its partner, so the multiplets
+    // linked by shared couplings are attributed together, including those
+    // with four neighbors. Each multiplet is simulated at the measured width
+    // of its own lines: a tall sharp singlet fixes the common width, and no
+    // narrow model line can tell attributions of a broader multiplet apart.
+    // Returns None, leaving the widths untouched, if no group improves.
+    pub(super) fn match_linked(
+        &mut self,
+        system: &System,
+        regions: &[Region],
+        measured_widths: bool,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Option<System>> {
+        let mut current = system.clone();
+        let mut found = false;
+        let seeded = measured_widths && self.width_factors.is_empty();
+        // A second pass revisits groups whose neighbors changed after them.
+        for pass in 0..2 {
+            let readings: Vec<_> = (0..current.spins.len())
+                .filter_map(|s| self.read_multiplet(&current, s, regions))
+                .collect();
+            if pass == 0 && seeded {
+                self.measure_widths(&current, &readings);
+            }
+            let mut changed = false;
+            for group in linked(&readings) {
+                changed |= self.settle(&mut current, &group, cancelled)?;
+            }
+            found |= changed;
+            if !changed {
+                break;
+            }
+        }
+        if seeded && !found {
+            self.width_factors.clear();
+        }
+        Ok(found.then_some(current))
     }
 
     // Matching the lines of a multiplet has many local minima in the shift and
@@ -564,5 +1034,56 @@ impl Trace<'_> {
             moved = true;
         }
         Ok(moved.then_some((current, current_score)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spin::Coordinate;
+
+    fn reading(site: usize, edges: &[usize], options: &[&[f64]]) -> Reading {
+        let coordinate = |k: usize| Coordinate {
+            parameter: Parameter::Coupling(k),
+            center: 0.,
+            radius: 15.,
+            penalty: 0.,
+        };
+        Reading {
+            site,
+            window: 0..1,
+            width: 1.,
+            similarity: 1.,
+            edges: edges.iter().map(|&k| (coordinate(k), k)).collect(),
+            options: options.iter().map(|hz| (0., hz.to_vec())).collect(),
+        }
+    }
+
+    #[test]
+    fn multiplets_sharing_a_coupling_are_attributed_together() {
+        // Sites 0 and 1 share coupling 7. Site 2 shares none with them.
+        let readings = [
+            reading(0, &[7, 3], &[&[11.2, 3.8], &[3.8, 11.2]]),
+            reading(1, &[5, 7], &[&[8.0, 3.6], &[3.6, 8.0]]),
+            reading(2, &[9], &[&[6.]]),
+        ];
+        let groups = linked(&readings);
+        assert_eq!(groups.len(), 1);
+        let sites: Vec<_> = groups[0].iter().map(|r| r.site).collect();
+        assert_eq!(sites, [0, 1]);
+        // Only 3.8 and 3.6 Hz read the shared coupling alike.
+        assert_eq!(consistent(&groups[0]), [[1, 0]]);
+    }
+
+    #[test]
+    fn consistent_attributions_rank_by_agreement_of_shared_couplings() {
+        let group = [
+            reading(0, &[1, 2], &[&[8.0, 7.5], &[7.5, 8.0]]),
+            reading(1, &[1], &[&[7.6], &[2.0]]),
+        ];
+        let group: Vec<_> = group.iter().collect();
+        // 7.5 against 7.6 Hz agrees better than 8.0 against 7.6 Hz. A 2 Hz
+        // reading of the shared coupling fits neither.
+        assert_eq!(consistent(&group), [[1, 0], [0, 0]]);
     }
 }

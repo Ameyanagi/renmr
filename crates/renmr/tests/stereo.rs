@@ -265,3 +265,99 @@ fn retained_start_outside_the_search_interval_cannot_flag_stereo() {
         );
     }
 }
+
+#[test]
+fn flattened_3d_ring_withholds_karplus_review_while_puckered_ring_keeps_it() {
+    // 2-methyl-1,4-dioxane: ring oxygens at positions 2 and 5 split the
+    // proton network into small exact subsystems (6H and 4H) while keeping
+    // a locked six-membered chair with vicinal ring C–C bonds.
+    let build = |pucker: f64| {
+        let mut atoms = vec![];
+        let mut bonds = vec![];
+        let ring = |k: usize| {
+            let angle = std::f64::consts::FRAC_PI_3 * k as f64;
+            let z = if k.is_multiple_of(2) { pucker } else { -pucker };
+            ([1.45 * angle.cos(), 1.45 * angle.sin(), z], angle)
+        };
+        for k in 0..6 {
+            let elem = if k == 2 || k == 5 { "O" } else { "C" };
+            atoms.push((elem, ring(k).0));
+            bonds.push((k + 1, (k + 1) % 6 + 1));
+        }
+        for k in [0usize, 1, 3, 4] {
+            let ([x, y, z], angle) = ring(k);
+            for (n, up) in [1., -1.].into_iter().enumerate() {
+                let element = if (k, n) == (0, 0) { "C" } else { "H" };
+                let scale = if element == "C" { 1.0 } else { 0.85 };
+                let radial = if element == "C" { 0.9 } else { 0.65 };
+                atoms.push((
+                    element,
+                    [
+                        x + radial * angle.cos(),
+                        y + radial * angle.sin(),
+                        z + scale * up,
+                    ],
+                ));
+                bonds.push((k + 1, atoms.len()));
+            }
+        }
+        // Methyl carbon is atom 7 (1-based).
+        for n in 0..3 {
+            let theta = 2.0 * std::f64::consts::PI * n as f64 / 3.0;
+            atoms.push((
+                "H",
+                [
+                    2.35 + 0.5 * theta.cos(),
+                    0.5 * theta.sin(),
+                    1.65 + 0.2 * theta.sin(),
+                ],
+            ));
+            bonds.push((7, atoms.len()));
+        }
+        let mut text = format!(
+            "\n  test\n\n{:>3}{:>3}  0  0  0  0  0  0  0  0999 V2000\n",
+            atoms.len(),
+            bonds.len()
+        );
+        for (element, [x, y, z]) in atoms {
+            text += &format!("{x:>10.4}{y:>10.4}{z:>10.4} {element:<3} 0  0  0  0  0  0\n");
+        }
+        for (a, b) in bonds {
+            text += &format!("{a:>3}{b:>3}  1  0\n");
+        }
+        renmr::structure::parse(&(text + "M  END\n")).unwrap()
+    };
+
+    let a = axis();
+    let grid: Vec<_> = (0..a.points).map(|i| a.ppm(i)).collect();
+    let flat = build(0.0);
+    let p_flat = flat.predict("1H").unwrap();
+    let y_flat = spin::simulate(&p_flat.system, &grid, a.frequency_mhz).unwrap();
+    let f_flat = spin::fit(&p_flat.system, &grid, &y_flat, a.frequency_mhz).unwrap();
+    let checks_flat = flat.karplus_review(&p_flat, &f_flat, &a);
+    let ring_vicinal: Vec<_> = checks_flat
+        .iter()
+        .filter(|c| c.parents[0] != c.parents[1] && c.parents.iter().all(|&id| id <= 6))
+        .collect();
+    assert!(!ring_vicinal.is_empty());
+    for c in ring_vicinal {
+        assert!(
+            c.expected_hz.is_none() && !c.review && c.note.contains("Flattened 3D ring"),
+            "{c:?}"
+        );
+    }
+
+    let puckered = build(0.25);
+    let p_puck = puckered.predict("1H").unwrap();
+    let y_puck = spin::simulate(&p_puck.system, &grid, a.frequency_mhz).unwrap();
+    let f_puck = spin::fit(&p_puck.system, &grid, &y_puck, a.frequency_mhz).unwrap();
+    let checks_puck = puckered.karplus_review(&p_puck, &f_puck, &a);
+    let ring_vicinal_puck: Vec<_> = checks_puck
+        .iter()
+        .filter(|c| c.parents[0] != c.parents[1] && c.parents.iter().all(|&id| id <= 6))
+        .collect();
+    assert!(
+        ring_vicinal_puck.iter().any(|c| c.expected_hz.is_some()),
+        "{ring_vicinal_puck:?}"
+    );
+}

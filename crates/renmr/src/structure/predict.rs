@@ -297,6 +297,7 @@ impl Molecule {
         } else {
             vec![false; self.atoms.len()]
         };
+        let chairs = if proton { self.chairs(&graph) } else { vec![] };
         let mut auto_split = 0usize;
         let mut bridging_hydride = false;
         for (i, atom) in self.atoms.iter().enumerate() {
@@ -366,23 +367,33 @@ impl Molecule {
             {
                 let split_sigma = sigma_ppm.hypot(0.25);
                 let explicit = ids.len() == 3;
-                let (d_a, d_b) = if explicit {
-                    let ja = self.max_ring_vicinal_j(i, Some(ids[1]), None, &graph);
-                    let jb = self.max_ring_vicinal_j(i, Some(ids[2]), None, &graph);
-                    match (ja, jb) {
-                        (Some(a), Some(b)) if a - b >= 2.0 => (-0.25, 0.25),
-                        (Some(a), Some(b)) if b - a >= 2.0 => (0.25, -0.25),
-                        _ => (-0.12, 0.12),
-                    }
+                let first = if explicit {
+                    let h = self.atoms.iter().position(|a| a.id == ids[1]);
+                    h.map(chair::Slot::Atom)
                 } else {
-                    let ja = self.max_ring_vicinal_j(i, None, Some(0), &graph);
-                    let jb = self.max_ring_vicinal_j(i, None, Some(1), &graph);
-                    match (ja, jb) {
-                        (Some(a), Some(b)) if a - b >= 2.0 => (-0.25, 0.25),
-                        (Some(a), Some(b)) if b - a >= 2.0 => (0.25, -0.25),
-                        _ => (-0.15, 0.15),
-                    }
+                    Some(chair::Slot::Implicit(0))
                 };
+                // An axial ring proton resonates upfield of its equatorial partner.
+                let (d_a, d_b) =
+                    if let Some(axial) = first.and_then(|slot| chair::axial(&chairs, i, slot)) {
+                        if axial { (-0.25, 0.25) } else { (0.25, -0.25) }
+                    } else if explicit {
+                        let ja = self.max_ring_vicinal_j(i, Some(ids[1]), None, &graph);
+                        let jb = self.max_ring_vicinal_j(i, Some(ids[2]), None, &graph);
+                        match (ja, jb) {
+                            (Some(a), Some(b)) if a - b >= 2.0 => (-0.25, 0.25),
+                            (Some(a), Some(b)) if b - a >= 2.0 => (0.25, -0.25),
+                            _ => (-0.12, 0.12),
+                        }
+                    } else {
+                        let ja = self.max_ring_vicinal_j(i, None, Some(0), &graph);
+                        let jb = self.max_ring_vicinal_j(i, None, Some(1), &graph);
+                        match (ja, jb) {
+                            (Some(a), Some(b)) if a - b >= 2.0 => (-0.25, 0.25),
+                            (Some(a), Some(b)) if b - a >= 2.0 => (0.25, -0.25),
+                            _ => (-0.15, 0.15),
+                        }
+                    };
                 let ids_a = if explicit {
                     vec![atom.id, ids[1]]
                 } else {
@@ -454,7 +465,20 @@ impl Molecule {
                 warnings.push("Exchangeable OH/NH/SH positions and integrals can vary. Their couplings are omitted.".into());
             }
             let mut geometric = 0;
+            let mut idealized = 0;
             let mut w_couplings = 0;
+            let slot = |s: usize| {
+                let slot = match (implicit_h_index[s], atom_ids[s].as_slice()) {
+                    _ if spins[s].count != 1 => return None,
+                    (Some(k), _) => chair::Slot::Implicit(k),
+                    (None, [_]) => chair::Slot::Implicit(0),
+                    (None, [_, h]) => {
+                        chair::Slot::Atom(self.atoms.iter().position(|a| a.id == *h)?)
+                    }
+                    _ => return None,
+                };
+                Some((parents[s], slot))
+            };
             for (b, &j) in parents.iter().enumerate() {
                 for (a, &i) in parents[..b].iter().enumerate() {
                     if self.atoms[i].element != "C" || self.atoms[j].element != "C" {
@@ -486,7 +510,26 @@ impl Molecule {
                             let saturated = [i, j]
                                 .iter()
                                 .all(|&k| graph[k].iter().all(|&(_, o)| o == 1));
-                            if saturated
+                            let het = [i, j]
+                                .iter()
+                                .map(|&k| {
+                                    graph[k]
+                                        .iter()
+                                        .filter(|&&(l, _)| {
+                                            matches!(
+                                                self.atoms[l].element.as_str(),
+                                                "O" | "N" | "F" | "Cl" | "Br"
+                                            )
+                                        })
+                                        .count()
+                                })
+                                .sum::<usize>();
+                            if let (Some(x), Some(y)) = (slot(a), slot(b))
+                                && let Some(hz) = chair::vicinal(&chairs, x, y, het)
+                            {
+                                idealized += 1;
+                                (hz, if het >= 2 { 2.0 } else { 1.8 })
+                            } else if saturated
                                 && let Some(hz) = self.vicinal_indexed(
                                     &atom_ids[a],
                                     &atom_ids[b],
@@ -516,8 +559,7 @@ impl Molecule {
                         {
                             (1.7, 0.8)
                         }
-                        None if !self.conformers.is_empty()
-                            && spins[a].count == 1
+                        None if spins[a].count == 1
                             && spins[b].count == 1
                             && split_ring_ch2[i].max(split_ring_ch2[j])
                             && !self.atoms[i].aromatic
@@ -536,15 +578,19 @@ impl Molecule {
                                     && graph[j].iter().any(|&(l, o2)| l == m && o2 == 1))
                                 .then_some(m)
                             });
-                            if let Some(mid) = shared_mid
-                                && self.is_planar_w_path(
+                            let Some(mid) = shared_mid else { continue };
+                            let ideal = slot(a)
+                                .zip(slot(b))
+                                .and_then(|(x, y)| chair::w_path(&chairs, x, mid, y));
+                            if ideal.unwrap_or_else(|| {
+                                self.is_planar_w_path(
                                     &atom_ids[a],
                                     &atom_ids[b],
                                     self.atoms[mid].id,
                                     implicit_h_index[a],
                                     implicit_h_index[b],
                                 )
-                            {
+                            }) {
                                 w_couplings += 1;
                                 (1.8, 1.0)
                             } else {
@@ -558,12 +604,15 @@ impl Molecule {
             }
             if geometric > 0 {
                 warnings.push(format!("Karplus estimates for {geometric} vicinal coupling(s), averaged over equivalent H pairs and supplied conformer weights. Fast exchange assumed."));
-            } else if !couplings.is_empty() {
+            } else if idealized == 0 && !couplings.is_empty() {
                 warnings.push("Empirical couplings. No complete sp³ H–C–C–H geometry used.".into());
+            }
+            if idealized > 0 {
+                warnings.push(format!("Idealized chair estimates for {idealized} vicinal coupling(s) in six-membered ring(s) without usable 3D pucker. The bulkier substituents are placed equatorial."));
             }
             if w_couplings > 0 {
                 warnings.push(format!(
-                    "Included {w_couplings} four-bond 3D W-coupling prior(s) (1.8 ± 1.0 Hz) for rigid trans-coplanar H–C–C–C–H paths."
+                    "Included {w_couplings} four-bond W-coupling prior(s) (1.8 ± 1.0 Hz) for rigid trans-coplanar H–C–C–C–H paths."
                 ));
             }
         } else {
