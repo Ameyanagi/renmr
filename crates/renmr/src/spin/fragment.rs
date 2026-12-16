@@ -453,9 +453,12 @@ pub fn find_fragment(
                 .iter()
                 .filter(|j| j.a == i || j.b == i)
                 .count();
+            // This random search reads at most three neighbours. A fourth
+            // costs a far larger path search in each of the regions.
+            let max_degree = if degree > 3 { 0 } else { degree };
             regions
                 .iter()
-                .map(|r| splittings::proposals(&r.peaks, mhz, degree, r.width))
+                .map(|r| splittings::proposals(&r.peaks, mhz, max_degree, r.width))
                 .collect()
         })
         .collect();

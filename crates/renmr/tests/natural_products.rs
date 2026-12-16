@@ -100,7 +100,7 @@ fn methyl_doublet_does_not_absorb_allylic_protons_or_a_reference() {
 #[test]
 fn auto_splits_diastereotopic_ring_methylenes_only() {
     // L-menthone (bmse000375) has 3 diastereotopic cyclohexanone CH2 carbons -> 12 proton sites,
-    // 3 geminal couplings at -13 Hz, individual 3D Karplus vicinal estimates, and 3D W-couplings.
+    // 3 geminal couplings at -13 Hz, per-proton vicinal estimates and a W-coupling.
     let (_, menthone) = entry("bmse000375");
     let pred = menthone.predict("1H").unwrap();
     assert_eq!(pred.system.spins.len(), 12);
@@ -113,6 +113,14 @@ fn auto_splits_diastereotopic_ring_methylenes_only() {
         .collect();
     assert_eq!(geminal.len(), 3);
     assert!(geminal.iter().all(|j| (j.hz + 13.0).abs() < 1e-9));
+    // The deposited ring is nearly flat, so its ten H–C–C–H pairs take chair
+    // values with both alkyl groups equatorial. Each ring methine proton is
+    // then axial, anti to one proton of every ring CH₂ beside it.
+    let ring = |hz: f64| {
+        let chair = |j: &&renmr::spin::Coupling| j.sigma_hz == 1.8 && j.hz == hz;
+        pred.system.couplings.iter().filter(chair).count()
+    };
+    assert_eq!((ring(12.0), ring(3.7), ring(3.0)), (4, 5, 1));
     // Pooled prediction preserves one site per parent for structure screening.
     assert_eq!(menthone.predict_pooled("1H").unwrap().system.spins.len(), 9);
 

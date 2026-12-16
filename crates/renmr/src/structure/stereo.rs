@@ -4,7 +4,7 @@
 //! by Haasnoot et al. (Tetrahedron 1980, doi:10.1016/0040-4020(80)80155-4),
 //! are outside this generic model. Never invert J to assign a torsion.
 
-use super::{Conformer, Molecule, Neighbors, Point3, Prediction, predict::karplus};
+use super::{Conformer, Molecule, Neighbors, Point3, Prediction, chair, predict::karplus};
 use crate::{Axis, spin::Fit};
 
 #[derive(Clone, Debug)]
@@ -67,6 +67,7 @@ impl Molecule {
             return vec![];
         };
         let graph = self.ligand_neighbors();
+        let chairs = self.chairs(&graph);
         // A conservative first-order envelope, including the effective
         // linewidth at each site. Blended sites lose the discrepancy flag.
         let mut radii: Vec<_> = (0..spins.len()).map(|i| fit.width_hz(i)).collect();
@@ -108,6 +109,9 @@ impl Molecule {
                 Err("Geminal coupling on one parent. Karplus requires two adjacent carbons.")
             } else if split_without_h_ids {
                 Err("Split site labels do not specify which 3D hydrogen is a or b.")
+            } else if !self.conformers.is_empty() && chair::covers_bond(&chairs, atoms[0], atoms[1])
+            {
+                Err("Flattened 3D ring. Supplied coordinates lack chair pucker for Karplus review.")
             } else {
                 self.vicinal_geometry(&graph, atoms, sites.map(|i| ids[i]), counts)
             };

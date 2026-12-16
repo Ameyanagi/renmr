@@ -483,10 +483,23 @@ struct Coordinate {
     parameter: Parameter,
     center: f64,
     radius: f64,
+    lo: f64,
+    hi: f64,
     penalty: f64,
 }
 
 impl Coordinate {
+    fn new(parameter: Parameter, center: f64, radius: f64, penalty: f64) -> Self {
+        Self {
+            parameter,
+            center,
+            radius,
+            lo: center - radius,
+            hi: center + radius,
+            penalty,
+        }
+    }
+
     fn step(self, width: f64, mhz: f64) -> f64 {
         match self.parameter {
             Parameter::Shift(_) => width / mhz,
@@ -497,10 +510,7 @@ impl Coordinate {
 
     fn move_by(self, system: &mut System, delta: f64) {
         let x = self.parameter.value(system) + delta;
-        self.parameter.assign(
-            system,
-            x.clamp(self.center - self.radius, self.center + self.radius),
-        );
+        self.parameter.assign(system, x.clamp(self.lo, self.hi));
     }
 }
 
@@ -533,7 +543,13 @@ struct Trace<'a> {
     grid: Grid,
     windows: Vec<Range<usize>>,
     data: Vec<f64>,
+    /// Per-sample residual scaling from the local ±15 Hz measured envelope so
+    /// small 1H multiplets carry area-comparable weight beside tall methyl,
+    /// tert-butyl, or Cp* singlets without distorting line shapes inside each
+    /// multiplet.
+    sample_scale: Vec<f64>,
     blank: f64,
+    unweighted_blank: f64,
     peaks: Vec<usize>,
     model: Vec<f64>,
     width_factors: Vec<f64>,
@@ -547,6 +563,16 @@ impl Trace<'_> {
         self.windows
             .iter()
             .flat_map(|r| self.model[r.clone()].iter().zip(&self.data[r.clone()]))
+    }
+
+    fn weighted_samples(&self) -> impl Iterator<Item = (f64, f64, f64)> + '_ {
+        self.windows.iter().flat_map(|r| {
+            self.model[r.clone()]
+                .iter()
+                .zip(&self.data[r.clone()])
+                .zip(&self.sample_scale[r.clone()])
+                .map(|((&x, &y), &s)| (x, y, s))
+        })
     }
 
     // Match translated first-order templates against the remaining signal.
@@ -690,16 +716,18 @@ impl Trace<'_> {
         let mut scale = 0.0;
         for iter in 0..3 {
             let (mut xy, mut xx) = (0.0, 0.0);
-            for (&x, &y) in self.samples() {
+            for (x, y, s) in self.weighted_samples() {
                 if x == 0.0 {
                     continue;
                 }
-                let r: f64 = y - x * scale;
-                let w = if iter == 0 || r.abs() <= HUBER {
-                    1.0
-                } else {
-                    HUBER / r.abs()
-                };
+                let r: f64 = s * (y - x * scale);
+                let w = s
+                    * s
+                    * if iter == 0 || r.abs() <= HUBER {
+                        1.0
+                    } else {
+                        HUBER / r.abs()
+                    };
                 xy += w * x * y;
                 xx += w * x * x;
             }
@@ -708,20 +736,24 @@ impl Trace<'_> {
             }
         }
         let error = self
-            .samples()
-            .map(|(&x, &y)| loss(y - x * scale))
+            .weighted_samples()
+            .map(|(x, y, s)| loss(s * (y - x * scale)))
             .sum::<f64>()
             / self.blank;
-        let penalty = self.penalty(system);
+        (
+            error + self.penalty(system) + self.unequal_widths(system),
+            scale,
+        )
+    }
+
+    /// Cost of widths that differ from the common one.
+    fn unequal_widths(&self, system: &System) -> f64 {
         let broadening = self
             .width_factors
             .iter()
             .map(|w| w.ln().powi(2))
             .sum::<f64>();
-        (
-            error + penalty + 0.012 * broadening / system.spins.len() as f64,
-            scale,
-        )
+        0.012 * broadening / system.spins.len() as f64
     }
 
     fn penalty(&self, system: &System) -> f64 {
@@ -820,9 +852,13 @@ impl Trace<'_> {
                 .zip(&predicted)
                 .map(|(&k, &x)| self.data[k] - x)
                 .collect();
-            let weights: Vec<_> = residual
+            let weights: Vec<_> = active_idx
                 .iter()
-                .map(|r| (HUBER / r.abs()).min(1.) / self.blank)
+                .zip(&residual)
+                .map(|(&k, &r)| {
+                    let s = self.sample_scale[k];
+                    s * s * (HUBER / (s * r).abs()).min(1.) / self.blank
+                })
                 .collect();
             let mut columns = Vec::with_capacity(n);
             for i in 0..n {
@@ -1146,6 +1182,62 @@ fn coupling_weights(system: &System, mhz: f64) -> Vec<f64> {
     energy
 }
 
+/// Fixed per-sample residual scaling derived from the local ±15 Hz peak envelope.
+/// Inside each multiplet the envelope equals its tallest apex so Lorentzian line
+/// shapes and intensity ratios stay undistorted, while across multiplets squared
+/// residuals scale proportionally to area instead of `height²`, with Huber
+/// capping preserved on unassigned solvent and impurity peaks.
+fn envelope_scale(data: &[f64], hz_per_point: f64) -> Vec<f64> {
+    let n = data.len();
+    if n == 0 || hz_per_point <= 0. {
+        return vec![1.0; n];
+    }
+    let stride = (n / 4096).max(1);
+    let mut sub: Vec<f64> = data.iter().step_by(stride).copied().collect();
+    sub.sort_by(f64::total_cmp);
+    let med = sub[sub.len() / 2];
+    let mut devs: Vec<f64> = sub.iter().map(|&v| (v - med).abs()).collect();
+    devs.sort_by(f64::total_cmp);
+    let noise = 1.4826 * devs[devs.len() / 2];
+    let floor = (8.0 * noise).max(0.03);
+
+    let half = (15.0 / hz_per_point).round().max(1.0) as usize;
+    let mut env = vec![0.0_f64; n];
+    let mut deque: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    let push = |deque: &mut std::collections::VecDeque<usize>, idx: usize| {
+        let v = data[idx].max(0.0);
+        while let Some(&back) = deque.back() {
+            if data[back].max(0.0) <= v {
+                deque.pop_back();
+            } else {
+                break;
+            }
+        }
+        deque.push_back(idx);
+    };
+    for idx in 0..half.min(n) {
+        push(&mut deque, idx);
+    }
+    for (i, slot) in env.iter_mut().enumerate() {
+        let add = i + half;
+        if add < n {
+            push(&mut deque, add);
+        }
+        let lo = i.saturating_sub(half);
+        while let Some(&front) = deque.front() {
+            if front < lo {
+                deque.pop_front();
+            } else {
+                break;
+            }
+        }
+        *slot = deque.front().map_or(0.0, |&j| data[j].max(0.0));
+    }
+    env.into_iter()
+        .map(|e| ((1.0 + floor) / (e + floor)).sqrt())
+        .collect()
+}
+
 fn fit_trace(
     system: &System,
     initial: &System,
@@ -1222,16 +1314,26 @@ fn fit_trace(
         peaks
     };
     let peaks = find_peaks(&data, 0.005);
-    let blank = data.iter().copied().map(loss).sum();
+    let sample_scale = if matches!(mode, FitModel::Assignment { .. }) {
+        envelope_scale(&data, grid.hz)
+    } else {
+        vec![1.0; data.len()]
+    };
+    let unweighted_blank: f64 = data.iter().copied().map(loss).sum();
+    let blank: f64 = data
+        .iter()
+        .zip(&sample_scale)
+        .map(|(&y, &s)| loss(s * y))
+        .sum();
     let mut coordinates = vec![];
     let weight = coupling_weights(system, mhz);
     for (i, s) in system.spins.iter().enumerate().filter(|(_, s)| free(s)) {
-        coordinates.push(Coordinate {
-            parameter: Parameter::Shift(i),
-            center: s.ppm,
-            radius: 3.5 * s.sigma_ppm,
-            penalty: 0.025 / system.spins.len() as f64 / s.sigma_ppm.powi(2),
-        });
+        coordinates.push(Coordinate::new(
+            Parameter::Shift(i),
+            s.ppm,
+            3.5 * s.sigma_ppm,
+            0.025 / system.spins.len() as f64 / s.sigma_ppm.powi(2),
+        ));
     }
     for (i, j) in system
         .couplings
@@ -1239,25 +1341,25 @@ fn fit_trace(
         .enumerate()
         .filter(|(_, j)| j.sigma_hz > 0.)
     {
-        coordinates.push(Coordinate {
-            parameter: Parameter::Coupling(i),
-            center: j.hz,
-            radius: 3.5 * j.sigma_hz,
+        coordinates.push(Coordinate::new(
+            Parameter::Coupling(i),
+            j.hz,
+            3.5 * j.sigma_hz,
             // The pooled vicinal estimate is not two independent J measurements.
             // Leave the split experiment bounded, without pulling J values to the priors.
-            penalty: if matches!(mode, FitModel::Split(pair) if pair.contains(&j.a) || pair.contains(&j.b)) {
+            if matches!(mode, FitModel::Split(pair) if pair.contains(&j.a) || pair.contains(&j.b)) {
                 0.
             } else {
                 0.0125 * (weight[j.a] + weight[j.b]) / j.sigma_hz.powi(2)
             },
-        });
+        ));
     }
-    coordinates.push(Coordinate {
-        parameter: Parameter::Width,
-        center: system.linewidth_hz.ln(),
-        radius: 2.3,
-        penalty: 0.008,
-    });
+    coordinates.push(Coordinate::new(
+        Parameter::Width,
+        system.linewidth_hz.ln(),
+        2.3,
+        0.008,
+    ));
     let mut trace = Trace {
         prior: system,
         coordinates,
@@ -1270,8 +1372,10 @@ fn fit_trace(
         grid,
         windows,
         data,
+        sample_scale,
         peaks,
         blank,
+        unweighted_blank,
         model: vec![0.0; ppm.len()],
         width_factors: Vec::new(),
         evaluations: 0,
@@ -1299,11 +1403,13 @@ fn fit_trace(
         && !edited
         && system.spins.len() >= 3
         && !trace.peaks.is_empty();
+    let mut broad_starts = Vec::new();
     if volume_search {
         starts.push(trace.area_start(2.5, 1., &cancelled)?);
         starts.push(trace.area_start(1., 0.85, &cancelled)?);
         starts.push(trace.area_start(5.0, 0.80, &cancelled)?);
         starts.push(trace.area_start(4.0, 0.65, &cancelled)?);
+        broad_starts = trace.broad_basin_starts(&cancelled)?;
     }
     let mut ranked = Vec::new();
     for (i, candidate) in starts.into_iter().enumerate() {
@@ -1311,12 +1417,54 @@ fn fit_trace(
         ranked.push((candidate, score, edited && i == 0));
     }
     ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.total_cmp(&b.1)));
+    let limit: usize = if edited || volume_search { 3 } else { 2 };
+    let mut selected: Vec<(System, f64)> = ranked
+        .iter()
+        .take(limit.saturating_sub(usize::from(!broad_starts.is_empty())))
+        .map(|(c, s, _)| (c.clone(), *s))
+        .collect();
+    // Admit the best distinct broadened basin-hopping start into quantum
+    // refinement (keeping total finalist count bounded at 3) so a few-Hz line
+    // offset on the sharp trace cannot discard an area-balanced arrangement.
+    for mut candidate in broad_starts {
+        let distinct = selected.iter().all(|(existing, _)| {
+            candidate
+                .spins
+                .iter()
+                .zip(&existing.spins)
+                .any(|(a, b)| (a.ppm - b.ppm).abs() * mhz > 12.)
+        });
+        if !distinct {
+            continue;
+        }
+        // Coarse-to-fine handoff: settle shifts at moderate width first so
+        // sites glide smoothly from the broadened envelope into multiplet centers.
+        let saved_width = candidate.linewidth_hz;
+        let shift_coords: Vec<usize> = (0..trace.coordinates.len())
+            .filter(|&i| matches!(trace.coordinates[i].parameter, Parameter::Shift(_)))
+            .collect();
+        if !shift_coords.is_empty() {
+            candidate.linewidth_hz = saved_width.max(3.5);
+            let coarse_score = trace.evaluate(&candidate)?.0;
+            candidate = trace
+                .refine_subset(candidate, coarse_score, &shift_coords, &cancelled)?
+                .0;
+            candidate.linewidth_hz = saved_width;
+        }
+        let score = trace.evaluate(&candidate)?.0;
+        selected.push((candidate, score));
+        break;
+    }
+    if selected.len() < limit {
+        for (c, s, _) in ranked.into_iter().skip(selected.len()) {
+            selected.push((c, s));
+            if selected.len() >= limit {
+                break;
+            }
+        }
+    }
     let mut finalists = Vec::new();
-    for (candidate, score, _) in
-        ranked
-            .into_iter()
-            .take(if edited || volume_search { 3 } else { 2 })
-    {
+    for (candidate, score) in selected {
         finalists.push(trace.refine(candidate, score, &cancelled)?);
     }
     let (best, score) = finalists
@@ -1370,6 +1518,11 @@ fn fit_trace(
             }
         }
     }
+    // Linked multiplet matching may temporarily tighten priors around clean
+    // measured multiplets while whole-trace refinement settles overlapped
+    // partners. Keep the original search coordinates so the final score and
+    // reported coupling_bounds_hz stay comparable across candidates and review.
+    let original_coordinates = trace.coordinates.clone();
     if volume_search {
         let regions = regions::discover(ppm, measured, mhz);
         if let Some((found, cost)) =
@@ -1384,6 +1537,16 @@ fn fit_trace(
                 shared_score = trial_score;
             }
         }
+        // The shapes of the linked multiplets decided. Their measured widths
+        // and tightened priors now define the score of the result.
+        let widths = matches!(mode, FitModel::Assignment { common_only: false });
+        if let Some(found) = trace.match_linked(&system, &regions, widths, &cancelled)? {
+            let cost = trace.evaluate(&found)?.0;
+            (system, shared_score) = trace.refine(found, cost, &cancelled)?;
+            if let Some(polished) = trace.polish(&mut system, &cancelled)? {
+                shared_score = polished;
+            }
+        }
     }
     if volume_search
         && let Some((mut trial, mut trial_score)) =
@@ -1396,11 +1559,23 @@ fn fit_trace(
             system = trial;
         }
     }
+    // Restore the unweighted Huber scale before group-width testing so
+    // shared_error matches the common-width fit exactly and Fit.score,
+    // poor_match, close-alternative checks, and compare.rs rankings remain
+    // calibrated on the exact unweighted scale even on noisy spectra.
+    trace.sample_scale.fill(1.0);
+    trace.blank = trace.unweighted_blank;
     let group_widths = if matches!(mode, FitModel::Assignment { common_only: false }) {
         trace.test_widths(&mut system, &cancelled)?
     } else {
         None
     };
+    trace.coordinates = original_coordinates;
+    let saved_wf = std::mem::take(&mut trace.width_factors);
+    for (alternative, other_score) in &mut finalists {
+        *other_score = trace.evaluate(alternative)?.0;
+    }
+    trace.width_factors = saved_wf;
     let (score, unit_scale) = trace.evaluate(&system)?;
     let scale = unit_scale * max;
     let mut simulated: Vec<_> = trace.model.iter().map(|&x| scale * x).collect();
@@ -1435,7 +1610,7 @@ fn fit_trace(
         ));
     }
     if finalists.iter().any(|(alternative, other_score)| {
-        if (other_score - score).abs() >= CLOSE_SCORE {
+        if other_score - score >= CLOSE_SCORE {
             return false;
         }
         let differs = |i: usize, k: usize| {
@@ -1744,6 +1919,463 @@ mod tests {
         }
         for (s, t) in result.system.spins.iter().zip(&truth.spins) {
             assert!((s.ppm - t.ppm).abs() < 5e-4, "{:?}", result.system.spins);
+        }
+    }
+
+    #[test]
+    fn linked_multiplets_settle_shared_couplings_at_their_own_width() {
+        // Ring multiplets of one proton each beside a sharp 15-proton singlet
+        // and an unassigned line that holds much of the residual. The priors
+        // give the large and small vicinal splittings to the wrong neighbors
+        // in multiplets that share those couplings, and one multiplet has
+        // four neighbors. The multiplets are broader than the singlet.
+        let site = |ppm, count| Spin {
+            ppm,
+            count,
+            sigma_ppm: 0.2,
+            pinned: false,
+            copies: 1,
+        };
+        let edge = |a, b, hz, sigma_hz| Coupling { a, b, hz, sigma_hz };
+        let prior = System {
+            spins: vec![
+                site(1.3, 15),
+                site(5.1, 1),
+                site(4.7, 1),
+                site(2.9, 1),
+                site(3.6, 1),
+                site(2.3, 1),
+            ],
+            couplings: vec![
+                edge(1, 2, -10., 3.5),
+                edge(1, 3, 5.5, 3.),
+                edge(2, 3, 9.5, 3.),
+                edge(1, 4, 9.5, 3.),
+                edge(2, 4, 5.5, 3.),
+                edge(3, 4, -13., 3.5),
+                edge(3, 5, 7., 2.),
+            ],
+            linewidth_hz: 1.,
+        };
+        let mut truth = prior.clone();
+        for (s, ppm) in truth
+            .spins
+            .iter_mut()
+            .zip([1.32, 5.13, 4.66, 2.87, 3.64, 2.26])
+        {
+            s.ppm = ppm;
+        }
+        let hz = [-11.6, 8.4, 3.2, 7.4, 11.5, -14.1, 5.3];
+        for (j, hz) in truth.couplings.iter_mut().zip(hz) {
+            j.hz = hz;
+        }
+        let ppm: Vec<_> = (0..=22_000).map(|i| 0.5 + i as f64 * 2.5e-4).collect();
+        let sharp = System {
+            spins: vec![truth.spins[0].clone(), site(5.8, 8)],
+            couplings: vec![],
+            linewidth_hz: 0.7,
+        };
+        let mut ring = truth.clone();
+        ring.spins.remove(0);
+        for j in &mut ring.couplings {
+            (j.a, j.b) = (j.a - 1, j.b - 1);
+        }
+        ring.linewidth_hz = 1.2;
+        let mut measured = simulate(&sharp, &ppm, 400.).unwrap();
+        for (y, x) in measured
+            .iter_mut()
+            .zip(simulate(&ring, &ppm, 400.).unwrap())
+        {
+            *y += x;
+        }
+        let result =
+            refine_assignment_with_cancel(&prior, &prior, &ppm, &measured, 400., || false).unwrap();
+        for (j, t) in result.system.couplings.iter().zip(&truth.couplings) {
+            assert!((j.hz - t.hz).abs() < 0.2, "{:?}", result.system.couplings);
+        }
+        for (s, t) in result.system.spins.iter().zip(&truth.spins) {
+            assert!((s.ppm - t.ppm).abs() < 5e-4, "{:?}", result.system.spins);
+        }
+        // The unassigned line keeps the whole-trace residual high, so the
+        // multiplets earn their width within their own windows.
+        assert!(result.relative_error > 0.3);
+        assert!(
+            (result.width_hz(0) - 0.7).abs() < 0.05,
+            "{:?}",
+            result.group_widths
+        );
+        for i in 1..5 {
+            assert!(
+                (result.width_hz(i) - 1.2).abs() < 0.1,
+                "{:?}",
+                result.group_widths
+            );
+        }
+    }
+
+    #[test]
+    fn a_broad_isolated_line_keeps_its_area_and_takes_its_own_width() {
+        // A bridging hydride three times broader than the sharp ligand
+        // singlets reaches a third of the height that a common width
+        // predicts at its center. Its area is all there.
+        let site = |ppm, count, sigma_ppm| Spin {
+            ppm,
+            count,
+            sigma_ppm,
+            pinned: false,
+            copies: 1,
+        };
+        let prior = System {
+            spins: vec![site(1.5, 15, 0.3), site(3.9, 2, 0.3), site(-9., 1, 3.2)],
+            couplings: vec![],
+            linewidth_hz: 1.,
+        };
+        let ppm: Vec<_> = (0..=48_000).map(|i| -18. + i as f64 * 5e-4).collect();
+        let line = |ppm_at, count, linewidth_hz| System {
+            spins: vec![site(ppm_at, count, 0.3)],
+            couplings: vec![],
+            linewidth_hz,
+        };
+        let mut measured = vec![0.; ppm.len()];
+        for part in [line(1.52, 15, 0.7), line(3.91, 2, 0.7), line(-10.4, 1, 2.1)] {
+            for (y, x) in measured
+                .iter_mut()
+                .zip(simulate(&part, &ppm, 400.).unwrap())
+            {
+                *y += x;
+            }
+        }
+        let result =
+            refine_assignment_with_cancel(&prior, &prior, &ppm, &measured, 400., || false).unwrap();
+        assert!((result.system.spins[2].ppm + 10.4).abs() < 1e-3);
+        assert!(
+            (result.width_hz(0) - 0.7).abs() < 0.05,
+            "{:?}",
+            result.group_widths
+        );
+        assert!(
+            (result.width_hz(2) - 2.1).abs() < 0.2,
+            "{:?}",
+            result.group_widths
+        );
+    }
+
+    #[test]
+    fn coarse_grid_does_not_panic_in_measure_widths() {
+        // Reproduces coarse sampling (1.0 Hz/pt) with true width 0.3 Hz
+        // (< 0.43 samples), which previously panicked in measure_widths().
+        let site = |ppm| Spin {
+            ppm,
+            count: 1,
+            sigma_ppm: 0.2,
+            pinned: false,
+            copies: 1,
+        };
+        let prior = System {
+            spins: vec![site(1.0), site(2.0), site(3.0), site(4.0)],
+            couplings: vec![
+                Coupling {
+                    a: 0,
+                    b: 1,
+                    hz: 7.0,
+                    sigma_hz: 2.0,
+                },
+                Coupling {
+                    a: 1,
+                    b: 2,
+                    hz: 5.0,
+                    sigma_hz: 2.0,
+                },
+            ],
+            linewidth_hz: 1.0,
+        };
+        let mut truth = prior.clone();
+        truth.linewidth_hz = 0.3;
+        // 400 MHz, 1.0 Hz/pt = 0.0025 ppm/pt over 0..5 ppm (2001 pts).
+        let ppm: Vec<_> = (0..=2_000).map(|i| i as f64 * 0.0025).collect();
+        let measured = simulate(&truth, &ppm, 400.).unwrap();
+        let result =
+            refine_assignment_with_cancel(&prior, &prior, &ppm, &measured, 400., || false).unwrap();
+        assert!(result.system.linewidth_hz > 0.);
+    }
+
+    #[test]
+    fn flat_baseline_offset_does_not_fabricate_width_for_missing_hydride() {
+        // A 0.2% constant DC baseline offset over ±10 Hz must not satisfy
+        // the isolated-line area check for an absent bridging hydride.
+        let site = |ppm, count, sigma_ppm| Spin {
+            ppm,
+            count,
+            sigma_ppm,
+            pinned: false,
+            copies: 1,
+        };
+        let prior = System {
+            spins: vec![site(1.5, 15, 0.3), site(3.9, 2, 0.3), site(-9., 1, 3.2)],
+            couplings: vec![],
+            linewidth_hz: 1.,
+        };
+        let ppm: Vec<_> = (0..=48_000).map(|i| -18. + i as f64 * 5e-4).collect();
+        let present = System {
+            spins: vec![site(1.52, 15, 0.3), site(3.91, 2, 0.3)],
+            couplings: vec![],
+            linewidth_hz: 0.7,
+        };
+        let mut measured = simulate(&present, &ppm, 400.).unwrap();
+        let peak_max = measured.iter().copied().fold(0_f64, f64::max);
+        for y in &mut measured {
+            *y += 0.002 * peak_max;
+        }
+        let result =
+            refine_assignment_with_cancel(&prior, &prior, &ppm, &measured, 400., || false).unwrap();
+        assert!(
+            result.group_widths.is_none(),
+            "missing hydride should not enable group widths from flat baseline: {:?}",
+            result.group_widths
+        );
+    }
+
+    #[test]
+    fn noisy_linked_multiplets_recover_couplings_and_preserve_original_bounds() {
+        // Realistic noisy spectrum with a tall 15H singlet, an unassigned
+        // solvent peak, and a coupled 5-spin multiplet system containing a
+        // degree-4 site whose prior couplings are swapped relative to truth.
+        let site = |ppm, count| Spin {
+            ppm,
+            count,
+            sigma_ppm: 0.2,
+            pinned: false,
+            copies: 1,
+        };
+        let edge = |a, b, hz, sigma_hz| Coupling { a, b, hz, sigma_hz };
+        let prior = System {
+            spins: vec![
+                site(1.3, 15),
+                site(5.1, 1),
+                site(4.7, 1),
+                site(2.9, 1),
+                site(3.6, 1),
+                site(2.3, 1),
+            ],
+            couplings: vec![
+                edge(1, 2, -10., 3.5),
+                edge(1, 3, 5.5, 3.),
+                edge(2, 3, 9.5, 3.),
+                edge(1, 4, 9.5, 3.),
+                edge(2, 4, 5.5, 3.),
+                edge(3, 4, -13., 3.5),
+                edge(3, 5, 7., 2.),
+            ],
+            linewidth_hz: 1.,
+        };
+        let mut truth = prior.clone();
+        for (s, ppm) in truth
+            .spins
+            .iter_mut()
+            .zip([1.32, 5.13, 4.66, 2.87, 3.64, 2.26])
+        {
+            s.ppm = ppm;
+        }
+        for (j, hz) in truth
+            .couplings
+            .iter_mut()
+            .zip([-11.6, 8.4, 3.2, 7.4, 11.5, -14.1, 5.3])
+        {
+            j.hz = hz;
+        }
+        let ppm: Vec<_> = (0..=22_000).map(|i| 0.5 + i as f64 * 2.5e-4).collect();
+        let sharp = System {
+            spins: vec![truth.spins[0].clone(), site(5.8, 8)],
+            couplings: vec![],
+            linewidth_hz: 0.7,
+        };
+        let mut ring = truth.clone();
+        ring.spins.remove(0);
+        for j in &mut ring.couplings {
+            (j.a, j.b) = (j.a - 1, j.b - 1);
+        }
+        ring.linewidth_hz = 1.25;
+        let mut measured = simulate(&sharp, &ppm, 400.).unwrap();
+        let ring_trace = simulate(&ring, &ppm, 400.).unwrap();
+        let multiplet_max = ring_trace.iter().copied().fold(0_f64, f64::max);
+        // Deterministic pseudo-Gaussian noise (~1.5% of multiplet apex).
+        let mut state: u64 = 0x51a3_c0de_1234_5678;
+        let mut next_u = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 11) as f64) / ((1_u64 << 53) as f64)
+        };
+        for (y, x) in measured.iter_mut().zip(ring_trace) {
+            let n = (next_u() + next_u() + next_u() - 1.5) * 0.015 * multiplet_max;
+            *y += x + n;
+        }
+        let result =
+            refine_assignment_with_cancel(&prior, &prior, &ppm, &measured, 400., || false).unwrap();
+        for (j, t) in result.system.couplings.iter().zip(&truth.couplings) {
+            assert!(
+                (j.hz - t.hz).abs() < 0.35,
+                "expected ~{}, got {:?}",
+                t.hz,
+                result.system.couplings
+            );
+        }
+        // Original coupling_bounds_hz must not shrink to ±1.05 Hz after linked matching.
+        for (bounds, p) in result.coupling_bounds_hz.iter().zip(&prior.couplings) {
+            let span = bounds[1] - bounds[0];
+            assert!(
+                span >= 6.0 * p.sigma_hz,
+                "coupling bounds shrank unexpectedly: {bounds:?} for sigma {}",
+                p.sigma_hz
+            );
+        }
+    }
+
+    #[test]
+    fn envelope_scale_boosts_small_multiplets_without_distorting_their_window() {
+        // 400 MHz grid, 0.25 Hz/pt (1600 pts = 400 Hz = 1 ppm).
+        // Tall singlet (1.0) at 100 Hz; small multiplet (0.05) around 300 Hz.
+        let hz_per_pt = 0.25;
+        let mut data = vec![0.0; 1600];
+        data[400] = 1.0; // 100 Hz
+        data[1188] = 0.05; // 297 Hz
+        data[1200] = 0.05; // 300 Hz
+        data[1212] = 0.05; // 303 Hz
+        let scale = envelope_scale(&data, hz_per_pt);
+        // Tall singlet has scale ~1.0.
+        assert!((scale[400] - 1.0).abs() < 1e-6);
+        // Small multiplet lines and inter-line valleys (within ±15 Hz) share
+        // the exact same boosted scale so line shapes stay undistorted.
+        assert!(
+            scale[1200] > 3.0,
+            "expected strong boost, got {}",
+            scale[1200]
+        );
+        assert!((scale[1188] - scale[1200]).abs() < 1e-9);
+        assert!((scale[1194] - scale[1200]).abs() < 1e-9);
+        assert!((scale[1212] - scale[1200]).abs() < 1e-9);
+    }
+
+    #[test]
+    fn broad_basin_starts_separate_small_multiplet_from_tall_singlet() {
+        // Two 3H singlets + one 1H doublet whose prior starts midway between
+        // a tall 3H singlet (1.0 ppm) and its true 1H doublet (1.6 ppm).
+        let site = |ppm, count, sigma_ppm| Spin {
+            ppm,
+            count,
+            sigma_ppm,
+            pinned: false,
+            copies: 1,
+        };
+        let prior = System {
+            spins: vec![
+                site(1.0, 3, 0.3),
+                site(2.5, 3, 0.3),
+                site(1.25, 1, 0.4),
+                site(3.2, 1, 0.3),
+            ],
+            couplings: vec![Coupling {
+                a: 2,
+                b: 3,
+                hz: 7.5,
+                sigma_hz: 2.0,
+            }],
+            linewidth_hz: 1.0,
+        };
+        let mut truth = prior.clone();
+        truth.spins[0].ppm = 1.02;
+        truth.spins[1].ppm = 2.48;
+        truth.spins[2].ppm = 1.62;
+        truth.spins[3].ppm = 3.18;
+        let ppm: Vec<_> = (0..=8_000).map(|i| 0.5 + i as f64 * 4e-4).collect();
+        let measured = simulate(&truth, &ppm, 400.).unwrap();
+        let result =
+            refine_assignment_with_cancel(&prior, &prior, &ppm, &measured, 400., || false).unwrap();
+        assert!(
+            (result.system.spins[2].ppm - 1.62).abs() < 0.01,
+            "1H doublet should settle on 1.62 ppm rather than 1.02 singlet: {:?}",
+            result.system.spins
+        );
+    }
+
+    #[test]
+    fn noisy_spectrum_keeps_calibrated_unweighted_score_and_no_false_poor_match() {
+        // Reproduces Opus's 6-site 400 MHz 16k-point probe with 0.2% noise:
+        // envelope weighting during search must not inflate the reported
+        // Fit.score or flip poor_match on an accurate noisy fit.
+        let site = |ppm, count| Spin {
+            ppm,
+            count,
+            sigma_ppm: 0.25,
+            pinned: false,
+            copies: 1,
+        };
+        let prior = System {
+            spins: vec![
+                site(1.0, 3),
+                site(2.0, 2),
+                site(3.0, 1),
+                site(4.0, 1),
+                site(5.0, 1),
+                site(6.0, 1),
+            ],
+            couplings: vec![
+                Coupling {
+                    a: 0,
+                    b: 1,
+                    hz: 7.0,
+                    sigma_hz: 2.0,
+                },
+                Coupling {
+                    a: 2,
+                    b: 3,
+                    hz: 8.0,
+                    sigma_hz: 2.0,
+                },
+                Coupling {
+                    a: 4,
+                    b: 5,
+                    hz: 6.5,
+                    sigma_hz: 2.0,
+                },
+            ],
+            linewidth_hz: 1.0,
+        };
+        let mut truth = prior.clone();
+        for (s, ppm) in truth
+            .spins
+            .iter_mut()
+            .zip([1.05, 2.04, 2.96, 4.03, 5.06, 5.95])
+        {
+            s.ppm = ppm;
+        }
+        let ppm: Vec<_> = (0..16_000).map(|i| 0.0 + i as f64 * 5e-4).collect();
+        let mut measured = simulate(&truth, &ppm, 400.).unwrap();
+        let peak = measured.iter().copied().fold(0_f64, f64::max);
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next_n = || {
+            let mut sum = 0.0;
+            for _ in 0..12 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                sum += ((state >> 11) as f64) / ((1_u64 << 53) as f64);
+            }
+            sum - 6.0
+        };
+        for y in &mut measured {
+            *y += 0.005 * peak * next_n();
+        }
+        let result =
+            refine_assignment_with_cancel(&prior, &prior, &ppm, &measured, 400., || false).unwrap();
+        assert!(
+            !result.poor_match && result.score < 0.15,
+            "0.5% noise inflated score={} poor_match={}",
+            result.score,
+            result.poor_match
+        );
+        for (fit_s, true_s) in result.system.spins.iter().zip(&truth.spins) {
+            assert!((fit_s.ppm - true_s.ppm).abs() < 0.002);
         }
     }
 

@@ -8,20 +8,26 @@
 #[derive(Clone, Default)]
 pub(super) struct Pattern {
     pub guesses: Vec<Vec<f64>>,
+    /// Midpoint in ppm of the lines matched by each guess. A roofed or
+    /// partly merged multiplet shifts the intensity-weighted mean.
+    pub centers: Vec<f64>,
     pub similarity: f64,
 }
 
+/// Largest number of single-proton neighbours read from one multiplet.
+pub(super) const MAX_DEGREE: usize = 4;
+
 pub(super) fn proposals(peaks: &[(f64, f64)], mhz: f64, degree: usize, width: f64) -> Pattern {
-    if !(1..=3).contains(&degree) || peaks.len() <= degree {
+    if !(1..=MAX_DEGREE).contains(&degree) || peaks.len() <= degree {
         return Pattern::default();
     }
     let n = 1 << degree;
     let mut peaks = peaks.to_vec();
     peaks.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-    // At most eight expected lines. Keep room for contaminants, but
+    // At most 2^degree expected lines. Keep room for contaminants, but
     // bound the path search and cap the leverage of a single tall peak.
-    peaks.truncate(16);
-    let cap = 2. * peaks[(n / 2 - 1).max(1)].1;
+    peaks.truncate(if degree == MAX_DEGREE { 20 } else { 16 });
+    let cap = 2. * peaks[(n / 2 - 1).clamp(1, peaks.len() - 1)].1;
     for (ppm, height) in &mut peaks {
         *ppm *= mhz;
         *height = height.min(cap);
@@ -29,7 +35,7 @@ pub(super) fn proposals(peaks: &[(f64, f64)], mhz: f64, degree: usize, width: f6
     peaks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
     let pattern = |start: f64, js: &[f64]| {
-        let mut lines = [0.; 8];
+        let mut lines = [0.; 1 << MAX_DEGREE];
         lines[0] = start;
         for (k, &j) in js.iter().enumerate() {
             let bit = 1 << k;
@@ -42,7 +48,7 @@ pub(super) fn proposals(peaks: &[(f64, f64)], mhz: f64, degree: usize, width: f6
     };
 
     let mut ranked = Vec::new();
-    let mut consider = |start: f64, mut gaps: [f64; 3]| {
+    let mut consider = |start: f64, mut gaps: [f64; MAX_DEGREE]| {
         let js = &mut gaps[..degree];
         let lines = &mut pattern(start, js)[..n];
         // Average over all copies of each splitting. Several lines can
@@ -92,22 +98,28 @@ pub(super) fn proposals(peaks: &[(f64, f64)], mhz: f64, degree: usize, width: f6
                 norm += 2. * overlap(x - y);
             }
         }
-        ranked.push((dot / norm.sqrt(), gaps));
+        ranked.push((dot / norm.sqrt(), gaps, center / mhz));
     };
 
     for (i, &(a, _)) in peaks.iter().enumerate() {
         for (j, &(b, _)) in peaks.iter().enumerate().skip(i + 1) {
             if degree == 1 {
-                consider(a, [b - a, 0., 0.]);
+                consider(a, [b - a, 0., 0., 0.]);
                 continue;
             }
             for (k, &(c, _)) in peaks.iter().enumerate().skip(j + 1) {
                 if degree == 2 {
-                    consider(a, [b - a, c - b, 0.]);
+                    consider(a, [b - a, c - b, 0., 0.]);
                     continue;
                 }
-                for &(d, _) in &peaks[k + 1..] {
-                    consider(a, [b - a, c - b, d - c]);
+                for (l, &(d, _)) in peaks.iter().enumerate().skip(k + 1) {
+                    if degree == 3 {
+                        consider(a, [b - a, c - b, d - c, 0.]);
+                        continue;
+                    }
+                    for &(e, _) in &peaks[l + 1..] {
+                        consider(a, [b - a, c - b, d - c, e - d]);
+                    }
                 }
             }
         }
@@ -126,7 +138,8 @@ pub(super) fn proposals(peaks: &[(f64, f64)], mhz: f64, degree: usize, width: f6
         .sum();
     let similarity = ranked.first().map_or(0., |pair| pair.0 / norm.sqrt());
     let mut result: Vec<Vec<f64>> = Vec::new();
-    for (_, gaps) in ranked {
+    let mut centers = Vec::new();
+    for (_, gaps, center) in ranked {
         let js = &gaps[..degree];
         if result.iter().any(|old| {
             old.iter()
@@ -136,12 +149,14 @@ pub(super) fn proposals(peaks: &[(f64, f64)], mhz: f64, degree: usize, width: f6
             continue;
         }
         result.push(js.to_vec());
+        centers.push(center);
         if result.len() == 5 {
             break;
         }
     }
     Pattern {
         guesses: result,
+        centers,
         similarity,
     }
 }
@@ -156,8 +171,12 @@ mod tests {
             .rev()
             .map(|&(hz, h)| (3. + hz / 400., h))
             .collect();
-        let guesses = proposals(&peaks, 400., expected.len(), 0.8).guesses;
+        let pattern = proposals(&peaks, 400., expected.len(), 0.8);
+        let guesses = pattern.guesses;
         assert!((1..=5).contains(&guesses.len()));
+        assert_eq!(pattern.centers.len(), guesses.len());
+        let middle = 3. + expected.iter().sum::<f64>() / 800.;
+        assert!((pattern.centers[0] - middle).abs() < 0.2 / 400., "{middle}");
         assert_eq!(guesses[0].len(), expected.len());
         assert!(
             guesses[0]
@@ -189,6 +208,22 @@ mod tests {
             &[(0., 1.), (2., 1.), (6., 2.), (8., 2.), (12., 1.), (14., 1.)],
             &[2., 6., 6.],
         );
+    }
+
+    #[test]
+    fn four_neighbours_with_merged_lines_and_a_contaminant() {
+        // dddd with 3.0, 5.2, 9.5 and 14.0 Hz: sixteen lines, the closest
+        // pairs 0.7 Hz apart, and one foreign peak in the middle.
+        let js = [3.0, 5.2, 9.5, 14.0];
+        let mut lines: Vec<(f64, f64)> = (0..16)
+            .map(|m| {
+                let hz = (0..4).filter(|k| m >> k & 1 == 1).map(|k| js[k]).sum();
+                (hz, 1.)
+            })
+            .collect();
+        lines.push((16.2, 0.5));
+        lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+        check(&lines, &js);
     }
 
     #[test]
