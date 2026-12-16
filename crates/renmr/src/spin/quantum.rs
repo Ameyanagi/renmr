@@ -42,6 +42,9 @@ impl super::Fit {
     /// Each projected transition retains the width used by the total fit.
     pub fn site_projection(&self, site: usize, ppm: &[f64], mhz: f64) -> Result<Vec<f64>> {
         super::validate(&self.system, mhz)?;
+        if !self.gaussian_fraction.is_finite() || !(0.0..=1.0).contains(&self.gaussian_fraction) {
+            return Err("Invalid pseudo-Voigt Gaussian fraction".into());
+        }
         if site >= self.system.spins.len() {
             return Err("Unknown spin site".into());
         }
@@ -58,9 +61,15 @@ impl super::Fit {
         if let Some(w) = &self.group_widths {
             // The kernel looks up each transition's dominant spin, even when
             // a different site's detection operator is being projected.
-            grid.render_profile(&sticks, 1., &w.hz, &mut y);
+            grid.render_voigt(&sticks, 1., &w.hz, self.gaussian_fraction, &mut y);
         } else {
-            grid.render(&sticks, self.system.linewidth_hz, &mut y);
+            grid.render_voigt(
+                &sticks,
+                self.system.linewidth_hz,
+                &[],
+                self.gaussian_fraction,
+                &mut y,
+            );
         }
         for point in &mut y {
             *point *= self.scale;

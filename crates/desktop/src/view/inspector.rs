@@ -463,11 +463,29 @@ impl Workspace {
                                         )
                                         .font(MED),
                                         gap(),
-                                        sub(if a.fit.group_widths.is_some() {
-                                            "Group widths".into()
-                                        } else {
-                                            format!("{:.2} Hz width", a.fit.system.linewidth_hz)
-                                        })
+                                        sub(
+                                            match (
+                                                a.fit.group_widths.is_some(),
+                                                a.fit.gaussian_fraction > 0.,
+                                            ) {
+                                                (true, true) => format!(
+                                                    "Group widths · {:.0}% G",
+                                                    100. * a.fit.gaussian_fraction
+                                                ),
+                                                (true, false) => "Group widths".into(),
+                                                (false, true) => format!(
+                                                    "{:.2} Hz · {:.0}% G",
+                                                    a.fit.system.linewidth_hz,
+                                                    100. * a.fit.gaussian_fraction
+                                                ),
+                                                (false, false) => {
+                                                    format!(
+                                                        "{:.2} Hz width",
+                                                        a.fit.system.linewidth_hz
+                                                    )
+                                                }
+                                            }
+                                        )
                                     ]
                                     .align_y(Center),
                                 )

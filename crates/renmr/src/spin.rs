@@ -1,7 +1,8 @@
 //! Isotropic, liquid-state spin-½ spectra and whole-trace or local refinement.
-//! Frequencies are positive offsets in Hz from 0 ppm. A common Lorentzian
-//! width is fitted first. Full proton assignment can also resolve distinct
-//! effective widths across separated groups with one shared area scale.
+//! Frequencies are positive offsets in Hz from 0 ppm. A common width and
+//! optional shared pseudo-Voigt Gaussian fraction are fitted first. Full proton
+//! assignment can also resolve distinct effective widths across separated
+//! groups with one shared area scale.
 
 use crate::Result;
 use std::ops::Range;
@@ -142,6 +143,10 @@ pub struct Fit {
     pub clustered: bool,
     /// Present only if distinct effective widths improved the common-width fit.
     pub group_widths: Option<GroupWidths>,
+    /// Shared pseudo-Voigt Gaussian fraction in [0, 1] (0 = pure Lorentzian,
+    /// 1 = pure Gaussian). Both components share the same FWHM and exact unit area.
+    #[serde(default)]
+    pub gaussian_fraction: f64,
     pub system: System,
     /// Combined spin-system trace and any external satellite contributions.
     pub simulated: Vec<f64>,
@@ -398,28 +403,77 @@ impl Grid {
     }
 
     fn render(&self, lines: &[Line], linewidth: f64, y: &mut [f64]) {
-        self.render_profile(lines, linewidth, &[], y);
+        self.render_voigt(lines, linewidth, &[], 0.0, y);
     }
 
-    fn render_profile(&self, lines: &[Line], base: f64, factors: &[f64], y: &mut [f64]) {
+    fn render_voigt(
+        &self,
+        lines: &[Line],
+        base: f64,
+        factors: &[f64],
+        gaussian_fraction: f64,
+        y: &mut [f64],
+    ) {
         y.fill(0.0);
+        let eta = if gaussian_fraction.is_finite() {
+            gaussian_fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if eta == 0.0 {
+            for line in lines {
+                let linewidth = base * factors.get(line.spin).copied().unwrap_or(1.);
+                let half = 0.5 * linewidth / self.hz;
+                // Truncate distant Lorentzian tails below 0.025% of line height.
+                let radius = (64.0 * half).ceil() as usize;
+                let x = self.index(line.ppm);
+                // Include exactly the samples within the symmetric tail cutoff,
+                // regardless of whether shifts run high-to-low or low-to-high.
+                let start = (x - radius as f64).ceil() as usize;
+                let end = (((x + radius as f64).floor() + 1.) as usize).min(y.len());
+                if end <= start {
+                    continue;
+                }
+                let amplitude = line.intensity * 2.0 / (std::f64::consts::PI * linewidth);
+                for (i, point) in y[start..end].iter_mut().enumerate() {
+                    let t = ((start + i) as f64 - x) / half;
+                    *point += amplitude / (1.0 + t * t);
+                }
+            }
+            return;
+        }
+        // Area-preserving, FWHM-preserving pseudo-Voigt:
+        //   V(t) = (1 - η) * [2 / (π Γ)] / (1 + t²)
+        //        + η * [2 √(ln 2 / π) / Γ] * exp(-ln 2 · t²)
+        // Both terms integrate to 1 over frequency and equal half-maximum at t = ±1.
+        let lorentz_norm = 2.0 / std::f64::consts::PI;
+        let gauss_norm = 2.0 * (std::f64::consts::LN_2 / std::f64::consts::PI).sqrt();
+        let cutoff = if eta >= 1.0 { 8.0 } else { 64.0 };
         for line in lines {
             let linewidth = base * factors.get(line.spin).copied().unwrap_or(1.);
             let half = 0.5 * linewidth / self.hz;
-            // Truncate distant Lorentzian tails below 0.025% of line height.
-            let radius = (64.0 * half).ceil() as usize;
+            let radius = (cutoff * half).ceil() as usize;
             let x = self.index(line.ppm);
-            // Include exactly the samples within the symmetric tail cutoff,
-            // regardless of whether shifts run high-to-low or low-to-high.
             let start = (x - radius as f64).ceil() as usize;
             let end = (((x + radius as f64).floor() + 1.) as usize).min(y.len());
             if end <= start {
                 continue;
             }
-            let amplitude = line.intensity * 2.0 / (std::f64::consts::PI * linewidth);
+            let l_amp = (1.0 - eta) * line.intensity * lorentz_norm / linewidth;
+            let g_amp = eta * line.intensity * gauss_norm / linewidth;
             for (i, point) in y[start..end].iter_mut().enumerate() {
                 let t = ((start + i) as f64 - x) / half;
-                *point += amplitude / (1.0 + t * t);
+                let t2 = t * t;
+                let mut val = if l_amp != 0.0 {
+                    l_amp / (1.0 + t2)
+                } else {
+                    0.0
+                };
+                // exp(-ln(2) * 40) < 1e-12; skip exp in distant Lorentzian wings.
+                if t2 < 40.0 {
+                    val += g_amp * (-std::f64::consts::LN_2 * t2).exp();
+                }
+                *point += val;
             }
         }
     }
@@ -428,10 +482,26 @@ impl Grid {
 /// Sample an area-normalized absorption spectrum on a uniform ppm grid,
 /// ascending or descending. Intensities are per Hz.
 pub fn simulate(system: &System, ppm: &[f64], mhz: f64) -> Result<Vec<f64>> {
+    simulate_voigt(system, ppm, mhz, 0.0)
+}
+
+/// Sample an area-normalized pseudo-Voigt absorption spectrum on a uniform
+/// ppm grid with Gaussian fraction `gaussian_fraction` in `[0, 1]`. Both
+/// Lorentzian and Gaussian components share `system.linewidth_hz` as FWHM
+/// and integrate to unit area per transition.
+pub fn simulate_voigt(
+    system: &System,
+    ppm: &[f64],
+    mhz: f64,
+    gaussian_fraction: f64,
+) -> Result<Vec<f64>> {
+    if !gaussian_fraction.is_finite() || !(0.0..=1.0).contains(&gaussian_fraction) {
+        return Err("Gaussian fraction must be finite and within [0, 1]".into());
+    }
     let sticks = lines(system, mhz)?;
     let grid = Grid::new(ppm, mhz)?;
     let mut y = vec![0.0; ppm.len()];
-    grid.render(&sticks, system.linewidth_hz, &mut y);
+    grid.render_voigt(&sticks, system.linewidth_hz, &[], gaussian_fraction, &mut y);
     Ok(y)
 }
 
@@ -553,6 +623,7 @@ struct Trace<'a> {
     peaks: Vec<usize>,
     model: Vec<f64>,
     width_factors: Vec<f64>,
+    gaussian_fraction: f64,
     evaluations: usize,
 }
 
@@ -705,10 +776,11 @@ impl Trace<'_> {
 
     fn evaluate_lines(&mut self, system: &System, sticks: &[Line]) -> (f64, f64) {
         self.evaluations += 1;
-        self.grid.render_profile(
+        self.grid.render_voigt(
             sticks,
             system.linewidth_hz,
             &self.width_factors,
+            self.gaussian_fraction,
             &mut self.model,
         );
         // Eliminate a single common nonnegative amplitude by iteratively
@@ -817,8 +889,8 @@ impl Trace<'_> {
 
     // Joint damped Gauss-Newton steps resolve correlated shifts and J that
     // stall coordinate search. Compress Jacobian storage to active samples
-    // where the model is non-zero (render_profile truncates at 64 half-widths,
-    // so zero rows do not enter the normal equations).
+    // where the model is non-zero (render_voigt truncates at 64 half-widths
+    // for η < 1 and 8 half-widths for η = 1, so zero rows drop out).
     fn polish(
         &mut self,
         system: &mut System,
@@ -1378,6 +1450,7 @@ fn fit_trace(
         unweighted_blank,
         model: vec![0.0; ppm.len()],
         width_factors: Vec::new(),
+        gaussian_fraction: 0.0,
         evaluations: 0,
     };
     let mut starts = vec![start.clone()];
@@ -1568,12 +1641,13 @@ fn fit_trace(
     let group_widths = if matches!(mode, FitModel::Assignment { common_only: false }) {
         trace.test_widths(&mut system, &cancelled)?
     } else {
+        trace.refine_lineshape(&mut system, &cancelled)?;
         None
     };
     trace.coordinates = original_coordinates;
     let saved_wf = std::mem::take(&mut trace.width_factors);
     for (alternative, other_score) in &mut finalists {
-        *other_score = trace.evaluate(alternative)?.0;
+        *other_score = trace.score_at_current_lineshape(alternative)?;
     }
     trace.width_factors = saved_wf;
     let (score, unit_scale) = trace.evaluate(&system)?;
@@ -1603,6 +1677,12 @@ fn fit_trace(
         if widths.limited.contains(&true) {
             warnings.push("A group reached the width search limit. Check for missing splittings or unresolved lines before interpreting its FWHM.".into());
         }
+    }
+    if trace.gaussian_fraction > 0.0 {
+        warnings.push(format!(
+            "Pseudo-Voigt lineshape ({:.0}% Gaussian, shared FWHM and unit area).",
+            100.0 * trace.gaussian_fraction
+        ));
     }
     if local {
         warnings.push(format!(
@@ -1729,6 +1809,7 @@ fn fit_trace(
     });
     Ok(Fit {
         group_widths,
+        gaussian_fraction: trace.gaussian_fraction,
         initial: initial.clone(),
         lines,
         clustered,
@@ -2753,5 +2834,503 @@ mod tests {
             sigma_hz: 0.,
         });
         assert!(lines(&s, 500.).is_err());
+    }
+
+    #[test]
+    fn pseudo_voigt_preserves_area_fwhm_and_lorentzian_limit() {
+        let single = System {
+            spins: vec![Spin {
+                ppm: 2.0,
+                count: 1,
+                sigma_ppm: 0.2,
+                pinned: false,
+                copies: 1,
+            }],
+            couplings: vec![],
+            linewidth_hz: 1.6,
+        };
+        let mhz = 500.0;
+        let step_hz = 0.05;
+        let step_ppm = step_hz / mhz;
+        let ppm: Vec<_> = (-1200..=1200).map(|k| 2.0 + k as f64 * step_ppm).collect();
+        let center = 1200usize;
+        let half_offset = (0.8 / step_hz).round() as usize; // exactly FWHM / 2 = 0.8 Hz
+
+        let lorentz = simulate(&single, &ppm, mhz).unwrap();
+        let voigt0 = simulate_voigt(&single, &ppm, mhz, 0.0).unwrap();
+        assert_eq!(lorentz, voigt0);
+
+        for eta in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let y = simulate_voigt(&single, &ppm, mhz, eta).unwrap();
+            let area: f64 = y.iter().sum::<f64>() * step_hz;
+            // Lorentzian truncated at ±32 linewidths omits ~1% of far-wing area; Gaussian is exact.
+            assert!(
+                (area - 1.0).abs() < 0.015,
+                "eta={eta}: expected unit area, got {area}"
+            );
+            let apex = y[center];
+            let left_half = y[center - half_offset];
+            let right_half = y[center + half_offset];
+            assert!(
+                (left_half / apex - 0.5).abs() < 1e-12 && (right_half / apex - 0.5).abs() < 1e-12,
+                "eta={eta}: FWHM shifted (half/apex = {}, {})",
+                left_half / apex,
+                right_half / apex
+            );
+        }
+        let gauss = simulate_voigt(&single, &ppm, mhz, 1.0).unwrap();
+        let expected_ratio = (std::f64::consts::PI * std::f64::consts::LN_2).sqrt();
+        assert!((gauss[center] / lorentz[center] - expected_ratio).abs() < 1e-12);
+
+        for bad in [f64::NAN, f64::INFINITY, -0.01, 1.01] {
+            assert!(simulate_voigt(&single, &ppm, mhz, bad).is_err());
+        }
+    }
+
+    #[test]
+    fn pseudo_voigt_recovers_gaussian_fraction_and_stays_zero_on_lorentzian() {
+        let mut truth = pair((1.2, 3), (3.6, 1), 7.2);
+        truth.linewidth_hz = 1.4;
+        let mut prior = truth.clone();
+        prior.spins[0].ppm = 1.25;
+        prior.spins[1].ppm = 3.55;
+        prior.couplings[0].hz = 6.5;
+        prior.linewidth_hz = 1.0;
+
+        let ppm: Vec<_> = (0..=16_000).map(|i| 4.5 - i as f64 * 0.00025).collect();
+
+        // Pure Lorentzian trace must remain at gaussian_fraction == 0.0.
+        let y_lor = simulate(&truth, &ppm, 400.).unwrap();
+        let fit_lor = fit(&prior, &ppm, &y_lor, 400.).unwrap();
+        assert_eq!(fit_lor.gaussian_fraction, 0.0);
+        assert!(
+            !fit_lor.warnings.iter().any(|w| w.contains("Pseudo-Voigt")),
+            "{:?}",
+            fit_lor.warnings
+        );
+        assert!(
+            fit_lor.relative_error < 0.01,
+            "expected <1% error, got {}",
+            fit_lor.relative_error
+        );
+
+        // Pseudo-Voigt trace with η = 0.65 recovers η, FWHM, and peak top accurately.
+        let y_voigt = simulate_voigt(&truth, &ppm, 400., 0.65).unwrap();
+        let fit_voigt = fit(&prior, &ppm, &y_voigt, 400.).unwrap();
+        assert!(
+            (fit_voigt.gaussian_fraction - 0.65).abs() < 0.03,
+            "expected eta ~0.65, got {}",
+            fit_voigt.gaussian_fraction
+        );
+        assert!(
+            fit_voigt
+                .warnings
+                .iter()
+                .any(|w| w.contains("Pseudo-Voigt")),
+            "expected Pseudo-Voigt warning: {:?}",
+            fit_voigt.warnings
+        );
+        assert!(
+            (fit_voigt.system.linewidth_hz - 1.4).abs() < 0.04,
+            "expected FWHM ~1.4, got {}",
+            fit_voigt.system.linewidth_hz
+        );
+        assert!(
+            fit_voigt.relative_error < 0.01,
+            "expected <1% error, got {}",
+            fit_voigt.relative_error
+        );
+        let apex = y_voigt
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        let top_ratio = fit_voigt.simulated[apex] / y_voigt[apex];
+        assert!(
+            (top_ratio - 1.0).abs() < 0.02,
+            "expected peak-top ratio ~1.0, got {top_ratio}"
+        );
+        // Round-trip preserves gaussian_fraction; legacy JSON without the field defaults to 0.
+        let mut value = serde_json::to_value(&fit_voigt).unwrap();
+        let restored: Fit = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(restored.gaussian_fraction, fit_voigt.gaussian_fraction);
+        value.as_object_mut().unwrap().remove("gaussian_fraction");
+        let legacy: Fit = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.gaussian_fraction, 0.0);
+    }
+
+    #[test]
+    fn broad_isolated_singlet_exceeds_three_times_cap_and_reproduces_peak_top() {
+        // A 5x broader bridging hydride (3.5 Hz vs 0.7 Hz ligand singlets)
+        // must not clamp at 3x (2.1 Hz) and must reproduce its apex height.
+        let site = |ppm, count, sigma_ppm| Spin {
+            ppm,
+            count,
+            sigma_ppm,
+            pinned: false,
+            copies: 1,
+        };
+        let prior = System {
+            spins: vec![site(1.5, 15, 0.3), site(3.9, 2, 0.3), site(-11.0, 1, 3.2)],
+            couplings: vec![],
+            linewidth_hz: 1.,
+        };
+        let ppm: Vec<_> = (0..=48_000).map(|i| -18. + i as f64 * 5e-4).collect();
+        let line = |ppm_at, count, linewidth_hz| System {
+            spins: vec![site(ppm_at, count, 0.3)],
+            couplings: vec![],
+            linewidth_hz,
+        };
+        let mut measured = vec![0.; ppm.len()];
+        for part in [line(1.52, 15, 0.7), line(3.91, 2, 0.7), line(-12.4, 1, 3.5)] {
+            for (y, x) in measured
+                .iter_mut()
+                .zip(simulate(&part, &ppm, 400.).unwrap())
+            {
+                *y += x;
+            }
+        }
+        let result =
+            refine_assignment_with_cancel(&prior, &prior, &ppm, &measured, 400., || false).unwrap();
+        let widths = result.group_widths.as_ref().unwrap();
+        assert!((result.system.spins[2].ppm + 12.4).abs() < 2e-3);
+        assert!(
+            (result.width_hz(2) - 3.5).abs() < 0.3,
+            "expected hydride FWHM ~3.5 Hz, got {:?}",
+            widths
+        );
+        assert!(
+            !widths.limited[2],
+            "5x broad isolated singlet should not hit width cap: {:?}",
+            widths
+        );
+        let r = result.site_windows[2].clone();
+        let apex = r
+            .max_by(|&a, &b| measured[a].total_cmp(&measured[b]))
+            .unwrap();
+        let top_ratio = result.simulated[apex] / measured[apex];
+        assert!(
+            (top_ratio - 1.0).abs() < 0.08,
+            "expected hydride peak-top ratio ~1.0, got {top_ratio}"
+        );
+    }
+
+    #[test]
+    fn similar_score_ambiguity_warning_persists_under_pseudo_voigt() {
+        // Two degenerate 3H singlets with identical priors and a swapped user
+        // start must still trigger the similar-score warning at η >= 0.4.
+        let site = |ppm| Spin {
+            ppm,
+            count: 3,
+            sigma_ppm: 0.3,
+            pinned: false,
+            copies: 1,
+        };
+        let truth = System {
+            spins: vec![site(2.2), site(2.4)],
+            couplings: vec![],
+            linewidth_hz: 1.2,
+        };
+        let prior = System {
+            spins: vec![site(2.3), site(2.3)],
+            couplings: vec![],
+            linewidth_hz: 1.0,
+        };
+        let swapped = System {
+            spins: vec![site(2.4), site(2.2)],
+            couplings: vec![],
+            linewidth_hz: 1.0,
+        };
+        let ppm: Vec<_> = (0..=8_000).map(|i| 1.5 + i as f64 * 0.0002).collect();
+        for eta in [0.4, 0.65, 1.0] {
+            let y = simulate_voigt(&truth, &ppm, 400., eta).unwrap();
+            let res = fit_from_with_cancel(&prior, &swapped, &ppm, &y, 400., || false).unwrap();
+            assert!(
+                (res.gaussian_fraction - eta).abs() < 0.06,
+                "eta={eta}: got {}",
+                res.gaussian_fraction
+            );
+            assert!(
+                res.warnings.iter().any(|w| w.contains("similar score")),
+                "eta={eta}: missing similar-score warning: {:?}",
+                res.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn pseudo_voigt_gates_reject_tiny_mix_small_gain_and_single_half_artifacts() {
+        let site = |ppm, count| Spin {
+            ppm,
+            count,
+            sigma_ppm: 0.1,
+            pinned: true,
+            copies: 1,
+        };
+        let truth = System {
+            spins: vec![site(2.0, 1)],
+            couplings: vec![],
+            linewidth_hz: 1.2,
+        };
+        let ppm: Vec<_> = (0..=4_000).map(|i| 1.5 + i as f64 * 0.00025).collect();
+
+        // 1. Below the 0.05 η floor: tiny 3% Gaussian mix stays pure Lorentzian.
+        let y_tiny = simulate_voigt(&truth, &ppm, 400., 0.03).unwrap();
+        let fit_tiny = fit(&truth, &ppm, &y_tiny, 400.).unwrap();
+        assert_eq!(fit_tiny.gaussian_fraction, 0.0);
+
+        // 2. Above the 0.05 η floor (η = 0.25) but dwarfed by an unassigned
+        //    background peak so the robust score improvement is < 5e-4: must stay 0.
+        let mut y_small_gain = simulate_voigt(&truth, &ppm, 400., 0.25).unwrap();
+        let bg = System {
+            spins: vec![site(2.35, 12)],
+            couplings: vec![],
+            linewidth_hz: 1.2,
+        };
+        for (y, b) in y_small_gain
+            .iter_mut()
+            .zip(simulate(&bg, &ppm, 400.).unwrap())
+        {
+            *y += b;
+        }
+        let fit_small = fit(&truth, &ppm, &y_small_gain, 400.).unwrap();
+        assert_eq!(
+            fit_small.gaussian_fraction, 0.0,
+            "sub-threshold score gain should stay Lorentzian"
+        );
+
+        // 3. Interleaved-halves gate: a 5H pure-Lorentzian anchor locks width
+        //    and scale, while a second peak has Gaussian-like even samples and
+        //    pure-Lorentzian odd samples. Even samples pull toward η > 0 (total
+        //    score drops > 5e-4), while odd samples worsen -> must stay 0.
+        let half_sys = System {
+            spins: vec![site(1.8, 3), site(2.2, 5)],
+            couplings: vec![],
+            linewidth_hz: 1.2,
+        };
+        let anchor_only = System {
+            spins: vec![site(2.2, 5)],
+            couplings: vec![],
+            linewidth_hz: 1.2,
+        };
+        let probe_only = System {
+            spins: vec![site(1.8, 3)],
+            couplings: vec![],
+            linewidth_hz: 1.2,
+        };
+        let y_anchor = simulate(&anchor_only, &ppm, 400.).unwrap();
+        let y_probe_lor = simulate(&probe_only, &ppm, 400.).unwrap();
+        let y_probe_gau = simulate_voigt(&probe_only, &ppm, 400., 1.0).unwrap();
+        for parity in [0usize, 1] {
+            let y_mixed_halves: Vec<_> = (0..ppm.len())
+                .map(|i| {
+                    y_anchor[i]
+                        + if i % 2 == parity {
+                            y_probe_gau[i]
+                        } else {
+                            y_probe_lor[i]
+                        }
+                })
+                .collect();
+            let fit_half = fit(&half_sys, &ppm, &y_mixed_halves, 400.).unwrap();
+            assert_eq!(
+                fit_half.gaussian_fraction, 0.0,
+                "single-half Voigt artifact (parity {parity}) must be rejected by interleaved-halves check"
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_width_cap_guards_area_deficit_coupling_crowding_and_upper_limit() {
+        let site = |ppm, count, sigma_ppm| Spin {
+            ppm,
+            count,
+            sigma_ppm,
+            pinned: true,
+            copies: 1,
+        };
+        let line = |ppm_at, count, linewidth_hz| System {
+            spins: vec![site(ppm_at, count, 0.3)],
+            couplings: vec![],
+            linewidth_hz,
+        };
+        let ppm: Vec<_> = (0..=48_000).map(|i| -16. + i as f64 * 5e-4).collect();
+
+        // 1. Area-deficit isolated singlet (60% of expected area, 4.0 Hz true
+        //    width > 2.7x base): passes the empirical FWHM gate, so only the
+        //    >= 80% area gate keeps it capped at 3x with limited[2] == true.
+        let mut y_def = vec![0.; ppm.len()];
+        for (part, mult) in [
+            (line(1.5, 15, 1.0), 1.0),
+            (line(3.9, 2, 1.0), 1.0),
+            (line(-10.0, 1, 4.0), 0.60),
+        ] {
+            for (y, x) in y_def.iter_mut().zip(simulate(&part, &ppm, 400.).unwrap()) {
+                *y += mult * x;
+            }
+        }
+        let sys_def = System {
+            spins: vec![site(1.5, 15, 0.3), site(3.9, 2, 0.3), site(-10.0, 1, 0.3)],
+            couplings: vec![],
+            linewidth_hz: 1.0,
+        };
+        let fit_def =
+            refine_assignment_with_cancel(&sys_def, &sys_def, &ppm, &y_def, 400., || false)
+                .unwrap();
+        let gw_def = fit_def.group_widths.as_ref().unwrap();
+        assert!(
+            fit_def.width_hz(2) <= 3.1 * fit_def.system.linewidth_hz,
+            "deficit singlet exceeded 3x cap: {gw_def:?}"
+        );
+        assert!(
+            gw_def.limited[2],
+            "deficit singlet must be flagged limited: {gw_def:?}"
+        );
+
+        // 2. Coupled isolated doublet (5x broad = 3.5 Hz vs 0.7 Hz singlet):
+        //    coupled sites must keep the 3x ceiling and flag limited.
+        let mut y_cpl = vec![0.; ppm.len()];
+        let dbl = System {
+            spins: vec![site(3.5, 1, 0.3), site(5.5, 1, 0.3)],
+            couplings: vec![Coupling {
+                a: 0,
+                b: 1,
+                hz: 7.0,
+                sigma_hz: 0.0,
+            }],
+            linewidth_hz: 3.5,
+        };
+        for part in [line(1.5, 15, 0.7), dbl] {
+            for (y, x) in y_cpl.iter_mut().zip(simulate(&part, &ppm, 400.).unwrap()) {
+                *y += x;
+            }
+        }
+        let sys_cpl = System {
+            spins: vec![site(1.5, 15, 0.3), site(3.5, 1, 0.3), site(5.5, 1, 0.3)],
+            couplings: vec![Coupling {
+                a: 1,
+                b: 2,
+                hz: 7.0,
+                sigma_hz: 0.0,
+            }],
+            linewidth_hz: 1.0,
+        };
+        let fit_cpl =
+            refine_assignment_with_cancel(&sys_cpl, &sys_cpl, &ppm, &y_cpl, 400., || false)
+                .unwrap();
+        let gw_cpl = fit_cpl.group_widths.as_ref().unwrap();
+        assert!(
+            fit_cpl.width_hz(1) <= 3.05 * fit_cpl.system.linewidth_hz,
+            "coupled site exceeded 3x cap: {gw_cpl:?}"
+        );
+        assert!(gw_cpl.limited[1] && gw_cpl.limited[2], "{gw_cpl:?}");
+
+        // 3. Crowded uncoupled site (32 Hz from a sharp singlet, < 60 Hz apart):
+        //    identical broad profile to an isolated site that expands past 3x,
+        //    yet !isolated keeps the crowded site capped at 3x with limited == true.
+        let mut y_crowd = vec![0.; ppm.len()];
+        for (p, mult, lw) in [(1.5, 15.0, 0.7), (3.9, 2.0, 0.7), (3.98, 45.0, 16.0)] {
+            for (y, x) in y_crowd
+                .iter_mut()
+                .zip(simulate(&line(p, 1, lw), &ppm, 400.).unwrap())
+            {
+                *y += mult * x;
+            }
+        }
+        let sys_crowd = System {
+            spins: vec![site(1.5, 15, 0.3), site(3.9, 2, 0.3), site(3.98, 5, 0.3)],
+            couplings: vec![],
+            linewidth_hz: 1.0,
+        };
+        let fit_crowd =
+            refine_assignment_with_cancel(&sys_crowd, &sys_crowd, &ppm, &y_crowd, 400., || false)
+                .unwrap();
+        let gw_crowd = fit_crowd.group_widths.as_ref().unwrap();
+        assert!(
+            fit_crowd.width_hz(2) <= 3.05 * fit_crowd.system.linewidth_hz,
+            "crowded site exceeded 3x cap: {gw_crowd:?}"
+        );
+        assert!(gw_crowd.limited[2], "{gw_crowd:?}");
+
+        // 4. Genuine 10x broad full-area isolated singlet (7.0 Hz vs 0.7 Hz):
+        //    exceeds 3x but stops at the 8x upper ceiling and sets limited[2] == true.
+        let mut y_10x = vec![0.; ppm.len()];
+        for part in [line(1.5, 15, 0.7), line(3.9, 2, 0.7), line(-10.0, 1, 7.0)] {
+            for (y, x) in y_10x.iter_mut().zip(simulate(&part, &ppm, 400.).unwrap()) {
+                *y += x;
+            }
+        }
+        let fit_10x =
+            refine_assignment_with_cancel(&sys_def, &sys_def, &ppm, &y_10x, 400., || false)
+                .unwrap();
+        let gw_10x = fit_10x.group_widths.as_ref().unwrap();
+        assert!(
+            fit_10x.width_hz(2) > 4.5 && fit_10x.width_hz(2) <= 8.05 * fit_10x.system.linewidth_hz,
+            "expected 8x ceiling near 5.6 Hz, got {gw_10x:?}"
+        );
+        assert!(
+            gw_10x.limited[2],
+            "10x broad isolated singlet must flag limited at the 8x cap: {gw_10x:?}"
+        );
+    }
+
+    #[test]
+    fn rejected_group_widths_restores_common_gaussian_fraction() {
+        // Two close-width singlets where one is pure Voigt and one has a slight
+        // width difference (< 12% ratio -> group_widths searches, re-checks η,
+        // and then rejects on wide <= 1.12 * narrow). Common η must be restored
+        // to match refit_common_width exactly.
+        let site = |ppm, count| Spin {
+            ppm,
+            count,
+            sigma_ppm: 0.2,
+            pinned: true,
+            copies: 1,
+        };
+        let sys = System {
+            spins: vec![site(1.5, 3), site(3.5, 3)],
+            couplings: vec![],
+            linewidth_hz: 1.0,
+        };
+        let ppm: Vec<_> = (0..=12_000).map(|i| 0.8 + i as f64 * 0.0003).collect();
+        let s0 = System {
+            spins: vec![site(1.5, 3)],
+            couplings: vec![],
+            linewidth_hz: 1.18,
+        };
+        let s1 = System {
+            spins: vec![site(3.5, 3)],
+            couplings: vec![],
+            linewidth_hz: 1.24,
+        };
+        let mut y = simulate_voigt(&s0, &ppm, 400., 0.65).unwrap();
+        for (v, x) in y
+            .iter_mut()
+            .zip(simulate_voigt(&s1, &ppm, 400., 0.65).unwrap())
+        {
+            *v += x;
+        }
+        // Add a modest unassigned peak so shared_error >= 0.025 (entering group_widths).
+        let extra = System {
+            spins: vec![site(2.6, 1)],
+            couplings: vec![],
+            linewidth_hz: 1.2,
+        };
+        for (v, x) in y.iter_mut().zip(simulate(&extra, &ppm, 400.).unwrap()) {
+            *v += 0.25 * x;
+        }
+        let fit_res = refine_assignment_with_cancel(&sys, &sys, &ppm, &y, 400., || false).unwrap();
+        let common = fit_res
+            .refit_common_width(&sys, &ppm, &y, 400., || false)
+            .unwrap();
+        assert!(fit_res.group_widths.is_none(), "{:?}", fit_res.group_widths);
+        assert!(
+            fit_res.gaussian_fraction > 0.45,
+            "expected preserved Voigt fraction, got {}",
+            fit_res.gaussian_fraction
+        );
+        assert!((fit_res.gaussian_fraction - common.gaussian_fraction).abs() < 1e-9);
+        assert!((fit_res.relative_error - common.relative_error).abs() < 1e-9);
     }
 }

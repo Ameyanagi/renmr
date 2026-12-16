@@ -129,7 +129,7 @@ fn projection_replays_cluster_partition_and_transition_widths() {
     for (s, widths) in [(ab, vec![0.8, 1.9]), (network, vec![])] {
         let h = Hamiltonian::for_assignment(&s, 500.).unwrap();
         let mut y = vec![0.; ppm.len()];
-        grid.render_profile(&h.lines(&s, 500.).unwrap(), 1., &widths, &mut y);
+        grid.render_voigt(&h.lines(&s, 500.).unwrap(), 1., &widths, 0.0, &mut y);
         let mut initial = s.clone();
         // A free-form starting guess never overrides a pinned shift when
         // constructing the fixed partition, even if this changes the clusters.
@@ -151,5 +151,47 @@ fn projection_replays_cluster_partition_and_transition_widths() {
                 .zip(&f.simulated)
                 .all(|(x, y)| (x - y).abs() < 1e-10)
         );
+    }
+}
+
+#[test]
+fn site_projection_replays_pseudo_voigt_and_rejects_invalid_fraction() {
+    use crate::spin::{Grid, refine_assignment_with_cancel};
+    let s = system(&[(0.95, 1), (1.15, 1), (2.40, 3)], &[(0, 1, 6.5)]);
+    let ppm: Vec<_> = (0..=8192).map(|k| 0.7 + k as f64 * 0.00025).collect();
+    let grid = Grid::new(&ppm, 500.).unwrap();
+    let h = Hamiltonian::new(&s, true).unwrap();
+    let mut y = vec![0.; ppm.len()];
+    grid.render_voigt(
+        &h.lines(&s, 500.).unwrap(),
+        1.,
+        &[1.6, 1.6, 0.9],
+        0.60,
+        &mut y,
+    );
+    let mut f = refine_assignment_with_cancel(&s, &s, &ppm, &y, 500., || false).unwrap();
+    assert!(
+        (f.gaussian_fraction - 0.60).abs() < 0.08,
+        "expected eta ~0.60, got {}",
+        f.gaussian_fraction
+    );
+    assert!(f.group_widths.is_some());
+    let mut sum = vec![0.; ppm.len()];
+    for i in 0..s.spins.len() {
+        for (v, x) in sum
+            .iter_mut()
+            .zip(f.site_projection(i, &ppm, 500.).unwrap())
+        {
+            *v += x;
+        }
+    }
+    assert!(
+        sum.iter()
+            .zip(&f.simulated)
+            .all(|(x, y)| (x - y).abs() < 1e-10)
+    );
+    for bad in [f64::NAN, -0.1, 1.2] {
+        f.gaussian_fraction = bad;
+        assert!(f.site_projection(0, &ppm, 500.).is_err());
     }
 }

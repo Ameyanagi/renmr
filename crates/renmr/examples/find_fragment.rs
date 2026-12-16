@@ -79,6 +79,7 @@ fn main() -> Result<()> {
         "structure":args[1], "frequency_mhz":mhz, "mode":mode, "ambiguous":alternative.is_some(),
         "alternative":alternative.map(|a|json!({"shifts_ppm":a.shifts_ppm,"window_error_before_satellites":a.window_error})), "poor_match":fit.poor_match,
         "sites":sites, "couplings":edges, "fwhm_hz":fit.system.linewidth_hz,
+        "gaussian_fraction":fit.gaussian_fraction,
         "satellites":fit.satellites.iter().map(|(pair,j)| json!({"parent_ppm":pair.parent_ppm,"j_hz":j})).collect::<Vec<_>>(),
         "window_error":window, "full_error":fit.relative_error,
         "warnings":spectrum.warnings.iter().chain(&initial.warnings).chain(&fit.warnings).collect::<Vec<_>>()

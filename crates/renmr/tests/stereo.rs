@@ -176,6 +176,7 @@ fn review_requires_supported_resolved_splitting_and_a_free_fit() {
                 f.group_widths = Some(spin::GroupWidths {
                     hz: vec![1., 3.5],
                     shared_hz: 1.,
+                    shared_gaussian_fraction: 0.,
                     shared_error: 0.1,
                     limited: vec![false, false],
                 })

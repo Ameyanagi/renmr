@@ -449,6 +449,9 @@ fn candidate(
     }
     // Measure both alternatives on identical points of the original data.
     // A better fit to an overlapping singlet alone cannot justify a split.
+    let eta = fit.gaussian_fraction.clamp(0.0, 1.0);
+    let apex_norm = (1.0 - eta) * (2.0 / std::f64::consts::PI)
+        + eta * 2.0 * (std::f64::consts::LN_2 / std::f64::consts::PI).sqrt();
     let mut leftover = false;
     for range in [pair_range, x_range] {
         let mut before = 0.;
@@ -457,8 +460,7 @@ fn candidate(
         for i in range {
             // Flag local residuals above a quarter of a nominal 1:1:1:1
             // component, including directly beneath an overlapping singlet.
-            leftover |= fit.residual[i].abs() * std::f64::consts::FRAC_PI_2 * split.linewidth_hz
-                > fit.scale / 16.;
+            leftover |= fit.residual[i].abs() * split.linewidth_hz / apex_norm > fit.scale / 16.;
             if isolated
                 .iter()
                 .any(|l| (ppm[i] - l.ppm).abs() * mhz < 2. * width)
@@ -564,6 +566,7 @@ fn check_signs(
         peaks: vec![],
         model: vec![0.; ppm.len()],
         width_factors: vec![],
+        gaussian_fraction: fit.gaussian_fraction,
         evaluations: 0,
     };
     let (original, _, alternative) = profiles(&mut trace, &bands, ax, noise, cancelled)?;
