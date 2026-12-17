@@ -12,8 +12,9 @@ The browser edition runs on your device. For offline use, extract the ZIP and op
 
 1. Choose **Explore the example**. For your own 1D ¹H spectrum, check the phase and reference, then paste the structure under **Structure**.
 2. Click **Assign shifts**, click the singlet near **2.280 ppm**, then click **C2** on the drawing. Repeat for the quartet near **4.208 ppm** and **C3**. Click the same signal and atom again to remove a label.
-3. Choose **Use as starts** to let those shifts move or **Fix assigned** to hold them at their measured centers. The padlocks in **Simulation** let you fix or release individual shifts and J values. Existing locks stay in effect until you release them.
-4. Choose **Refine**. Check the other two sites and the red residual. **Manual → last fit** flags displaced shifts and weak line support. Click a comparison to inspect the signal. Several lines in this recording remain unexplained. The two fixed sites cannot independently confirm that the structure is correct.
+3. If the spin groups are uncertain, choose **Auto fit first** while assigning a fresh structure. This runs **Fit & assign** independently and keeps your labels. Check the proposed groups before applying your labels. Skip this step to start directly from the drawing.
+4. Choose **Use as starts** to let those shifts move or **Fix assigned** to hold them at their measured centers. The padlocks in **Simulation** let you fix or release individual shifts and J values. Existing locks stay in effect until you release them.
+5. Choose **Refine**. Check the other two sites and the red residual. **Manual → last fit** flags displaced shifts and weak line support. Click a comparison to inspect the signal. Several lines in this recording remain unexplained. The two fixed sites cannot independently confirm that the structure is correct.
 
 With a partial set of movable shifts, the solver tries to place the remaining sites around those signals. It also tries the original structure predictions. Similar singlets can give the same spectrum with different labels. Review the labels after fitting.
 

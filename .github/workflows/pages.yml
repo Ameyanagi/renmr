@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       # Advance this pin to publish a tested app independently of the stable source.
-      RENMR_DEV_REVISION: 'd0b7b36c499c6f0e70119fb6267f08cc80f3d929'
+      RENMR_DEV_REVISION: '54be40e8575147770d5f6f37de34e09eabed97a3'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
