@@ -979,6 +979,16 @@ impl Document {
         windows::members(&self.peaks, g.interval_ppm).len() >= 2
     }
 
+    /// The click selects a gap in one measured signal. Use the same valley
+    /// for the button preview and the edit, keeping both picked lines intact.
+    pub(crate) fn signal_cut_at(&self, ppm: f64) -> Option<f64> {
+        let bounds = self.measured_group(ppm)?.interval_ppm;
+        let pair = windows::members(&self.peaks, bounds)
+            .windows(2)
+            .find(|p| p[0] > ppm && ppm > p[1])?;
+        Some(self.split_valley_cut(pair, pair[1], pair[0]))
+    }
+
     pub(crate) fn merge_next_target(&self, ppm: f64) -> Option<f64> {
         let i = self.groups.iter().position(|g| g.ppm == ppm)?;
         let next = self.groups.get(i + 1)?;
@@ -1791,7 +1801,16 @@ impl Workspace {
                 self.cache.clear();
                 Task::none()
             }
-            Msg::SplitSignal(ppm) => {
+            Msg::SplitSignal(p) | Msg::SplitSignalAt(p) => {
+                let (ppm, chosen) = if matches!(msg, Msg::SplitSignalAt(_)) {
+                    let Some(cut) = d.signal_cut_at(p) else {
+                        self.status = "Click between two picked lines in the same signal.".into();
+                        return Task::none();
+                    };
+                    (d.manual_anchor_1d(p), Some(cut))
+                } else {
+                    (p, None)
+                };
                 let Some(i) = d.groups.iter().position(|g| g.ppm == ppm) else {
                     return Task::none();
                 };
@@ -1801,7 +1820,7 @@ impl Workspace {
                     self.status = "Need at least two picked lines to split this signal.".into();
                     return Task::none();
                 }
-                let cut = d.split_valley_cut(members, lo, hi);
+                let cut = chosen.unwrap_or_else(|| d.split_valley_cut(members, lo, hi));
                 let high = d.build_subset_multiplet(cut, hi);
                 let low = d.build_subset_multiplet(lo, cut);
                 let inherited_tag = d.signal_tag(ppm);

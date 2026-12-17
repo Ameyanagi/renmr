@@ -278,7 +278,7 @@ pub(super) fn try_split(
     }
     let mut trial = refine_assignment_with_ties(
         &prediction.system,
-        &start,
+        super::Hypothesis(&start),
         &molecule.internal_symmetry(&prediction),
         ppm,
         measured,

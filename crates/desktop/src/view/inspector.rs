@@ -1093,12 +1093,15 @@ impl Workspace {
                         }
                     } else if let Some(p) = self.focus() {
                         let line = self.sheet == Sheet::Peaks && d.peaks.contains(&p);
-                        let group = if line {
-                            d.groups
-                                .iter()
-                                .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&p))
+                        let group = if line || self.sheet == Sheet::Signals {
+                            d.measured_group(p)
                         } else {
                             d.group(p)
+                        };
+                        let p = if self.sheet == Sheet::Signals {
+                            group.map_or(p, |g| g.ppm)
+                        } else {
+                            p
                         };
                         let fitted = d.analysis.as_ref().and_then(|a| {
                             a.fit
@@ -1762,8 +1765,18 @@ impl Workspace {
                                 let mut group_actions = row![].spacing(6).align_y(Center);
                                 let mut has_action = false;
                                 if d.can_split_signal(g.ppm) {
-                                    group_actions =
-                                        group_actions.push(ghost("Split", Msg::SplitSignal(g.ppm)));
+                                    if let Some(click) = self.selected
+                                        && let Some(cut) = d.signal_cut_at(click)
+                                    {
+                                        group_actions = group_actions.push(ghost(
+                                            format!("Split at {cut:.4} ppm"),
+                                            Msg::SplitSignalAt(click),
+                                        ));
+                                    }
+                                    group_actions = group_actions.push(hint(
+                                        ghost("Auto split", Msg::SplitSignal(g.ppm)),
+                                        "Find a valley across the whole signal. To choose a gap, click between two picked lines on the plot.",
+                                    ));
                                     has_action = true;
                                 }
                                 if let Some(next_ppm) = d.merge_next_target(g.ppm) {

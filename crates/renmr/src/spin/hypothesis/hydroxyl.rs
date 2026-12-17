@@ -123,7 +123,7 @@ pub(super) fn try_pair(
     });
     let mut trial = refine_assignment_with_ties(
         &extended.system,
-        &extended.system,
+        super::Hypothesis(&extended.system),
         &molecule.internal_symmetry(&extended),
         ppm,
         measured,

@@ -140,6 +140,116 @@ fn documented_standard_needs_a_line_and_confirmation_before_the_axis_moves() {
     }
 }
 
+fn overlapping_signals(edge_height: f64) -> Workspace {
+    // Two unequal lines about 14 Hz apart in one unresolved 400 MHz group.
+    let axis = renmr::Axis {
+        points: 16384,
+        nucleus: "1H".into(),
+        width_hz: 2400.,
+        frequency_mhz: 400.,
+        center_ppm: 2.,
+        ..Default::default()
+    };
+    let trace = Dataset {
+        processed: true,
+        data: (0..axis.points)
+            .map(|i| {
+                let line = |ppm: f64| 1. / (1. + ((axis.ppm(i) - ppm) * 200.).powi(2));
+                renmr::C::from(
+                    line(1.684) + 0.65 * line(1.719) + edge_height * line(1.757) + 0.3 * line(1.0),
+                )
+            })
+            .collect(),
+        axes: vec![axis],
+        ..Default::default()
+    };
+    let mut w = Workspace::default();
+    let options = Document::defaults(&trace);
+    w.docs
+        .push(Document::new("Overlap".into(), Arc::new(trace), options).unwrap());
+    w.select(0);
+    w.set_structure("CCCl".into());
+    run(&mut w, Msg::BeginAssignments);
+    w
+}
+
+#[test]
+fn guided_signals_select_the_measured_group_from_either_outer_line() {
+    let mut w = overlapping_signals(0.);
+    let group = &w.docs[0].groups[0];
+    assert_eq!(group.label, "m");
+    let center = group.ppm;
+    let next = w.docs[0].groups[1].ppm;
+    for apex in [1.684, 1.719] {
+        run(&mut w, Msg::Locate(plot::Action::Select(apex)));
+        let d = &w.docs[0];
+        assert_eq!(w.selected, Some(apex));
+        assert!(d.group(apex).is_none());
+        let row = d.measured_group(w.focus().unwrap()).unwrap();
+        assert_eq!(row.ppm, center);
+        assert!(d.can_split_signal(row.ppm));
+        assert_eq!(d.resolvable_manual_target(apex, None), Some((center, None)));
+        run(&mut w, Msg::Step(1));
+        assert_eq!(w.selected, Some(next));
+    }
+    run(&mut w, Msg::Locate(plot::Action::Select(1.35)));
+    assert!(w.docs[0].measured_group(w.focus().unwrap()).is_none());
+    run(&mut w, Msg::SplitSignal(center));
+    for apex in [1.684, 1.719] {
+        let group = w.docs[0].measured_group(apex).unwrap();
+        assert!((group.ppm - apex).abs() < 0.001);
+    }
+    run(&mut w, Msg::Locate(plot::Action::Select(1.719)));
+    run(&mut w, Msg::Atom(1));
+    assert!((w.docs[0].manual_assignments[0].ppm - 1.719).abs() < 0.001);
+}
+
+#[test]
+fn guided_split_at_click_separates_the_strong_lines_instead_of_a_weak_edge() {
+    use iced::keyboard::{Key, Modifiers};
+
+    let mut w = overlapping_signals(0.07);
+    let d = &w.docs[0];
+    let groups = d.groups.clone();
+    let peaks = d.peaks.clone();
+    let center = groups[0].ppm;
+    let click = 1.7013;
+    let cut = d.signal_cut_at(click).unwrap();
+    assert!((1.684..1.719).contains(&cut));
+    assert_eq!(d.signal_cut_at(center), Some(cut));
+    assert_eq!(d.signal_cut_at(1.690), Some(cut));
+    assert_eq!(d.signal_cut_at(peaks[0]), None);
+    assert_eq!(d.signal_cut_at(1.35), None);
+
+    run(&mut w, Msg::SplitSignal(center));
+    let d = &w.docs[0];
+    assert_eq!(d.groups.len(), groups.len() + 1);
+    assert_eq!(d.manual_anchor_1d(1.684), d.manual_anchor_1d(1.719));
+    assert_ne!(d.manual_anchor_1d(1.719), d.manual_anchor_1d(1.757));
+    run(&mut w, Msg::Restore);
+
+    run(&mut w, Msg::BeginAssignments);
+    run(&mut w, Msg::Locate(plot::Action::Select(click)));
+    run(&mut w, Msg::Atom(1));
+    let assignment = w.docs[0].manual_assignments[0].clone();
+    assert_eq!(assignment.ppm, center);
+    run(&mut w, Msg::SplitSignalAt(click));
+    let d = &w.docs[0];
+    assert_eq!(d.groups.len(), groups.len() + 1);
+    assert_eq!(d.measured_group(1.719).unwrap().interval_ppm[0], cut);
+    assert_eq!(d.measured_group(1.684).unwrap().interval_ppm[1], cut);
+    assert_eq!(d.peaks, peaks);
+    assert!(d.manual_assignments.is_empty());
+    let undo = Msg::Shortcut(Key::Character("z".into()), Modifiers::COMMAND);
+    run(&mut w, undo);
+    assert_eq!(w.docs[0].groups, groups);
+    assert_eq!(w.docs[0].manual_assignments, [assignment]);
+    let redo = Msg::Shortcut(Key::Character("y".into()), Modifiers::CTRL);
+    run(&mut w, redo);
+    assert_eq!(w.docs[0].groups.len(), groups.len() + 1);
+    assert!(w.docs[0].manual_assignments.is_empty());
+}
+
 #[test]
 fn guided_clicks_seed_then_lock_a_partial_fit_and_allow_another_pass() {
     use crate::SimulationField::{Coupling, Shift};

@@ -38,6 +38,7 @@ impl Fit {
             mhz,
             super::FitModel::Assignment {
                 common_only: true,
+                allow_partial: self.partial_start,
                 ties: &self.ties,
                 excess_peak_ppm: self.excess_peak_ppm,
             },
@@ -151,6 +152,15 @@ impl Trace<'_> {
             trial.linewidth_hz = log_w.exp();
         }
         (best, best_scale)
+    }
+
+    pub(super) fn score_finalists(&mut self, finalists: &mut [(System, f64)]) -> Result<()> {
+        let saved = std::mem::take(&mut self.width_factors);
+        for (alternative, score) in finalists {
+            *score = self.score_at_current_lineshape(alternative)?;
+        }
+        self.width_factors = saved;
+        Ok(())
     }
 
     /// Score a competing assignment under the winner's current pseudo-Voigt

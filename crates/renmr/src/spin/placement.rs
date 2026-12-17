@@ -128,9 +128,82 @@ fn consistent(group: &[&Reading]) -> Vec<Vec<usize>> {
     found.into_iter().map(|(_, choice)| choice).collect()
 }
 
+impl System {
+    /// Permuting the centers within one of these groups preserves both the
+    /// common-width spectrum and the sum of the chemical shift penalties.
+    pub(super) fn equal_prior_singlets(&self) -> Vec<Vec<usize>> {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (i, site) in self.spins.iter().enumerate() {
+            if self.couplings.iter().any(|j| j.a == i || j.b == i) {
+                continue;
+            }
+            if let Some(group) = groups.iter_mut().find(|group| {
+                let other = &self.spins[group[0]];
+                site.ppm == other.ppm
+                    && site.sigma_ppm == other.sigma_ppm
+                    && site.nuclei() == other.nuclei()
+            }) {
+                group.push(i);
+            } else {
+                groups.push(vec![i]);
+            }
+        }
+        groups.retain(|group| group.len() > 1);
+        groups
+    }
+}
+
 impl Trace<'_> {
+    /// Use a supplied start to break a true label tie, without moving any line.
+    /// Fit widths only after resolving the order so the site metadata follows it.
+    pub(super) fn align_singlets(&self, initial: &System, model: &mut System) -> bool {
+        let mut ambiguous = false;
+        for mut group in self.prior.equal_prior_singlets() {
+            group.retain(|&i| free(&self.prior.spins[i]) && self.shift_members(i).len() == 1);
+            let mut edited: Vec<_> = group
+                .iter()
+                .copied()
+                .filter(|&i| initial.spins[i].ppm != self.prior.spins[i].ppm)
+                .collect();
+            if group.len() < 2 || edited.is_empty() {
+                continue;
+            }
+            ambiguous = true;
+            group.sort_by(|&i, &j| model.spins[i].ppm.total_cmp(&model.spins[j].ppm));
+            edited.sort_by(|&i, &j| initial.spins[i].ppm.total_cmp(&initial.spins[j].ppm));
+            // The least-squares matching on a line never needs crossing pairs.
+            // Match each edited site once, skipping any unclaimed fitted centers.
+            let mut cost = vec![vec![0.; group.len() + 1]; edited.len() + 1];
+            for (i, &site) in edited.iter().enumerate() {
+                cost[i + 1][0] = f64::INFINITY;
+                for (j, &center) in group.iter().enumerate() {
+                    let delta = initial.spins[site].ppm - model.spins[center].ppm;
+                    cost[i + 1][j + 1] = cost[i + 1][j].min(cost[i][j] + delta * delta);
+                }
+            }
+            let mut end = group.len();
+            for (i, &site) in edited.iter().enumerate().rev() {
+                while end > i + 1 && cost[i + 1][end] == cost[i + 1][end - 1] {
+                    end -= 1;
+                }
+                end -= 1;
+                let from = group[end];
+                // Only the ppm values are interchangeable. Keep count, copies,
+                // locks and site indices attached to the original atoms.
+                let old = model.spins[site].ppm;
+                model.spins[site].ppm = model.spins[from].ppm;
+                model.spins[from].ppm = old;
+                if let Some(slot) = group[..end].iter_mut().find(|k| **k == site) {
+                    *slot = from;
+                }
+            }
+        }
+        ambiguous
+    }
+
     pub(super) fn area_start(
         &self,
+        base: &System,
         resolution: f64,
         fraction: f64,
         cancelled: &impl Fn() -> bool,
@@ -166,7 +239,7 @@ impl Trace<'_> {
                 }
             }
         }
-        let mut model = self.prior.clone();
+        let mut model = base.clone();
         let hydrogens = model.spins.iter().map(|s| s.nuclei()).sum::<usize>() as f64;
         let midpoint = 0.5 * (stride - 1) as f64;
         let at = |p: f64| (self.grid.index(p) - midpoint) / stride as f64;
@@ -177,15 +250,11 @@ impl Trace<'_> {
         // molecule) never inflate the 1H area unit. Exclude the TMS reference window
         // (|ppm| < 0.08) unless a spin's prior center sits near 0 ppm (−0.5..=0.35),
         // so distant hydrides (e.g. −12 ppm) never expose TMS to alkyl sites.
-        let has_upfield_site = self
-            .prior
-            .spins
-            .iter()
-            .any(|s| (-0.5..=0.35).contains(&s.ppm));
+        let has_upfield_site = base.spins.iter().any(|s| (-0.5..=0.35).contains(&s.ppm));
         let mut in_band = vec![false; len];
-        for s in &self.prior.spins {
+        for (i, s) in base.spins.iter().enumerate() {
             let prior = at(s.ppm);
-            let half = if free(s) {
+            let half = if self.needs_placement(base, i) {
                 3.5 * s.sigma_ppm * self.mhz / bin
             } else {
                 20. / bin
@@ -256,8 +325,8 @@ impl Trace<'_> {
         templates.sort_by(|a, b| {
             let sa = &model.spins[a.0];
             let sb = &model.spins[b.0];
-            free(sa)
-                .cmp(&free(sb))
+            self.needs_placement(base, a.0)
+                .cmp(&self.needs_placement(base, b.0))
                 .then_with(|| (b.3 / sb.sigma_ppm).total_cmp(&(a.3 / sa.sigma_ppm)))
         });
         let mut assigned = vec![None; model.spins.len()];
@@ -266,9 +335,10 @@ impl Trace<'_> {
                 if cancelled() {
                     return Err("Fit cancelled".into());
                 }
-                let s = &self.prior.spins[*i];
+                let s = &base.spins[*i];
+                let place = self.needs_placement(base, *i);
                 if let Some(last) = assigned[*i] {
-                    if !free(s) {
+                    if !place {
                         continue;
                     }
                     for (k, w) in profile.at(last, len) {
@@ -277,7 +347,7 @@ impl Trace<'_> {
                 }
                 let prior = at(s.ppm);
                 let mut center = prior.round() as isize;
-                if free(s) {
+                if place {
                     let sd = s.sigma_ppm * self.mhz / bin;
                     let lo = (prior - 3.5 * sd).ceil() as usize;
                     let hi = ((prior + 3.5 * sd).floor() as usize + 1).min(len);
@@ -1877,6 +1947,55 @@ mod tests {
             gaussian_fraction: 0.0,
             evaluations: 0,
         }
+    }
+
+    #[test]
+    fn partial_placement_reserves_edited_sites_and_matches_singlets_without_moving_lines() {
+        let prior = System {
+            spins: (0..5)
+                .map(|i| super::super::Spin {
+                    ppm: if i == 4 { 1.22 } else { 1.3 },
+                    count: 3,
+                    copies: 1,
+                    pinned: i == 4,
+                    sigma_ppm: 0.4,
+                })
+                .collect(),
+            couplings: vec![],
+            linewidth_hz: 1.,
+        };
+        let mut model = prior.clone();
+        for (site, center) in model.spins.iter_mut().zip([1.55, 1.10, 1.45, 1.05, 1.22]) {
+            site.ppm = center;
+        }
+        let ppm: Vec<_> = (0..=2000).map(|i| 0.8 + i as f64 * 0.0005).collect();
+        let measured = super::super::simulate(&model, &ppm, 400.).unwrap();
+        let mut trace = test_trace(&prior, &ppm, &measured, 400.);
+        trace.peaks = vec![500, 600, 840, 1300, 1500];
+        let mut initial = prior.clone();
+        initial.spins[0].ppm = 1.101;
+        initial.spins[1].ppm = 1.049;
+        for seed in [
+            trace.seed(&initial, false, 1., &|| false).unwrap(),
+            trace.area_start(&initial, 1., 1., &|| false).unwrap(),
+        ] {
+            for i in [0, 1, 4] {
+                assert_eq!(seed.spins[i].ppm, initial.spins[i].ppm);
+                assert_eq!(seed.spins[i].pinned, initial.spins[i].pinned);
+            }
+            assert!(seed.spins[2..4].iter().all(|s| s.ppm > 1.4));
+        }
+        assert!(trace.align_singlets(&initial, &mut model));
+        assert_eq!(model.spins[0].ppm, 1.10);
+        assert_eq!(model.spins[1].ppm, 1.05);
+        assert_eq!(model.spins[4].ppm, 1.22);
+        let matched = super::super::simulate(&model, &ppm, 400.).unwrap();
+        assert!(
+            matched
+                .iter()
+                .zip(&measured)
+                .all(|(x, y)| (x - y).abs() < 1e-10)
+        );
     }
 
     #[test]

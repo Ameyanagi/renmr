@@ -260,7 +260,13 @@ pub fn run(job: Job, cancelled: impl Fn() -> bool) -> Result<JobResult> {
                 })
                 .unwrap_or_default();
             let fit = spin::refine_assignment_with_ties(
-                &prior, &initial, &ties, &ppm, &y, freq_mhz, cancelled,
+                &prior,
+                spin::AssignmentStart::Supplied(&initial),
+                &ties,
+                &ppm,
+                &y,
+                freq_mhz,
+                cancelled,
             )?;
             let checks = check.map(|req| run_check(req, &fit));
             Ok(JobResult::Fit {

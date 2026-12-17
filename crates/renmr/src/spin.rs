@@ -204,6 +204,9 @@ pub struct Fit {
     /// line. Neither the fitted trace nor the residual excludes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     excess_peak_ppm: Option<f64>,
+    /// Replay the same placement search in common-width comparisons.
+    #[serde(default)]
+    partial_start: bool,
 }
 
 impl Fit {
@@ -736,8 +739,20 @@ impl Trace<'_> {
     // Match translated first-order templates against the remaining signal.
     // Each resolved line may anchor the template; no experimental multiplet
     // boundaries, pattern labels or pre-assigned peaks are needed.
-    fn seed(&self, reverse: bool, width: f64, cancelled: &impl Fn() -> bool) -> Result<System> {
-        let mut system = self.prior.clone();
+    // A changed shift in a partial start occupies its measured signal while
+    // the remaining sites are placed. It is still a free coordinate in the fit.
+    fn needs_placement(&self, base: &System, i: usize) -> bool {
+        free(&base.spins[i]) && base.spins[i].ppm == self.prior.spins[i].ppm
+    }
+
+    fn seed(
+        &self,
+        base: &System,
+        reverse: bool,
+        width: f64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<System> {
+        let mut system = base.clone();
         system.linewidth_hz = width;
         let mut templates = Vec::new();
         for (i, s) in system.spins.iter().enumerate() {
@@ -773,7 +788,7 @@ impl Trace<'_> {
             };
             let height = anchors.iter().copied().map(profile).fold(0.0_f64, f64::max);
             let mut candidates = vec![s.ppm];
-            if free(s) {
+            if self.needs_placement(base, i) {
                 for &peak in &self.peaks {
                     let x = self.grid.start + peak as f64 * self.grid.step;
                     for &anchor in &anchors {
@@ -787,7 +802,9 @@ impl Trace<'_> {
         }
         let max_height = templates.iter().map(|t| t.2).fold(0.0_f64, f64::max);
         templates.sort_by(|a, b| {
-            let first = free(&system.spins[a.0]).cmp(&free(&system.spins[b.0]));
+            let first = self
+                .needs_placement(base, a.0)
+                .cmp(&self.needs_placement(base, b.0));
             first.then_with(|| {
                 if reverse {
                     a.2.total_cmp(&b.2)
@@ -806,7 +823,7 @@ impl Trace<'_> {
             let group_nuclei: usize = members.iter().map(|&m| system.spins[m].nuclei()).sum();
             let s_ppm = system.spins[i].ppm;
             let s_sigma = system.spins[i].sigma_ppm;
-            let s_free = free(&system.spins[i]);
+            let s_free = self.needs_placement(base, i);
             let mut best = f64::NEG_INFINITY;
             let mut offset = 0.0;
             for center in candidates {
@@ -1310,12 +1327,27 @@ pub fn refine_assignment_with_cancel(
     cancelled: impl Fn() -> bool,
 ) -> Result<Fit> {
     let ties = crate::structure::SymmetryTies::default();
-    refine_assignment_with_ties(system, initial, &ties, ppm, measured, mhz, cancelled)
+    refine_assignment_with_ties(
+        system,
+        AssignmentStart::Supplied(initial),
+        &ties,
+        ppm,
+        measured,
+        mhz,
+        cancelled,
+    )
+}
+
+// A structure alternative can inherit only part of a previous fit. Those
+// inherited parameters are not assignments selected by the user.
+pub(crate) enum AssignmentStart<'a> {
+    Supplied(&'a System),
+    Hypothesis(&'a System),
 }
 
 pub(crate) fn refine_assignment_with_ties(
     system: &System,
-    initial: &System,
+    start: AssignmentStart<'_>,
     ties: &crate::structure::SymmetryTies,
     ppm: &[f64],
     measured: &[f64],
@@ -1323,6 +1355,10 @@ pub(crate) fn refine_assignment_with_ties(
     cancelled: impl Fn() -> bool,
 ) -> Result<Fit> {
     validate(system, mhz)?;
+    let (initial, allow_partial) = match start {
+        AssignmentStart::Supplied(s) => (s, true),
+        AssignmentStart::Hypothesis(s) => (s, false),
+    };
     fit_trace(
         system,
         initial,
@@ -1331,6 +1367,7 @@ pub(crate) fn refine_assignment_with_ties(
         mhz,
         FitModel::Assignment {
             common_only: false,
+            allow_partial,
             ties,
             excess_peak_ppm: None,
         },
@@ -1343,6 +1380,7 @@ enum FitModel<'a> {
     Exact,
     Assignment {
         common_only: bool,
+        allow_partial: bool,
         ties: &'a crate::structure::SymmetryTies,
         excess_peak_ppm: Option<f64>,
     },
@@ -1481,6 +1519,25 @@ fn fit_trace(
 ) -> Result<Fit> {
     let local = matches!(mode, FitModel::Local(_));
     let (mut start, edited) = fit_start(system, initial, mhz)?;
+    // Partial assignments still need a global search for the other sites.
+    // Keep ordinary warm restarts and explicitly local fits on their own paths.
+    let partial = edited
+        && matches!(
+            mode,
+            FitModel::Assignment {
+                allow_partial: true,
+                ..
+            }
+        )
+        && {
+            let mut shifts = system
+                .spins
+                .iter()
+                .zip(&start.spins)
+                .filter(|(s, _)| free(s));
+            shifts.clone().any(|(s, t)| s.ppm != t.ppm) && shifts.any(|(s, t)| s.ppm == t.ppm)
+        };
+    let search = !edited || partial;
     let grid = Grid::new(ppm, mhz)?;
     let full_max = measured.iter().copied().fold(0.0_f64, f64::max);
     if measured.len() != ppm.len()
@@ -1548,7 +1605,7 @@ fn fit_trace(
         _ => None,
     };
     let mut background = None;
-    if matches!(mode, FitModel::Assignment { .. }) && !edited && !system.couplings.is_empty() {
+    if matches!(mode, FitModel::Assignment { .. }) && search && !system.couplings.is_empty() {
         let mut half_spans = vec![12. * system.linewidth_hz; system.spins.len()];
         for j in &system.couplings {
             let limit = 0.5 * (j.hz.abs() + 3.5 * j.sigma_hz);
@@ -1556,14 +1613,19 @@ fn fit_trace(
             half_spans[j.b] += limit * system.spins[j.a].count as f64;
         }
         let mut covered = vec![false; data.len()];
-        for (s, span) in system.spins.iter().zip(half_spans) {
-            let center = grid.index(s.ppm);
+        for ((s, t), span) in system.spins.iter().zip(&start.spins).zip(half_spans) {
             let shifts = if free(s) { 3.5 * s.sigma_ppm * mhz } else { 0. };
-            let radius = (span + shifts) / grid.hz;
-            let lo = (center - radius).floor() as usize;
-            let hi = ((center + radius + 1.).ceil() as usize).min(data.len());
-            if lo < hi {
-                covered[lo..hi].fill(true);
+            for (ppm, margin) in [(s.ppm, shifts), (t.ppm, 0.)] {
+                let center = grid.index(ppm);
+                let radius = (span + margin) / grid.hz;
+                let lo = (center - radius).floor() as usize;
+                let hi = ((center + radius + 1.).ceil() as usize).min(data.len());
+                if lo < hi {
+                    covered[lo..hi].fill(true);
+                }
+                if s.ppm == t.ppm {
+                    break;
+                }
             }
         }
         let power: f64 = data.iter().map(|v| v * v).sum();
@@ -1724,10 +1786,14 @@ fn fit_trace(
         gaussian_fraction: 0.0,
         evaluations: 0,
     };
-    let mut starts = vec![start.clone()];
+    let mut starts = vec![if partial {
+        system.clone()
+    } else {
+        start.clone()
+    }];
     if system.spins.iter().any(free) {
-        starts.push(trace.seed(false, system.linewidth_hz, &cancelled)?);
-        starts.push(trace.seed(true, system.linewidth_hz * 1.7, &cancelled)?);
+        starts.push(trace.seed(system, false, system.linewidth_hz, &cancelled)?);
+        starts.push(trace.seed(system, true, system.linewidth_hz * 1.7, &cancelled)?);
     }
     // Nearly coincident priors can all choose the same lines. Also propose
     // starts at twice the linewidth so a small phase or baseline change
@@ -1740,28 +1806,28 @@ fn fit_trace(
                 .any(|t| (s.ppm - t.ppm).abs() * mhz <= 2. * system.linewidth_hz)
     }) {
         for reverse in [false, true] {
-            starts.push(trace.seed(reverse, 2. * system.linewidth_hz, &cancelled)?);
+            starts.push(trace.seed(system, reverse, 2. * system.linewidth_hz, &cancelled)?);
         }
     }
     let volume_search = matches!(mode, FitModel::Assignment { .. })
-        && !edited
+        && search
         && system.spins.len() >= 3
         && !trace.peaks.is_empty();
     let mut broad_starts = Vec::new();
     if volume_search {
-        starts.push(trace.area_start(2.5, 1., &cancelled)?);
-        starts.push(trace.area_start(1., 0.85, &cancelled)?);
-        starts.push(trace.area_start(5.0, 0.80, &cancelled)?);
-        starts.push(trace.area_start(4.0, 0.65, &cancelled)?);
+        starts.push(trace.area_start(system, 2.5, 1., &cancelled)?);
+        starts.push(trace.area_start(system, 1., 0.85, &cancelled)?);
+        starts.push(trace.area_start(system, 5.0, 0.80, &cancelled)?);
+        starts.push(trace.area_start(system, 4.0, 0.65, &cancelled)?);
         broad_starts = trace.broad_basin_starts(&cancelled)?;
     }
     let mut ranked = Vec::new();
     for (i, candidate) in starts.into_iter().enumerate() {
         let score = trace.evaluate(&candidate)?.0;
-        ranked.push((candidate, score, edited && i == 0));
+        ranked.push((candidate, score, !search && i == 0));
     }
     ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.total_cmp(&b.1)));
-    let limit: usize = if edited || volume_search { 3 } else { 2 };
+    let limit: usize = if !search || volume_search { 3 } else { 2 };
     let mut selected: Vec<(System, f64)> = ranked
         .iter()
         .take(limit.saturating_sub(usize::from(!broad_starts.is_empty())))
@@ -1807,6 +1873,27 @@ fn fit_trace(
             }
         }
     }
+    if partial {
+        // Compare the exact draft and a completed placement with the ordinary
+        // finalists. Neither can displace the no-click starts before refinement.
+        let width = start.linewidth_hz;
+        let mut guided = None;
+        for candidate in [
+            trace.seed(&start, false, width, &cancelled)?,
+            trace.seed(&start, true, width * 1.7, &cancelled)?,
+            trace.area_start(&start, 2.5, 1., &cancelled)?,
+            trace.area_start(&start, 1., 0.85, &cancelled)?,
+        ] {
+            let score = trace.evaluate(&candidate)?.0;
+            if guided.as_ref().is_none_or(|&(_, best)| score < best) {
+                guided = Some((candidate, score));
+            }
+        }
+        selected.push((start.clone(), trace.evaluate(&start)?.0));
+        if let Some(trial) = guided {
+            selected.push(trial);
+        }
+    }
     let mut finalists = Vec::new();
     for (candidate, score) in selected {
         finalists.push(trace.refine(candidate, score, &cancelled)?);
@@ -1829,7 +1916,7 @@ fn fit_trace(
     // The central pair of a roofed AB quartet can attract both shift
     // coordinates. Test resolved AB and ABX starts against the full spectrum.
     if matches!(mode, FitModel::Assignment { .. })
-        && !edited
+        && search
         && let Some(mut trial) = trace.ab_start(&system, &cancelled)?
     {
         let mut cost = trace.evaluate(&trial)?.0;
@@ -1966,6 +2053,7 @@ fn fit_trace(
             }
         }
     }
+    let ambiguous_singlets = partial && trace.align_singlets(initial, &mut system);
     // Use the same observations for the common lineshape and placement.
     // Test variable widths and report scores on the entire unweighted trace.
     let separate_background = background.is_some();
@@ -1979,21 +2067,58 @@ fn fit_trace(
             ..
         }
     );
-    let group_widths = trace.test_widths(&mut system, variable, background, &cancelled)?;
+    let mut group_widths = trace.test_widths(&mut system, variable, background, &cancelled)?;
     trace.coordinates = original_coordinates;
-    if !edited
+    if search
         && variable
         && let Some(trial) = trace.refine_coupled_signal(&system, &cancelled)?
     {
         finalists.push((system, 0.));
         system = trial;
     }
-    let saved_wf = std::mem::take(&mut trace.width_factors);
-    for (alternative, other_score) in &mut finalists {
-        *other_score = trace.score_at_current_lineshape(alternative)?;
+    trace.score_finalists(&mut finalists)?;
+    let (mut score, mut unit_scale) = trace.evaluate(&system)?;
+    // Placement weights and the final all-sample objective need not agree.
+    // Give one better-scoring alternative its own lineshape. A gain on a
+    // dominant peak cannot justify dropping another supported site.
+    if partial
+        && !separate_background
+        && let Some((alternative, _)) = finalists
+            .iter_mut()
+            .filter(|(_, cost)| *cost < score)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    {
+        let before = trace.energy(unit_scale);
+        let sticks = trace.quantum.lines(&system, mhz)?;
+        let (support, _) = trace.line_support(&sticks, unit_scale, |i| trace.data[i]);
+        let saved_widths = std::mem::take(&mut trace.width_factors);
+        let saved_fraction = std::mem::take(&mut trace.gaussian_fraction);
+        let mut trial = alternative.clone();
+        trace.align_singlets(initial, &mut trial);
+        let widths = trace.test_widths(&mut trial, variable, None, &cancelled)?;
+        let sticks = trace.quantum.lines(&trial, mhz)?;
+        let (cost, amplitude) = trace.evaluate_lines(&trial, &sticks);
+        let after = trace.energy(amplitude);
+        let (new_support, _) = trace.line_support(&sticks, amplitude, |i| trace.data[i]);
+        if cost < score
+            && cost - trace.penalty(&trial) < score - trace.penalty(&system)
+            && after[0] < before[0]
+            && after[1] < before[1]
+            && !new_support
+                .iter()
+                .zip(support)
+                .any(|(&a, b)| a < 0.4 && b >= 0.4)
+        {
+            *alternative = std::mem::replace(&mut system, trial);
+            group_widths = widths;
+            trace.score_finalists(&mut finalists)?;
+        } else {
+            trace.gaussian_fraction = saved_fraction;
+            trace.width_factors = saved_widths;
+        }
+        // Restore the chosen trace after inspecting the competing assignment.
+        (score, unit_scale) = trace.evaluate(&system)?;
     }
-    trace.width_factors = saved_wf;
-    let (score, unit_scale) = trace.evaluate(&system)?;
     let scale = unit_scale * max;
     let mut simulated: Vec<_> = trace.model.iter().map(|&x| scale * x).collect();
     for (total, extra) in simulated.iter_mut().zip(&satellite_signal) {
@@ -2012,6 +2137,9 @@ fn fit_trace(
     let approximation = trace.quantum.warning(&system, mhz, group_widths.as_ref());
     let clustered = approximation.is_some();
     let mut warnings: Vec<_> = approximation.into_iter().collect();
+    if ambiguous_singlets {
+        warnings.push("Interchangeable singlets were ordered by the supplied shifts. Their labels need independent evidence.".into());
+    }
     if let Some(peak) = excess_peak_ppm {
         warnings.push(format!(
             "A competing assignment placed a multiplet on excess signal at {peak:.4} ppm. This line remains in the full residual. Check for an additional component."
@@ -2193,6 +2321,7 @@ fn fit_trace(
         evaluations: trace.evaluations,
         ties: saved_ties,
         excess_peak_ppm,
+        partial_start: partial,
     })
 }
 
@@ -2991,6 +3120,78 @@ mod tests {
             assert!((fit.system.spins[1].ppm - truth.spins[1].ppm).abs() < 0.0003);
             assert!((fit.system.couplings[1].hz - truth.couplings[1].hz).abs() < 0.2);
             assert!((fit.system.linewidth_hz - truth.linewidth_hz).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn a_partial_start_resolves_a_singlet_label_tie_but_the_shift_remains_free() {
+        let prior = System {
+            spins: [(1.3, 3), (1.3, 3), (1.5, 1), (3.0, 1)]
+                .map(|(ppm, count)| Spin {
+                    ppm,
+                    count,
+                    copies: 1,
+                    sigma_ppm: 0.4,
+                    pinned: false,
+                })
+                .to_vec(),
+            couplings: vec![Coupling {
+                a: 2,
+                b: 3,
+                hz: 7.,
+                sigma_hz: 0.,
+            }],
+            linewidth_hz: 1.,
+        };
+        let mut truth = prior.clone();
+        for (spin, ppm) in truth.spins.iter_mut().zip([1.02, 1.15, 1.42, 3.24]) {
+            spin.ppm = ppm;
+        }
+        let ppm: Vec<_> = (0..=5_000).map(|i| 0.4 + i as f64 * 0.0008).collect();
+        let y = simulate(&truth, &ppm, 400.).unwrap();
+        for (clicked, other) in [(1.02, 1.15), (1.15, 1.02)] {
+            let mut draft = prior.clone();
+            draft.spins[0].ppm = clicked + 0.001;
+            let fit =
+                refine_assignment_with_cancel(&prior, &draft, &ppm, &y, 400., || false).unwrap();
+            let common = fit
+                .refit_common_width(&prior, &ppm, &y, 400., || false)
+                .unwrap();
+            for result in [fit, common] {
+                assert!(result.partial_start);
+                assert_eq!(result.initial.spins[0].ppm, draft.spins[0].ppm);
+                assert!(!result.system.spins[0].pinned);
+                assert!((result.system.spins[0].ppm - clicked).abs() < 0.0002);
+                assert!((result.system.spins[1].ppm - other).abs() < 0.0002);
+                assert_eq!(result.system.couplings[0].hz, 7.);
+                assert_eq!(result.coupling_bounds_hz[0], [7.; 2]);
+                assert!(result.relative_error < 0.005);
+                assert!(
+                    result
+                        .warnings
+                        .iter()
+                        .any(|s| s.contains("Interchangeable singlets"))
+                );
+            }
+            // The same numbers inherited from a competing structure model
+            // must never pass as manually supplied positions.
+            let automatic = refine_assignment_with_ties(
+                &prior,
+                AssignmentStart::Hypothesis(&draft),
+                &crate::structure::SymmetryTies::default(),
+                &ppm,
+                &y,
+                400.,
+                || false,
+            )
+            .unwrap();
+            assert!(!automatic.partial_start);
+            assert!(
+                !automatic
+                    .refit_common_width(&prior, &ppm, &y, 400., || false)
+                    .unwrap()
+                    .partial_start
+            );
         }
     }
 
@@ -3895,9 +4096,16 @@ mod tests {
         truth.linewidth_hz = 1.2;
         let ppm: Vec<f64> = (0..22_000).map(|i| 9.5 - i as f64 * 0.00036).collect();
         let y = simulate(&truth, &ppm, mhz).unwrap();
-        let fit =
-            refine_assignment_with_ties(&pred.system, &pred.system, &ties, &ppm, &y, mhz, || false)
-                .unwrap();
+        let fit = refine_assignment_with_ties(
+            &pred.system,
+            AssignmentStart::Hypothesis(&pred.system),
+            &ties,
+            &ppm,
+            &y,
+            mhz,
+            || false,
+        )
+        .unwrap();
         for g in &ties.shift_groups {
             if g.len() == 2 {
                 assert!(

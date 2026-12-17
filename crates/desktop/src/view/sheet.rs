@@ -387,10 +387,11 @@ impl Workspace {
         let mut waveform = one;
         let mut pinned = false;
         let right_from = 1;
-        // The plot can select a fitted position or an individual line.
-        // Keep the original coordinate for Peaks and the inspector.
+        // Keep the original clicked coordinate available when switching to Peaks.
         let focus = if self.sheet == Signals && !d.groups.is_empty() {
-            self.focus().and_then(|p| d.group(p)).map(|g| g.ppm)
+            self.focus()
+                .and_then(|p| d.measured_group(p))
+                .map(|g| g.ppm)
         } else {
             self.focus()
         };

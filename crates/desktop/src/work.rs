@@ -1177,11 +1177,15 @@ impl Document {
             .get(1)
             .map_or(1e-3, |a| (a.step_ppm() * 2.0).max(1e-3))
     }
-    pub(crate) fn manual_anchor_1d(&self, ppm: f64) -> f64 {
+    /// Signals and manual assignments share the measured window, including
+    /// lines far from the center of an unresolved multiplet.
+    pub(crate) fn measured_group(&self, ppm: f64) -> Option<&spin::Multiplet> {
         self.groups
             .iter()
             .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&ppm))
-            .map_or(ppm, |g| g.ppm)
+    }
+    pub(crate) fn manual_anchor_1d(&self, ppm: f64) -> f64 {
+        self.measured_group(ppm).map_or(ppm, |g| g.ppm)
     }
     /// Resolves `ppm` (and `indirect_ppm` for 2D) to an actual observed signal
     /// group, picked peak, or 2D cross-peak. Returns `None` for unobserved
@@ -1206,11 +1210,7 @@ impl Document {
                 })?;
             Some((c.x_ppm, Some(c.y_ppm)))
         } else {
-            if let Some(g) = self
-                .groups
-                .iter()
-                .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&ppm))
-            {
+            if let Some(g) = self.measured_group(ppm) {
                 return Some((g.ppm, None));
             }
             let p = self
@@ -2556,6 +2556,7 @@ pub enum Msg {
     EditMultipletJ(f64, String),
     ApplyMultipletJ(f64),
     SplitSignal(f64),
+    SplitSignalAt(f64),
     MergeNextSignal(f64),
     ResetSignalGrouping,
     RemoveRegion(usize),
@@ -4457,7 +4458,7 @@ impl Workspace {
             match self.sheet {
                 Sheet::Signals if !d.groups.is_empty() => self
                     .selected
-                    .and_then(|p| d.group(p))
+                    .and_then(|p| d.measured_group(p))
                     .and_then(|group| d.groups.iter().position(|g| g.ppm == group.ppm)),
                 Sheet::Signals | Sheet::Peaks => d
                     .peaks
@@ -4557,13 +4558,13 @@ impl Workspace {
                 if matches!(key, Key::Named(Named::Escape)) {
                     return self.update(Msg::Escape);
                 }
-                if let Key::Character(ref k) = key
-                    && mods.command()
-                {
-                    if k.eq_ignore_ascii_case("o") {
+                // A wasm build cannot use the target OS to detect a Mac keyboard.
+                let command = mods.command() || (cfg!(target_arch = "wasm32") && mods.logo());
+                if let Key::Character(ref k) = key {
+                    if command && k.eq_ignore_ascii_case("o") {
                         return self.update(Msg::Pick(mods.shift()));
                     }
-                    if k.eq_ignore_ascii_case("z") {
+                    if command && k.eq_ignore_ascii_case("z") {
                         return self.update(if mods.shift() {
                             Msg::Redo
                         } else {
@@ -4578,7 +4579,7 @@ impl Workspace {
                     return Task::none();
                 }
                 let action = match key.as_ref() {
-                    Key::Character(k) if mods.command() => match k.to_ascii_lowercase().as_str() {
+                    Key::Character(k) if command => match k.to_ascii_lowercase().as_str() {
                         #[cfg(not(target_arch = "wasm32"))]
                         "v" => {
                             if self.tab == Tab::Si && !self.closed {
@@ -4592,8 +4593,8 @@ impl Workspace {
                         "enter" => Msg::Fit,
                         _ => return Task::none(),
                     },
-                    Key::Named(Named::Enter) if mods.command() => Msg::Fit,
-                    Key::Named(Named::Delete | Named::Backspace) if !mods.command() => {
+                    Key::Named(Named::Enter) if command => Msg::Fit,
+                    Key::Named(Named::Delete | Named::Backspace) if !command => {
                         let d = &self.docs[self.active];
                         if d.spectrum.axes.len() == 2 {
                             if (self.tool == Tool::Integrate || self.sheet == Sheet::Integrals)
@@ -4720,12 +4721,10 @@ impl Workspace {
                     self.selected = self.selected.and_then(|p| d.range_target(p, sheet));
                     self.atom = self.selected.and_then(|p| self.linked_site(d, p, None));
                 } else if self.sheet == Sheet::Peaks && sheet == Sheet::Signals {
-                    self.selected = self.selected.and_then(|p| {
-                        d.groups
-                            .iter()
-                            .find(|g| (g.interval_ppm[0]..=g.interval_ppm[1]).contains(&p))
-                            .map(|g| g.ppm)
-                    });
+                    self.selected = self
+                        .selected
+                        .and_then(|p| d.measured_group(p))
+                        .map(|g| g.ppm);
                     self.atom = self.selected.and_then(|p| self.linked_site(d, p, None));
                 } else if sheet == Sheet::Peaks
                     && self.selected.is_some_and(|p| !d.peaks.contains(&p))
@@ -5028,9 +5027,14 @@ impl Workspace {
                         .collect(),
                 };
                 if !locations.is_empty() {
+                    let selected = if self.sheet == Sheet::Signals {
+                        self.selected.map(|p| d.manual_anchor_1d(p))
+                    } else {
+                        self.selected
+                    };
                     let i = locations
                         .iter()
-                        .position(|&p| Some(p) == self.selected)
+                        .position(|&p| Some(p) == selected)
                         .map_or(0, |i| {
                             (i as i32 + delta).rem_euclid(locations.len() as i32) as usize
                         });
@@ -5278,8 +5282,7 @@ impl Workspace {
                     observed: line.observed_ppm,
                     target: line.target_ppm,
                     evidence: format!("You specified {} as the internal standard.", line.standard),
-                    reason: "Verify this line against the sample record before setting zero."
-                        .into(),
+                    reason: "Use this line only if the sample record confirms the standard.".into(),
                 });
                 self.status = format!("{} selected for review · axis unchanged", line.standard);
                 return self.update(Msg::SolventReference(line.observed_ppm, line.target_ppm));
@@ -5685,6 +5688,7 @@ impl Workspace {
             | Msg::EditMultipletJ(..)
             | Msg::ApplyMultipletJ(_)
             | Msg::SplitSignal(_)
+            | Msg::SplitSignalAt(_)
             | Msg::MergeNextSignal(_)
             | Msg::ResetSignalGrouping => return self.edit_signals(msg),
             Msg::Plot(a) => {

@@ -1,7 +1,7 @@
 //! Compare spin systems only after the ordinary whole-structure search.
 //! The drawing and the acquired samples remain unchanged. Explicitly edited
 //! systems and local fits never enter this search.
-use super::{CLOSE_SCORE, Fit, Result, refine_assignment_with_ties};
+use super::{AssignmentStart::Hypothesis, CLOSE_SCORE, Fit, Result, refine_assignment_with_ties};
 use crate::structure::{Molecule, Prediction};
 
 mod hydroxyl;
@@ -20,7 +20,7 @@ pub(super) fn fit_molecule(
     let ties = molecule.internal_symmetry(&prediction);
     let mut fit = refine_assignment_with_ties(
         &prediction.system,
-        &prediction.system,
+        Hypothesis(&prediction.system),
         &ties,
         ppm,
         measured,
@@ -84,6 +84,7 @@ pub(super) fn fit_molecule(
                 mhz,
                 super::FitModel::Assignment {
                     common_only: false,
+                    allow_partial: false,
                     ties: &ties,
                     excess_peak_ppm: Some(ppm[k]),
                 },
@@ -179,7 +180,7 @@ pub(super) fn fit_molecule(
         }
         let mut trial = refine_assignment_with_ties(
             &reduced.system,
-            if cold { &reduced.system } else { &start },
+            Hypothesis(if cold { &reduced.system } else { &start }),
             &molecule.internal_symmetry(&reduced),
             ppm,
             measured,
@@ -232,7 +233,7 @@ pub(super) fn fit_molecule(
         extended.system.couplings.extend_from_slice(&extra);
         let attempt = refine_assignment_with_ties(
             &extended.system,
-            &start,
+            Hypothesis(&start),
             &molecule.internal_symmetry(&extended),
             ppm,
             measured,
@@ -298,38 +299,18 @@ pub(super) fn fit_molecule(
     // Equal-prior, uncoupled singlets can be exchanged without changing
     // any predicted sample or prior cost, even for a single optimum.
     let mut ambiguous = Vec::new();
-    for (i, site) in prediction.system.spins.iter().enumerate() {
-        if prediction
-            .system
-            .couplings
-            .iter()
-            .any(|j| j.a == i || j.b == i)
-        {
-            continue;
-        }
-        if prediction
-            .system
-            .spins
-            .iter()
-            .enumerate()
-            .any(|(k, other)| {
-                i != k
-                    && site.ppm == other.ppm
-                    && site.sigma_ppm == other.sigma_ppm
-                    && site.nuclei() == other.nuclei()
-                    && (fit.system.spins[i].ppm - fit.system.spins[k].ppm).abs() * mhz
-                        > fit.system.linewidth_hz
-                    && !prediction
-                        .system
-                        .couplings
-                        .iter()
-                        .any(|j| j.a == k || j.b == k)
-            })
-        {
-            ambiguous.push(i + 1);
+    for group in prediction.system.equal_prior_singlets() {
+        for &i in &group {
+            if group.iter().any(|&k| {
+                (fit.system.spins[i].ppm - fit.system.spins[k].ppm).abs() * mhz
+                    > fit.system.linewidth_hz
+            }) {
+                ambiguous.push(i + 1);
+            }
         }
     }
     if !ambiguous.is_empty() {
+        ambiguous.sort_unstable();
         fit.warnings.push(format!(
             "Singlet sites {ambiguous:?} include interchangeable assignments with equal shift priors and integrals. Check the labels with independent evidence."
         ));
