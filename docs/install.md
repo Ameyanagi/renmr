@@ -13,7 +13,9 @@ The browser edition runs on your device. For offline use, extract the ZIP and op
 1. Choose **Explore the example**. For your own 1D ¹H spectrum, check the phase and reference, then paste the structure under **Structure**.
 2. Click **Assign shifts**, click the singlet near **2.280 ppm**, then click **C2** on the drawing. Repeat for the quartet near **4.208 ppm** and **C3**. Click the same signal and atom again to remove a label.
 3. Choose **Use as starts** to let those shifts move or **Fix assigned** to hold them at their measured centers. The padlocks in **Simulation** let you fix or release individual shifts and J values. Existing locks stay in effect until you release them.
-4. Choose **Refine**. Check the other two sites and the red residual. Several lines in this recording remain unexplained. The two fixed sites cannot independently confirm that the structure is correct.
+4. Choose **Refine**. Check the other two sites and the red residual. **Manual → last fit** flags displaced shifts and weak line support. Click a comparison to inspect the signal. Several lines in this recording remain unexplained. The two fixed sites cannot independently confirm that the structure is correct.
+
+**Check the reference first.** If the sample record identifies an internal standard, press **R** and choose **My sample contains DSS** or **My sample contains TMS** when available. Review the selected line before choosing **Set reference**. This clears fits and pending starts. Undo restores the prior analysis. An isolated line near zero cannot establish the identity of a standard.
 
 In this experimental build, saved studies keep your manual assignments. Reapply them after opening the study. Export the analysis report to keep fitted parameters and lock information. Keep your original data and check the result against independent measurements.
 
