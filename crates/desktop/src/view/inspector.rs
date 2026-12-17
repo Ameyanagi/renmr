@@ -404,14 +404,34 @@ impl Workspace {
                         let guided =
                             d.proton_absorption() && d.mixture.is_none() && predicted.is_some();
                         if guided && has_manual {
-                            items = items.push(row![
-                                hint(button(txt("Use as starts", 13., BLUE).font(MED))
+                            let mut choices = row![
+                                hint(
+                                    button(txt("Use as starts", 13., BLUE).font(MED))
                                         .on_press(Msg::UseAssignments { lock: false })
-                                        .style(flat(true)).padding([6, 9]),
-                                    "Copy assigned shifts to Simulation. Existing locks stay fixed."),
-                                hint(ghost("Fix assigned", Msg::UseAssignments { lock: true }),
-                                    "Copy assigned shifts and keep them fixed during refinement."),
-                            ].spacing(6).wrap());
+                                        .style(flat(true))
+                                        .padding([6, 9]),
+                                    "Copy assigned shifts to Simulation. Existing locks stay fixed."
+                                ),
+                                hint(
+                                    ghost("Fix assigned", Msg::UseAssignments { lock: true }),
+                                    "Copy assigned shifts and keep them fixed during refinement."
+                                ),
+                            ]
+                            .spacing(6);
+                            // The ordinary fit can change the spin groups. Offer it
+                            // before a draft exists, never in place of a refinement.
+                            if self.assign_mode
+                                && self.busy.is_none()
+                                && d.analysis.is_none()
+                                && self.simulation.model.is_none()
+                                && self.simulation.edits.is_empty()
+                            {
+                                choices = choices.push(hint(
+                                    ghost("Auto fit first", Msg::Fit),
+                                    "Find spin groups without using the labels. Your labels stay available as starts or locks after review.",
+                                ));
+                            }
+                            items = items.push(choices.wrap());
                         }
                         let mut actions = row![].spacing(5).align_y(Center);
                         if predicted.is_some() {

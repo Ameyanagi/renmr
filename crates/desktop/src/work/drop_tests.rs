@@ -251,6 +251,37 @@ fn guided_split_at_click_separates_the_strong_lines_instead_of_a_weak_edge() {
 }
 
 #[test]
+fn guided_auto_fit_keeps_labels_separate_until_the_user_applies_them() {
+    let mut w = Workspace::default();
+    run(&mut w, Msg::Picked(Ok(vec![ethyl()])));
+    w.set_structure("CCCl".into());
+    run(&mut w, Msg::BeginAssignments);
+    // Deliberately label the quartet as the methyl. The independent search
+    // should still put the methyl on the triplet.
+    run(&mut w, Msg::Plot(plot::Action::Select(3.52)));
+    run(&mut w, Msg::Atom(1));
+    let label = w.docs[0].manual_assignments[0].clone();
+    assert!((label.ppm - 3.52).abs() < 0.005);
+    run(&mut w, Msg::Fit);
+    let result = w.docs[0].analysis.as_ref().unwrap().clone();
+    let methyl = result.prediction.spin_for_atom(1).unwrap();
+    assert!((result.fit.system.spins[methyl].ppm - 1.42).abs() < 0.005);
+    assert_eq!(w.docs[0].manual_assignments[0], label);
+    assert!(!w.assign_mode && w.simulation.model.is_none());
+
+    run(&mut w, Msg::UseAssignments { lock: true });
+    let draft = &w.simulation.model.as_ref().unwrap().start;
+    assert!(draft.spins[methyl].pinned);
+    assert_eq!(draft.spins[methyl].ppm, label.ppm);
+    run(&mut w, Msg::Restore);
+    assert!(w.simulation.model.is_none());
+    assert_eq!(w.docs[0].manual_assignments, [label]);
+    let restored = &w.docs[0].analysis.as_ref().unwrap().fit.system.spins[methyl];
+    assert!(!restored.pinned);
+    assert_eq!(restored.ppm, result.fit.system.spins[methyl].ppm);
+}
+
+#[test]
 fn guided_clicks_seed_then_lock_a_partial_fit_and_allow_another_pass() {
     use crate::SimulationField::{Coupling, Shift};
     for local in [false, true] {
