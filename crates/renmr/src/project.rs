@@ -36,6 +36,8 @@ struct DatasetMeta {
     receiver_gain: Option<f64>,
     #[serde(default)]
     relaxation_delay_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proton_irradiation: Option<crate::ProtonIrradiation>,
     array_step: Option<SavedArrayStep>,
     axes: Vec<Axis>,
     samples: usize,
@@ -144,6 +146,7 @@ pub fn write_archive(manifest_json: &[u8], datasets: &[&Dataset]) -> Result<Vec<
                 scans: ds.scans,
                 receiver_gain: ds.receiver_gain,
                 relaxation_delay_s: ds.relaxation_delay_s,
+                proton_irradiation: ds.proton_irradiation,
                 array_step: ds.array_step.as_ref().map(|s| SavedArrayStep {
                     number: s.number,
                     total: s.total,
@@ -302,6 +305,7 @@ pub fn read_datasets(bytes: &[u8], count: usize) -> Result<Vec<Dataset>> {
             scans: meta.scans,
             receiver_gain: meta.receiver_gain,
             relaxation_delay_s: meta.relaxation_delay_s,
+            proton_irradiation: meta.proton_irradiation,
             array_step,
             axes: meta.axes,
             data,
@@ -369,6 +373,7 @@ mod tests {
             scans: Some(16),
             receiver_gain: Some(46.0),
             relaxation_delay_s: Some(5.0),
+            proton_irradiation: Some(crate::ProtonIrradiation::OffsetHz(-212.5)),
             array_step: Some(ArrayStep {
                 number: 1,
                 total: 4,
@@ -411,6 +416,7 @@ mod tests {
         let got = &got_sets[0];
         assert_eq!(got.vendor, ds.vendor);
         assert_eq!(got.scans, ds.scans);
+        assert_eq!(got.proton_irradiation, ds.proton_irradiation);
         assert_eq!(got.data, ds.data);
         assert_eq!(got.array_step.as_ref().unwrap().unit, "s");
         assert_eq!(got.axes[0].points, 4);
@@ -448,6 +454,7 @@ mod tests {
                 scans: ds.scans,
                 receiver_gain: ds.receiver_gain,
                 relaxation_delay_s: ds.relaxation_delay_s,
+                proton_irradiation: None,
                 array_step: None,
                 axes: ds.axes.clone(),
                 samples: ds.data.len(),

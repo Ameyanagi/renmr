@@ -197,7 +197,12 @@ fn check<'a>(name: &str, active: bool, action: Msg, c: Color) -> El<'a> {
     .into()
 }
 fn status_text<'a>(s: &str) -> El<'a> {
-    let c = if s.starts_with("Assigning ") || s.starts_with("Assigned ") || s.starts_with("Copied ")
+    let c = if s.starts_with("Assigning ")
+        || s.starts_with("Assigned ")
+        || s.starts_with("Copied ")
+        || s.starts_with("Value fixed ")
+        || s.starts_with("Value free ")
+        || s.starts_with("Click a signal,")
     {
         TEAL
     } else if !s.contains("failed")
@@ -430,8 +435,14 @@ impl Workspace {
                 .result
                 .as_ref()
                 .filter(|_| self.sheet == Sheet::Couplings);
+            let isolated = d
+                .isolated
+                .as_deref()
+                .filter(|_| self.sheet == Sheet::Simulation);
             let traces = if self.sheet == Sheet::Couplings {
                 coupled.and_then(|x| x.traces(d))
+            } else if let Some(r) = isolated {
+                Some((&r.simulated, &r.residual))
             } else {
                 mixture
                     .map(|m| (&m.fit.simulated, &m.fit.residual))
@@ -439,6 +450,12 @@ impl Workspace {
                         d.analysis
                             .as_ref()
                             .map(|a| (&a.fit.simulated, &a.fit.residual))
+                    })
+                    .or_else(|| {
+                        d.provisional
+                            .as_ref()
+                            .filter(|p| !p.groups.is_empty())
+                            .map(|p| (&p.simulated, &p.residual))
                     })
             };
             // Reserve the legend while phasing so the first preview does not
@@ -477,8 +494,12 @@ impl Workspace {
                         .push(check(
                             if coupled.is_some() {
                                 "Window fit"
+                            } else if isolated.is_some() {
+                                "Fit + unassigned lines"
                             } else if mixture.is_some() {
                                 "Mixture fit"
+                            } else if d.provisional.is_some() {
+                                "Provisional fit"
                             } else {
                                 "Fitted trace"
                             },
@@ -1303,17 +1324,21 @@ impl Workspace {
             self.tab == Tab::Process && !self.closed,
         ));
         if w > 460. {
-            let tms = d.spectrum.assumed_tms_ppm.is_some();
+            let standard = d.spectrum.assumed_proton_standard();
             let proposal = d.marker.as_ref().filter(|_| d.settings.shift_ppm == 0.);
             let solvent = d.settings.shift_ppm == 0. && d.carbon_solvent().is_some();
-            let auto = tms || proposal.is_some() || solvent;
+            let auto = standard.is_some() || proposal.is_some() || solvent;
             r = r.push(sep()).push(hint(
                 button(
                     row![
                         icon(Icon::Target, if auto { WARN } else { MUTED }, 15.),
                         txt(
-                            if tms {
-                                "Assumed TMS"
+                            if let Some(name) = standard {
+                                if name == "DSS" {
+                                    "Assumed DSS"
+                                } else {
+                                    "Assumed TMS"
+                                }
                             } else if let Some(m) = proposal {
                                 match m.standard.as_ref() {
                                     "DSS candidate" => "Check DSS",

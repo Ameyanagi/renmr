@@ -36,8 +36,12 @@ impl Fit {
             ppm,
             measured,
             mhz,
-            super::FitModel::Assignment { common_only: true },
-            cancelled,
+            super::FitModel::Assignment {
+                common_only: true,
+                ties: &self.ties,
+                excess_peak_ppm: self.excess_peak_ppm,
+            },
+            &cancelled,
         )
     }
 
@@ -108,7 +112,7 @@ impl Trace<'_> {
         }
     }
 
-    fn energy(&self, scale: f64) -> [f64; 2] {
+    pub(super) fn energy(&self, scale: f64) -> [f64; 2] {
         let mut e = [0.; 2];
         for (i, (&x, &y)) in self.samples().enumerate() {
             e[i % 2] += (x * scale - y).powi(2);
@@ -186,7 +190,7 @@ impl Trace<'_> {
     /// pure Lorentzian fit. When called with an existing nonzero η (after
     /// resolving distinct group widths), allows η to return to 0 if pure
     /// Lorentzian lines now fit as well.
-    pub(super) fn refine_lineshape(
+    fn refine_lineshape(
         &mut self,
         system: &mut System,
         cancelled: &impl Fn() -> bool,
@@ -354,6 +358,8 @@ impl Trace<'_> {
     pub(super) fn test_widths(
         &mut self,
         system: &mut System,
+        variable: bool,
+        observations: Option<Vec<f64>>,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Option<GroupWidths>> {
         let seed = std::mem::take(&mut self.width_factors);
@@ -362,6 +368,19 @@ impl Trace<'_> {
             self.polish(&mut common, cancelled)?;
         }
         self.refine_lineshape(&mut common, cancelled)?;
+        // A remote, unmodeled peak can swamp the lineshape evidence. Only
+        // restore it once the common width and Gaussian fraction have been
+        // chosen. GroupWidths.shared_error and all fit diagnostics use every
+        // sample, including the remote peak.
+        if let Some(data) = observations {
+            self.data = data;
+            self.unweighted_blank = self.data.iter().copied().map(super::loss).sum();
+            self.blank = self.unweighted_blank;
+        }
+        if !variable {
+            *system = common;
+            return Ok(None);
+        }
         let common_gaussian = self.gaussian_fraction;
         let mut trial = system.clone();
         let widths = self.group_widths(&common, &mut trial, seed, cancelled)?;

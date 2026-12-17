@@ -216,9 +216,14 @@ impl Trace<'_> {
         }
         let mut templates = Vec::new();
         for (i, s) in model.spins.iter().enumerate() {
+            if self.ties.shift_rep[i] != i {
+                continue;
+            }
             if cancelled() {
                 return Err("Fit cancelled".into());
             }
+            let members = self.shift_members(i);
+            let group_nuclei: usize = members.iter().map(|&m| model.spins[m].nuclei()).sum();
             let sticks = seed_template(&model, i, self.mhz);
             let distance = |p: f64| (p - s.ppm) / (self.grid.step * stride as f64);
             let range = sticks
@@ -241,10 +246,10 @@ impl Trace<'_> {
                 return Ok(model);
             }
             for value in &mut weight {
-                *value *= s.nuclei() as f64 / sum;
+                *value *= group_nuclei as f64 / sum;
             }
             let peak = weight.iter().copied().fold(0., f64::max);
-            templates.push((i, Profile { weight, radius }, peak));
+            templates.push((i, group_nuclei, Profile { weight, radius }, peak));
         }
         // Place the most constrained and/or intense groups first. Revisit
         // them once after the weaker groups have had their own opportunity.
@@ -253,11 +258,11 @@ impl Trace<'_> {
             let sb = &model.spins[b.0];
             free(sa)
                 .cmp(&free(sb))
-                .then_with(|| (b.2 / sb.sigma_ppm).total_cmp(&(a.2 / sa.sigma_ppm)))
+                .then_with(|| (b.3 / sb.sigma_ppm).total_cmp(&(a.3 / sa.sigma_ppm)))
         });
         let mut assigned = vec![None; model.spins.len()];
         for _ in 0..2 {
-            for (i, profile, _) in &templates {
+            for (i, group_nuclei, profile, _) in &templates {
                 if cancelled() {
                     return Err("Fit cancelled".into());
                 }
@@ -287,19 +292,22 @@ impl Trace<'_> {
                             .at(c as isize, len)
                             .map(|(k, w)| remaining[k].max(0.).min(w))
                             .sum::<f64>();
-                        let score =
-                            overlap / s.nuclei() as f64 - 0.06 * ((c as f64 - prior) / sd).powi(2);
+                        let score = overlap / *group_nuclei as f64
+                            - 0.06 * ((c as f64 - prior) / sd).powi(2);
                         if score > best {
                             center = c as isize;
                             best = score;
                         }
                     }
-                    if best > 0. {
-                        model.spins[*i].ppm = self.grid.start
-                            + (center as f64 * stride as f64 + midpoint) * self.grid.step;
+                    let ppm = if best > 0. {
+                        self.grid.start
+                            + (center as f64 * stride as f64 + midpoint) * self.grid.step
                     } else {
                         center = prior.round() as isize;
-                        model.spins[*i].ppm = s.ppm;
+                        s.ppm
+                    };
+                    for &m in self.shift_members(*i) {
+                        model.spins[m].ppm = ppm;
                     }
                 }
                 assigned[*i] = Some(center);
@@ -445,15 +453,24 @@ impl Trace<'_> {
             return Ok(vec![]);
         };
 
-        // Precompute each site's broadened Gaussian hump (unit area * nuclei).
-        let mut profiles: Vec<Profile> = Vec::with_capacity(n_sites);
-        for (i, s) in self.prior.spins.iter().enumerate() {
+        // Group symmetry-tied shifts so tied sites (e.g. AA'BB' pairs) move
+        // atomically with their combined proton area and prior penalty.
+        let group_reps: Vec<usize> = (0..n_sites)
+            .filter(|&i| self.ties.shift_rep[i] == i)
+            .collect();
+        let n_groups = group_reps.len();
+
+        // Precompute each shift group's broadened Gaussian hump (unit area * nuclei).
+        let mut profiles: Vec<Profile> = Vec::with_capacity(n_groups);
+        for &rep in &group_reps {
+            let members = self.shift_members(rep);
+            let group_nuclei: usize = members.iter().map(|&m| self.prior.spins[m].nuclei()).sum();
             let span_hz: f64 = self
                 .prior
                 .couplings
                 .iter()
-                .filter(|j| j.a == i || j.b == i)
-                .map(|j| j.hz.abs() * self.prior.spins[j.a + j.b - i].count as f64)
+                .filter(|j| j.a == rep || j.b == rep)
+                .map(|j| j.hz.abs() * self.prior.spins[j.a + j.b - rep].count as f64)
                 .sum();
             let site_sigma = (sigma_hz.hypot(0.25 * span_hz)).min(10.0) / bin;
             let radius = (3.0 * site_sigma).ceil().max(1.0) as isize;
@@ -461,27 +478,26 @@ impl Trace<'_> {
                 .map(|d| kernel(d as f64, site_sigma))
                 .collect();
             let sum: f64 = weight.iter().sum();
-            let mult = s.nuclei() as f64 / sum.max(1e-12);
+            let mult = group_nuclei as f64 / sum.max(1e-12);
             for w in &mut weight {
                 *w *= mult;
             }
             profiles.push(Profile { weight, radius });
         }
 
-        let prior_bins: Vec<Option<usize>> = self
-            .prior
-            .spins
+        let prior_bins: Vec<Option<usize>> = group_reps
             .iter()
-            .map(|s| {
-                let p = at(s.ppm).round();
+            .map(|&rep| {
+                let p = at(self.prior.spins[rep].ppm).round();
                 (p >= 0. && p < len as f64).then_some(p as usize)
             })
             .collect();
         let cand_stride = (2.0 / bin).round().max(1.) as usize;
-        let mut candidates: Vec<Vec<usize>> = Vec::with_capacity(n_sites);
-        for (i, s) in self.prior.spins.iter().enumerate() {
+        let mut candidates: Vec<Vec<usize>> = Vec::with_capacity(n_groups);
+        for (g, &rep) in group_reps.iter().enumerate() {
+            let s = &self.prior.spins[rep];
             if !free(s) {
-                candidates.push(prior_bins[i].into_iter().collect());
+                candidates.push(prior_bins[g].into_iter().collect());
                 continue;
             }
             let p = at(s.ppm);
@@ -492,7 +508,7 @@ impl Trace<'_> {
                 .step_by(cand_stride)
                 .filter(|&c| target[c] >= 0.004 && (has_upfield_site || bin_ppm(c).abs() >= 0.08))
                 .collect();
-            if let Some(pb) = prior_bins[i]
+            if let Some(pb) = prior_bins[g]
                 && (list.is_empty() || (pb >= lo && pb < hi && !list.contains(&pb)))
             {
                 list.push(pb);
@@ -500,16 +516,18 @@ impl Trace<'_> {
             candidates.push(list);
         }
 
-        let shift_penalty = |i: usize, c: usize| -> f64 {
-            let s = &self.prior.spins[i];
+        let shift_penalty = |g: usize, c: usize| -> f64 {
+            let rep = group_reps[g];
+            let s = &self.prior.spins[rep];
             if !free(s) {
                 return 0.0;
             }
+            let mult = self.shift_members(rep).len() as f64;
             let d = bin_ppm(c) - s.ppm;
-            0.025 / n_sites as f64 * (d / s.sigma_ppm).powi(2)
+            mult * 0.025 / n_sites as f64 * (d / s.sigma_ppm).powi(2)
         };
-        let inside_prior = |i: usize, c: usize| -> bool {
-            let s = &self.prior.spins[i];
+        let inside_prior = |g: usize, c: usize| -> bool {
+            let s = &self.prior.spins[group_reps[g]];
             free(s) && (bin_ppm(c) - s.ppm).abs() <= 3.5 * s.sigma_ppm
         };
 
@@ -546,23 +564,23 @@ impl Trace<'_> {
                 .map(|k| loss(b_scale[k] * (target[k] - scale * model[k])))
                 .sum::<f64>()
                 / blank;
-            let pen: f64 = (0..n_sites)
-                .filter_map(|i| pos[i].map(|c| shift_penalty(i, c)))
+            let pen: f64 = (0..n_groups)
+                .filter_map(|g| pos[g].map(|c| shift_penalty(g, c)))
                 .sum();
             err + pen
         };
 
-        let add_profile = |model: &mut [f64], i: usize, c: usize, sign: f64| {
-            for (k, w) in profiles[i].at(c as isize, len) {
+        let add_profile = |model: &mut [f64], g: usize, c: usize, sign: f64| {
+            for (k, w) in profiles[g].at(c as isize, len) {
                 model[k] += sign * w;
             }
         };
 
         let settle_broad = |pos: &mut [Option<usize>], order: &[usize]| -> (f64, Vec<f64>, f64) {
             let mut model = vec![0.0_f64; len];
-            for (i, &slot) in pos.iter().enumerate() {
+            for (g, &slot) in pos.iter().enumerate() {
                 if let Some(c) = slot {
-                    add_profile(&mut model, i, c, 1.0);
+                    add_profile(&mut model, g, c, 1.0);
                 }
             }
             let mut scale = band_scale;
@@ -571,34 +589,34 @@ impl Trace<'_> {
                     scale = project_scale(&model);
                 }
                 let mut moved = false;
-                // 1. Exact incremental global 1D scan for every free site.
-                for &i in order {
-                    if !free(&self.prior.spins[i]) || candidates[i].is_empty() {
+                // 1. Exact incremental global 1D scan for every free group.
+                for &g in order {
+                    if !free(&self.prior.spins[group_reps[g]]) || candidates[g].is_empty() {
                         continue;
                     }
-                    let old_c = pos[i];
+                    let old_c = pos[g];
                     if let Some(c) = old_c {
-                        add_profile(&mut model, i, c, -1.0);
+                        add_profile(&mut model, g, c, -1.0);
                     }
                     let mut best_c = old_c;
                     let mut best_delta = f64::INFINITY;
-                    for &c in &candidates[i] {
+                    for &c in &candidates[g] {
                         let mut delta = 0.0;
-                        for (k, w) in profiles[i].at(c as isize, len) {
+                        for (k, w) in profiles[g].at(c as isize, len) {
                             let s = b_scale[k];
                             let r0 = target[k] - scale * model[k];
                             let r1 = r0 - scale * w;
                             delta += loss(s * r1) - loss(s * r0);
                         }
-                        let total = delta / blank + shift_penalty(i, c);
+                        let total = delta / blank + shift_penalty(g, c);
                         if total < best_delta {
                             best_delta = total;
                             best_c = Some(c);
                         }
                     }
-                    pos[i] = best_c;
+                    pos[g] = best_c;
                     if let Some(c) = best_c {
-                        add_profile(&mut model, i, c, 1.0);
+                        add_profile(&mut model, g, c, 1.0);
                     }
                     if best_c != old_c {
                         moved = true;
@@ -606,12 +624,12 @@ impl Trace<'_> {
                 }
                 scale = project_scale(&model);
                 // 2. All-pairs 2-opt swaps on the broadened trace.
-                for i in 0..n_sites {
-                    if !free(&self.prior.spins[i]) {
+                for i in 0..n_groups {
+                    if !free(&self.prior.spins[group_reps[i]]) {
                         continue;
                     }
                     for j in 0..i {
-                        if !free(&self.prior.spins[j]) {
+                        if !free(&self.prior.spins[group_reps[j]]) {
                             continue;
                         }
                         let (Some(ci), Some(cj)) = (pos[i], pos[j]) else {
@@ -682,11 +700,23 @@ impl Trace<'_> {
         };
 
         // Orderings: largest/tightest first, and reverse (weakest first).
-        let mut forward: Vec<usize> = (0..n_sites).collect();
+        let mut forward: Vec<usize> = (0..n_groups).collect();
         forward.sort_by(|&a, &b| {
-            let sa = &self.prior.spins[a];
-            let sb = &self.prior.spins[b];
-            (sb.nuclei() as f64 / sb.sigma_ppm).total_cmp(&(sa.nuclei() as f64 / sa.sigma_ppm))
+            let ra = group_reps[a];
+            let rb = group_reps[b];
+            let na: usize = self
+                .shift_members(ra)
+                .iter()
+                .map(|&m| self.prior.spins[m].nuclei())
+                .sum();
+            let nb: usize = self
+                .shift_members(rb)
+                .iter()
+                .map(|&m| self.prior.spins[m].nuclei())
+                .sum();
+            let sa = &self.prior.spins[ra];
+            let sb = &self.prior.spins[rb];
+            (nb as f64 / sb.sigma_ppm).total_cmp(&(na as f64 / sa.sigma_ppm))
         });
         let reverse: Vec<usize> = forward.iter().rev().copied().collect();
 
@@ -712,11 +742,13 @@ impl Trace<'_> {
                 1 => (prior_bins.clone(), &reverse),
                 _ => {
                     // Basin-hopping kick from the best broadened solution so far:
-                    // relocate 1-2 free sites onto highest positive-residual
+                    // relocate 1-2 free groups onto highest positive-residual
                     // candidate bins (weighted by b_scale) and re-converge.
                     let mut kicked = base_pos.clone();
-                    let free_sites: Vec<usize> = (0..n_sites)
-                        .filter(|&i| free(&self.prior.spins[i]) && candidates[i].len() > 1)
+                    let free_sites: Vec<usize> = (0..n_groups)
+                        .filter(|&g| {
+                            free(&self.prior.spins[group_reps[g]]) && candidates[g].len() > 1
+                        })
                         .collect();
                     if free_sites.is_empty() {
                         break;
@@ -767,14 +799,18 @@ impl Trace<'_> {
         let mut out: Vec<System> = Vec::new();
         for (_, pos) in best_results {
             let mut sys = self.prior.clone();
-            for (i, &slot) in pos.iter().enumerate() {
+            for (g, &slot) in pos.iter().enumerate() {
+                let rep = group_reps[g];
                 if let Some(c) = slot
-                    && free(&self.prior.spins[i])
+                    && free(&self.prior.spins[rep])
                 {
-                    sys.spins[i].ppm = bin_ppm(c).clamp(
-                        self.prior.spins[i].ppm - 3.5 * self.prior.spins[i].sigma_ppm,
-                        self.prior.spins[i].ppm + 3.5 * self.prior.spins[i].sigma_ppm,
+                    let ppm = bin_ppm(c).clamp(
+                        self.prior.spins[rep].ppm - 3.5 * self.prior.spins[rep].sigma_ppm,
+                        self.prior.spins[rep].ppm + 3.5 * self.prior.spins[rep].sigma_ppm,
                     );
+                    for &m in self.shift_members(rep) {
+                        sys.spins[m].ppm = ppm;
+                    }
                 }
             }
             let distinct = out.iter().all(|prev| {
@@ -796,7 +832,8 @@ impl Trace<'_> {
     // A single shift step cannot cross the loss barrier when the destination
     // peak is already occupied. Exchange two free, equal-count shifts while
     // keeping their coupling networks, atom identities and prior bounds fixed.
-    // Up to three improving rounds on at most 16 sites each test at most 120 pairs.
+    // Up to five improving rounds on at most 16 sites each test at most 120 pairs
+    // (plus up to two more after coupled-component refinement).
     pub(super) fn exchange(
         &mut self,
         system: &System,
@@ -808,15 +845,38 @@ impl Trace<'_> {
         }
         let mut best = score;
         let mut proposal = None;
-        let mut near_misses: Vec<(f64, usize, usize, System)> = Vec::new();
-        for (i, a) in self.prior.spins.iter().enumerate() {
-            for (j, b) in self.prior.spins[..i].iter().enumerate() {
+        let mut near_misses: Vec<(bool, f64, usize, usize, System)> = Vec::new();
+        let clustered = self.quantum.is_clustered();
+        let support = if !clustered && system.spins.len() <= 16 {
+            let (_, scale) = self.evaluate(system)?;
+            let lines = self.quantum.lines(system, self.mhz)?;
+            self.line_support(&lines, scale, |k| self.data[k]).0
+        } else {
+            vec![1.0; system.spins.len()]
+        };
+        let near_margin = if clustered { 0.008 } else { 0.06 };
+        let near_limit = if clustered { 4 } else { 14 };
+        let n_spins = self.prior.spins.len();
+        for i in 0..n_spins {
+            if self.ties.shift_rep[i] != i {
+                continue;
+            }
+            let a = self.prior.spins[i].clone();
+            let mi = self.shift_members(i).to_vec();
+            for j in 0..i {
+                if self.ties.shift_rep[j] != j {
+                    continue;
+                }
+                let b = &self.prior.spins[j];
+                let mj = self.shift_members(j).to_vec();
                 let x = system.spins[i].ppm;
                 let y = system.spins[j].ppm;
-                if !free(a)
+                if !free(&a)
                     || !free(b)
+                    || mi.len() != mj.len()
                     || a.count != b.count
                     || a.copies != b.copies
+                    || (x - y).abs() * self.mhz < 2.0 * system.linewidth_hz
                     || (y - a.ppm).abs() > 3.5 * a.sigma_ppm
                     || (x - b.ppm).abs() > 3.5 * b.sigma_ppm
                 {
@@ -826,29 +886,57 @@ impl Trace<'_> {
                     return Err("Fit cancelled".into());
                 }
                 let mut trial = system.clone();
-                trial.spins[i].ppm = y;
-                trial.spins[j].ppm = x;
+                for &m in &mi {
+                    trial.spins[m].ppm = y;
+                }
+                for &m in &mj {
+                    trial.spins[m].ppm = x;
+                }
                 let value = self.evaluate(&trial)?.0;
+                // A wide multiplet sitting erroneously on a narrow singlet is
+                // offset from the singlet's apex by ~J/2, so blindly swapping
+                // centers causes a large raw spike until local settling aligns
+                // the singlet on the apex. Always admit swaps touching a
+                // weakly-supported site on small exact systems.
+                let weak_pair = !clustered
+                    && system.spins.len() <= 16
+                    && (support[i] < 0.78 || support[j] < 0.78);
                 if value < best && score - value > 1e-6 {
                     best = value;
                     proposal = Some((trial, value));
-                } else if value < score + 0.008 {
-                    near_misses.push((value, i, j, trial));
+                } else if weak_pair || value < score + near_margin {
+                    near_misses.push((weak_pair, value, i, j, trial));
                 }
             }
         }
-        // A swapped multiplet pair whose sharp lines miss by a few Hz can look
-        // slightly worse before local shift settling. Briefly polish just the
-        // two swapped shifts on the top near-miss pairs.
+        // A swapped multiplet pair whose sharp lines, overlapped neighbors, or
+        // incident couplings miss by a few Hz can look slightly worse before
+        // local settling. Briefly polish the swapped shifts (plus nearby
+        // overlapped shifts and incident couplings on exact systems).
         if !near_misses.is_empty() {
-            near_misses.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for (value, i, j, trial) in near_misses.into_iter().take(4) {
+            near_misses.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
+            for (_, value, i, j, trial) in near_misses.into_iter().take(near_limit) {
                 if cancelled() {
                     return Err("Fit cancelled".into());
                 }
+                let (xi, xj) = (trial.spins[i].ppm, trial.spins[j].ppm);
                 let pair_coords: Vec<usize> = (0..self.coordinates.len())
-                    .filter(|&k| {
-                        matches!(self.coordinates[k].parameter, Parameter::Shift(s) if s == i || s == j)
+                    .filter(|&k| match self.coordinates[k].parameter {
+                        Parameter::Shift(s) => {
+                            s == i
+                                || s == j
+                                || (!clustered
+                                    && ((trial.spins[s].ppm - xi).abs() * self.mhz <= 25.0
+                                        || (trial.spins[s].ppm - xj).abs() * self.mhz <= 25.0))
+                        }
+                        Parameter::Coupling(c_idx) if !clustered => {
+                            let c = &system.couplings[c_idx];
+                            self.ties.shift_rep[c.a] == i
+                                || self.ties.shift_rep[c.b] == i
+                                || self.ties.shift_rep[c.a] == j
+                                || self.ties.shift_rep[c.b] == j
+                        }
+                        _ => false,
                     })
                     .collect();
                 if pair_coords.is_empty() {
@@ -865,17 +953,116 @@ impl Trace<'_> {
         Ok(proposal)
     }
 
+    /// A pair swap can be uphill in both directions when three multiplets
+    /// occupy one another's positions. Try the two cycles together, leaving
+    /// proton counts, locks and coupling edges on their original parents.
+    pub(super) fn exchange_three(
+        &mut self,
+        system: &System,
+        score: f64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Option<(System, f64)>> {
+        let spins = &system.spins;
+        if spins.len() > 6 || system.couplings.is_empty() || self.quantum.is_clustered() {
+            return Ok(None);
+        }
+        let labels = system.component_labels();
+        // A fitted center can lie on a single strong transition. Recenter
+        // from positive signal only when the whole window is isolated.
+        let mut sites = Vec::new();
+        for (i, s) in spins.iter().enumerate() {
+            if !free(&self.prior.spins[i]) || self.shift_members(i).len() != 1 {
+                continue;
+            }
+            // Collect the tails of broad envelopes up to the midpoint with
+            // the nearest neighbor. Skip unresolved or truncated envelopes.
+            let half_hz = spins
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .map(|(_, t)| 0.5 * (s.ppm - t.ppm).abs() * self.mhz)
+                .fold(50.0, f64::min);
+            let radius = half_hz / self.grid.hz;
+            let center = self.grid.index(s.ppm);
+            if half_hz < 20.0 || center < radius || center + radius >= self.data.len() as f64 {
+                continue;
+            }
+            let mut mass = 0.;
+            let mut moment = 0.;
+            for k in (center - radius).ceil() as usize..=(center + radius).floor() as usize {
+                let weight = self.data[k].max(0.);
+                mass += weight;
+                moment += weight * (k as f64 - center);
+            }
+            if mass > 0. {
+                sites.push((i, s.ppm + self.grid.step * moment / mass));
+            }
+        }
+        let mut starts = Vec::new();
+        for (a, &(i, x)) in sites.iter().enumerate() {
+            for (b, &(j, y)) in sites[..a].iter().enumerate() {
+                for &(k, z) in &sites[..b] {
+                    if [j, k].iter().any(|&m| {
+                        labels[m] != labels[i]
+                            || spins[i].count != spins[m].count
+                            || spins[i].copies != spins[m].copies
+                    }) {
+                        continue;
+                    }
+                    for values in [[y, z, x], [z, x, y]] {
+                        if cancelled() {
+                            return Err("Fit cancelled".into());
+                        }
+                        let mut trial = system.clone();
+                        for (m, v) in [i, j, k].into_iter().zip(values) {
+                            trial.spins[m].ppm = v;
+                        }
+                        if [i, j, k].iter().any(|&m| {
+                            let prior = &self.prior.spins[m];
+                            (trial.spins[m].ppm - prior.ppm).abs() > 3.5 * prior.sigma_ppm
+                        }) {
+                            continue;
+                        }
+                        let value = self.evaluate(&trial)?.0;
+                        starts.push((trial, value));
+                    }
+                }
+            }
+        }
+        // A new placement may lose before its incident J values settle.
+        // Bound the extra search independently of the number of cycles.
+        starts.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut best = score;
+        let mut proposal = None;
+        for (trial, value) in starts.into_iter().take(2) {
+            let (mut settled, mut cost) = self.refine(trial, value, cancelled)?;
+            if let Some(polished) = self.polish(&mut settled, cancelled)? {
+                cost = polished;
+            }
+            if cost < best - 1e-5 {
+                best = cost;
+                proposal = Some((settled, cost));
+            }
+        }
+        Ok(proposal)
+    }
+
     // Read one resolved one-proton multiplet with up to four single-proton
     // partners as a first-order pattern: its center and every attribution of
     // its splittings to the site's couplings that stays within their bounds.
     fn read_multiplet(&self, current: &System, s: usize, regions: &[Region]) -> Option<Reading> {
         let prior = &self.prior.spins[s];
+        if self.shift_members(s).len() > 1 {
+            return None;
+        }
         let touches = |j: &&super::Coupling| j.a == s || j.b == s;
         let edges: Vec<_> = self
             .coordinates
             .iter()
             .filter_map(|c| match c.parameter {
-                Parameter::Coupling(k) => touches(&&current.couplings[k]).then_some((*c, k)),
+                Parameter::Coupling(k) if self.coupling_members(k).len() == 1 => {
+                    touches(&&current.couplings[k]).then_some((*c, k))
+                }
                 _ => None,
             })
             .collect();
@@ -923,7 +1110,13 @@ impl Trace<'_> {
                 let option: Vec<_> = edges
                     .iter()
                     .zip(order)
-                    .map(|((c, _), &pick)| guess[pick].copysign(c.center))
+                    .map(|((c, _), &pick)| {
+                        if guess[pick] == 0.0 {
+                            0.0
+                        } else {
+                            guess[pick].copysign(c.center)
+                        }
+                    })
                     .collect();
                 let inside = option
                     .iter()
@@ -1093,7 +1286,7 @@ impl Trace<'_> {
                 let c = trace.coordinates[i];
                 if matches!(c.parameter, Parameter::Coupling(_)) {
                     let value = c.parameter.value(&weak);
-                    c.move_by(&mut weak, -value);
+                    trace.move_coord(c, &mut weak, -value);
                 }
             }
             let mut best = refine(trace, trial, &all, &nuisance)?;
@@ -1260,11 +1453,14 @@ impl Trace<'_> {
         for _ in 0..2 {
             let before = best;
             for (s, prior) in self.prior.spins.iter().enumerate() {
+                if self.shift_members(s).len() > 1 {
+                    continue;
+                }
                 let edges: Vec<_> = self
                     .coordinates
                     .iter()
                     .filter_map(|c| match c.parameter {
-                        Parameter::Coupling(k) => {
+                        Parameter::Coupling(k) if self.coupling_members(k).len() == 1 => {
                             let j = &system.couplings[k];
                             (j.a == s || j.b == s).then(|| (*c, k, j.a + j.b - s))
                         }
@@ -1317,7 +1513,11 @@ impl Trace<'_> {
                             } else {
                                 (n - 1 - i + turn) % n
                             };
-                            let hz = guess[pick].copysign(c.center);
+                            let hz = if guess[pick] == 0.0 {
+                                0.0
+                            } else {
+                                guess[pick].copysign(c.center)
+                            };
                             inside &= (hz - c.center).abs() <= c.radius;
                             trial.couplings[*k].hz = hz;
                         }
@@ -1367,7 +1567,7 @@ impl Trace<'_> {
             .coordinates
             .iter()
             .filter_map(|c| match c.parameter {
-                Parameter::Coupling(k) => Some((*c, k)),
+                Parameter::Coupling(k) if self.coupling_members(k).len() == 1 => Some((*c, k)),
                 _ => None,
             })
             .collect();
@@ -1506,10 +1706,12 @@ impl Trace<'_> {
             let probe_step = 6.0 / self.mhz;
             let mut best_score = current_score;
             let mut best_trial = None;
-            for (i, prior) in self.prior.spins.iter().enumerate() {
-                if !free(prior) {
+            for i in 0..self.prior.spins.len() {
+                let prior = self.prior.spins[i].clone();
+                if !free(&prior) || self.ties.shift_rep[i] != i {
                     continue;
                 }
+                let members = self.shift_members(i).to_vec();
                 let cur_ppm = current.spins[i].ppm;
                 // Rank candidate targets per site by residual mass minus prior penalty
                 // and probe only the top 6 targets (bounds worst-case evaluations).
@@ -1537,7 +1739,9 @@ impl Trace<'_> {
                             return Err("Fit cancelled".into());
                         }
                         let mut trial = current.clone();
-                        trial.spins[i].ppm = target_ppm;
+                        for &m in &members {
+                            trial.spins[m].ppm = target_ppm;
+                        }
                         let value = self.evaluate(&trial)?.0;
                         if value < best_score && current_score - value > 1e-4 {
                             best_score = value;
@@ -1636,19 +1840,29 @@ mod tests {
         let ppm: Vec<f64> = (0..=8_000).map(|i| 0.5 + i as f64 * 5e-4).collect();
         let mhz = 400.0;
         let measured = super::super::simulate(&system, &ppm, mhz).unwrap();
+        let regions = super::super::regions::discover(&ppm, &measured, mhz);
+        let mut trace = test_trace(&system, &ppm, &measured, mhz);
+        trace.coordinates = vec![
+            Coordinate::new(Parameter::Coupling(0), 7.0, 7.0, 0.),
+            // Tight bound on coupling 1 so site 2 has zero valid options.
+            Coordinate::new(Parameter::Coupling(1), 25.0, 1.0, 0.),
+        ];
+        assert!(trace.read_multiplet(&system, 2, &regions).is_none());
+    }
+
+    fn test_trace<'a>(system: &'a System, ppm: &[f64], measured: &[f64], mhz: f64) -> Trace<'a> {
         let max = measured.iter().copied().fold(0.0_f64, f64::max);
         let data: Vec<f64> = measured.iter().map(|&y| y / max).collect();
-        let regions = super::super::regions::discover(&ppm, &measured, mhz);
-        let grid = super::super::Grid::new(&ppm, mhz).unwrap();
+        let grid = super::super::Grid::new(ppm, mhz).unwrap();
         let blank: f64 = data.iter().copied().map(loss).sum();
-        let trace = Trace {
-            prior: &system,
-            quantum: super::super::quantum::Hamiltonian::new(&system, true).unwrap(),
-            coordinates: vec![
-                Coordinate::new(Parameter::Coupling(0), 7.0, 7.0, 0.),
-                // Out-of-bounds tight bound on coupling 1 so site 2 has zero valid options.
-                Coordinate::new(Parameter::Coupling(1), 25.0, 1.0, 0.),
-            ],
+        Trace {
+            prior: system,
+            ties: crate::structure::SymmetryTies::trivial(
+                system.spins.len(),
+                system.couplings.len(),
+            ),
+            quantum: super::super::quantum::Hamiltonian::new(system, true).unwrap(),
+            coordinates: vec![],
             mhz,
             grid,
             windows: std::iter::once(0..data.len()).collect(),
@@ -1658,10 +1872,80 @@ mod tests {
             unweighted_blank: blank,
             peaks: vec![],
             model: vec![0.0; ppm.len()],
+            karplus_pairs: vec![],
             width_factors: vec![],
             gaussian_fraction: 0.0,
             evaluations: 0,
+        }
+    }
+
+    #[test]
+    fn three_way_exchange_recenters_resolved_envelopes_and_respects_locks() {
+        let mhz = 500.;
+        let mut chain = System {
+            spins: [1.2, 1.5, 1.8]
+                .map(|ppm| super::super::Spin {
+                    ppm,
+                    count: 2,
+                    sigma_ppm: 0.4,
+                    pinned: false,
+                    copies: 1,
+                })
+                .to_vec(),
+            couplings: [5., 9.]
+                .into_iter()
+                .enumerate()
+                .map(|(a, hz)| Coupling {
+                    a,
+                    b: a + 1,
+                    hz,
+                    sigma_hz: 0.,
+                })
+                .collect(),
+            linewidth_hz: 1.2,
         };
-        assert!(trace.read_multiplet(&system, 2, &regions).is_none());
+        let mut ppm: Vec<_> = (0..=2200).map(|i| 0.95 + i as f64 * 0.0005).collect();
+        for order in [[1, 2, 0], [2, 0, 1]] {
+            let y = super::super::simulate(&chain, &ppm, mhz).unwrap();
+            let mut trapped = chain.clone();
+            for (s, i) in trapped.spins.iter_mut().zip(order) {
+                s.ppm = chain.spins[i].ppm + 3. / mhz;
+            }
+            let mut trace = test_trace(&chain, &ppm, &y, mhz);
+            trace.coordinates = chain
+                .spins
+                .iter()
+                .enumerate()
+                .map(|(i, s)| Coordinate::new(Parameter::Shift(i), s.ppm, 3.5 * s.sigma_ppm, 0.))
+                .collect();
+            let cost = trace.evaluate(&trapped).unwrap().0;
+            assert!(trace.exchange_three(&trapped, cost, &|| true).is_err());
+            let (rescued, score) = trace
+                .exchange_three(&trapped, cost, &|| false)
+                .unwrap()
+                .unwrap();
+            assert!(score < 0.01 * cost);
+            for (a, b) in rescued.spins.iter().zip(&chain.spins) {
+                assert!((a.ppm - b.ppm).abs() * mhz < 0.05);
+            }
+            trapped.spins[0].pinned = true;
+            let mut locked = test_trace(&trapped, &ppm, &y, mhz);
+            assert!(
+                locked
+                    .exchange_three(&trapped, cost, &|| false)
+                    .unwrap()
+                    .is_none()
+            );
+            ppm.reverse();
+        }
+        chain.spins[0].sigma_ppm = 0.001;
+        let y = super::super::simulate(&chain, &ppm, mhz).unwrap();
+        let mut bounded = test_trace(&chain, &ppm, &y, mhz);
+        assert!(
+            bounded
+                .exchange_three(&chain, 1., &|| false)
+                .unwrap()
+                .is_none()
+        );
     }
 }

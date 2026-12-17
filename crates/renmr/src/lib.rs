@@ -41,6 +41,15 @@ pub enum Mode {
     EchoAntiecho,
     Tppi,
 }
+/// Selective ¹H irradiation explicitly enabled by the acquisition.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ProtonIrradiation {
+    /// The decoupler was active, but no in-band proton offset was identified.
+    UnknownOffset,
+    /// Hz from the transmitter, positive toward higher ppm.
+    OffsetHz(f64),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Dataset {
     pub vendor: String,
@@ -50,6 +59,8 @@ pub struct Dataset {
     pub receiver_gain: Option<f64>,
     /// Relaxation delay D1 in seconds, when reported in acquisition metadata.
     pub relaxation_delay_s: Option<f64>,
+    /// Homodecoupling metadata is independent of any chemical-shift correction.
+    pub proton_irradiation: Option<ProtonIrradiation>,
     /// Numeric parameter varied in an individual VNMR 1D array, when present.
     pub array_step: Option<varian::ArrayStep>,
     pub axes: Vec<Axis>,
@@ -57,11 +68,26 @@ pub struct Dataset {
     pub data: Vec<C>,
     pub processed: bool,
     /// Position of the provisional ¹H reference after any manual offset.
+    /// The historical field name is retained for project and worker compatibility.
+    /// See [Dataset::assumed_proton_standard] for the standard.
     pub assumed_tms_ppm: Option<f64>,
     /// Explicit 1D polarity override. None uses pulse program metadata.
     pub mixed_sign: Option<bool>,
     pub warnings: Vec<String>,
 }
+impl Dataset {
+    /// Name of the provisional standard selected by automatic ¹H processing.
+    pub fn assumed_proton_standard(&self) -> Option<&'static str> {
+        self.assumed_tms_ppm.map(|_| {
+            if reference::solvent_key(&self.solvent) == "d2o" {
+                "DSS"
+            } else {
+                "TMS"
+            }
+        })
+    }
+}
+
 pub mod bruker;
 pub mod case;
 pub mod extra;

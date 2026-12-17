@@ -1874,6 +1874,7 @@ fn build_1d(
             } else {
                 match crate::work::origin(data, *ppm) {
                     "Assumed TMS" => ("TMS?".into(), Rgb::MUTED),
+                    "Assumed DSS" => ("DSS?".into(), Rgb::MUTED),
                     "Possible CHCl₃" => ("CHCl₃?".into(), Rgb::MUTED),
                     _ => (String::new(), Rgb::INK),
                 }

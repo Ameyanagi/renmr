@@ -265,7 +265,23 @@ pub fn read_all(fid: &[u8], procpar: &str) -> Result<Vec<Dataset>> {
             } else {
                 0.0
             };
-            (width_hz * 0.5 - p.number(rfl)? + offset) / frequency_mhz
+            let center = (width_hz * 0.5 - p.number(rfl)? + offset) / frequency_mhz;
+            // reffrq may itself be stale. Keep the user-set reference, but
+            // surface a large disagreement before interpreting proton shifts.
+            if !indirect
+                && nucleus == "1H"
+                && let Ok(reference_mhz) = p.number(reference)
+                && reference_mhz > 0.
+            {
+                let other = (frequency_mhz / reference_mhz - 1.) * 1e6;
+                if (center - other).abs() > 0.2 {
+                    dataset.warnings.push(format!(
+                        "VNMR ¹H reference conflict. Kept the rfl/rfp center at {center:.4} ppm. \
+                         reffrq implies {other:.4} ppm. Check a known peak before assigning shifts."
+                    ));
+                }
+            }
+            center
         } else if p.0.contains_key(reference) && p.number(reference)? > 0.0 {
             (frequency_mhz / p.number(reference)? - 1.0) * 1e6
         } else {
@@ -274,7 +290,26 @@ pub fn read_all(fid: &[u8], procpar: &str) -> Result<Vec<Dataset>> {
             ));
             0.0
         };
-        if indirect {
+        // Gradient selection in the single-phase VNMR gCOSY acquisition
+        // encodes F1 with the opposite frequency direction to F2. Do not
+        // apply this to generic QF, States pairs or other COSY sequences.
+        let conjugate = indirect
+            && dataset.experiment.eq_ignore_ascii_case("gCOSY")
+            && phases == ["1"]
+            && p.text("refsource1") == "sfrq"
+            && nucleus == "1H";
+        if conjugate {
+            let center = dataset.axes[0].center_ppm;
+            if (center_ppm - center).abs() * frequency_mhz > width_hz / ni as f64 {
+                dataset.warnings.push(format!(
+                    "VNMR gCOSY reference mismatch. F2 is centered at {center:.4} ppm and F1 at {center_ppm:.4} ppm. Kept both saved axes. Check the diagonal before using cross-peaks."
+                ));
+            } else {
+                dataset.warnings.push(
+                    "VNMR gCOSY phase 1. Reversed the F1 direction for gradient selection. Check the diagonal before using cross-peaks.".into(),
+                );
+            }
+        } else if indirect {
             dataset.warnings.push(
                 "Verify VNMR indirect referencing and phase cycling against the pulse sequence."
                     .into(),
@@ -292,6 +327,7 @@ pub fn read_all(fid: &[u8], procpar: &str) -> Result<Vec<Dataset>> {
             center_ppm,
             mode: if indirect { mode } else { Mode::Direct },
             points: if indirect { ni } else { np / 2 },
+            conjugate,
             ..Axis::default()
         });
     }
@@ -335,6 +371,33 @@ pub fn read_all(fid: &[u8], procpar: &str) -> Result<Vec<Dataset>> {
             &mut dataset
         };
         if ni <= 1 {
+            if row.axes[0].nucleus == "1H" && p.text("homo").eq_ignore_ascii_case("y") {
+                use crate::ProtonIrradiation::{OffsetHz, UnknownOffset};
+                // Older instruments use the decoupler offset. An array can
+                // deliberately irradiate a different frequency on every step.
+                let frequency = if p.0.contains_key("hdof") {
+                    p.number("hdof").ok()
+                } else if crate::canonical_nucleus(p.text("dn")) == "1H" {
+                    row.array_step
+                        .as_ref()
+                        .filter(|step| step.parameter == "dof")
+                        .map(|step| step.value)
+                        .or_else(|| p.number("dof").ok())
+                } else {
+                    None
+                };
+                let offset = frequency
+                    .zip(p.number("tof").ok())
+                    .map(|(irradiation, transmitter)| irradiation - transmitter)
+                    .filter(|hz| hz.abs() < 0.5 * row.axes[0].width_hz);
+                row.proton_irradiation = Some(offset.map_or(UnknownOffset, OffsetHz));
+                let band = offset.map_or_else(String::new, |hz| {
+                    format!(" at {hz:+.2} Hz from the carrier")
+                });
+                row.warnings.push(format!(
+                    "VNMR proton homodecoupling enabled{band}. Irradiation can change line shapes and suppress splittings. Compare with an ordinary spectrum before assigning J."
+                ));
+            }
             let scans = i32::from_be_bytes(block[8..12].try_into().unwrap());
             row.scans = (scans > 0).then_some(scans as u32);
             row.receiver_gain = p.number("gain").ok().filter(|g| g.is_finite() && *g >= 0.);
@@ -426,6 +489,113 @@ rfl 1 1 1e6 0 0 4 1 0 1 64
         fid[35] = flags;
         fid.extend_from_slice(bytes);
         fid
+    }
+
+    #[test]
+    fn proton_metadata_warnings_preserve_the_saved_axis() {
+        let fid = single_block(0x45, &[0; 16]);
+        let params = format!(
+            "{PARAMS}\nreffrq 1 1 1e6 0 0 4 1 0 1 64\n1 499.99775\n0\nhomo 2 2 4 0 0 2 1 8 1 64\n1 \"n\"\n0"
+        );
+        let normal = read(&fid, &params).unwrap();
+        assert_eq!(normal.axes[0].center_ppm, 4.5);
+        assert!(normal.warnings.is_empty());
+        let edited = params
+            .replace("1 250\n", "1 -17000\n")
+            .replace("\"n\"", "\"y\"");
+        let flagged = read(&fid, &edited).unwrap();
+        assert_eq!(flagged.axes[0].center_ppm, 39.);
+        assert!(
+            flagged
+                .warnings
+                .iter()
+                .any(|w| w.contains("reference conflict"))
+        );
+        assert!(
+            flagged
+                .warnings
+                .iter()
+                .any(|w| w.contains("homodecoupling"))
+        );
+        let fallback = read(&fid, &params.replace("499.99775", "0")).unwrap();
+        assert!(fallback.warnings.is_empty());
+    }
+
+    #[test]
+    fn proton_irradiation_requires_an_identified_in_band_channel() {
+        let fid = single_block(0x45, &[0; 16]);
+        let params = format!(
+            "{PARAMS}\nhomo 2 2 4 0 0 2 1 8 1 64\n1 \"y\"\n0\ntof 1 1 1e6 0 0 2 1 0 1 64\n1 -200\n0\ndof 1 1 1e6 0 0 2 1 0 1 64\n1 -825\n0\ndn 2 2 4 0 0 2 1 8 1 64\n1 \"1H\"\n0"
+        );
+        use crate::ProtonIrradiation::{OffsetHz, UnknownOffset};
+        let offset = |p: &str| read(&fid, p).unwrap().proton_irradiation;
+        assert_eq!(offset(&params), Some(OffsetHz(-625.)));
+        assert_eq!(
+            offset(&params.replace("\"1H\"", "\"13C\"")),
+            Some(UnknownOffset)
+        );
+        assert_eq!(offset(&params.replace("\"y\"", "\"n\"")), None);
+        let modern = format!("{params}\nhdof 1 1 1e6 0 0 2 1 0 1 64\n1 475\n0");
+        assert_eq!(offset(&modern), Some(OffsetHz(675.)));
+        assert_eq!(
+            offset(&modern.replace("1 475", "1 3000")),
+            Some(UnknownOffset)
+        );
+        assert_eq!(
+            offset(&modern.replace("tof ", "missing ")),
+            Some(UnknownOffset)
+        );
+        let mut series = fid.clone();
+        series[3] = 2;
+        series[37] = 1;
+        series.extend_from_within(32..);
+        series[fid.len() + 5] = 2;
+        let array = params.replace("1 -825\n", "2 -825 475\n");
+        let array = format!(
+            "{array}\narray 2 2 4 0 0 2 1 8 1 64\n1 \"dof\"\n0\narraydim 7 1 32 0 1 2 1 0 1 64\n1 2\n0"
+        );
+        let steps = read_all(&series, &array).unwrap();
+        assert_eq!(steps[0].proton_irradiation, Some(OffsetHz(-625.)));
+        assert_eq!(steps[1].proton_irradiation, Some(OffsetHz(675.)));
+    }
+
+    #[test]
+    fn gradient_cosy_reverses_only_the_single_phase_indirect_axis() {
+        let mut fid = single_block(0x11, &[0; 8]);
+        fid[7] = 2;
+        fid[23] += 8;
+        fid.extend_from_slice(&[0; 8]);
+        let p = format!(
+            "{PARAMS}\nni 7 1 32 0 1 2 1 0 1 64\n1 2\n0\nsw1 1 1 1e6 0 0 2 1 0 1 64\n1 5000\n0\nphase 1 1 4 0 1 2 1 0 1 64\n1 1\n0\nseqfil 2 2 16 0 0 2 1 8 1 64\n1 \"gCOSY\"\n0\nrefsource1 2 2 16 0 0 2 1 8 1 64\n1 \"sfrq\"\n0\nrfl1 1 1 1e6 0 0 4 1 0 1 64\n1 250\n0"
+        );
+        let mut raw = read(&fid, &p).unwrap();
+        assert!(!raw.axes[0].conjugate && raw.axes[1].conjugate);
+        assert!(!read(&fid, &p.replace("gCOSY", "COSY")).unwrap().axes[1].conjugate);
+        assert!(!read(&fid, &p.replace("\n1 1\n0", "\n1 0\n0")).unwrap().axes[1].conjugate);
+        let swapped = p.replace("1 250\n0\nni", "1 4250\n0\nni");
+        let mismatch = read(&fid, &swapped).unwrap();
+        assert!(
+            mismatch
+                .warnings
+                .iter()
+                .any(|s| s.contains("reference mismatch"))
+        );
+        assert_ne!(mismatch.axes[0].center_ppm, mismatch.axes[1].center_ppm);
+
+        // A known diagonal resonance evolves with opposite signs in t2 and t1.
+        let n = 32;
+        raw.axes[0].points = n;
+        raw.axes[1].points = n;
+        raw.data = (0..n * n)
+            .map(|k| {
+                let steps = (k % n) as f64 - (k / n) as f64;
+                C::from_polar(1., std::f64::consts::TAU * steps / 8.)
+            })
+            .collect();
+        let plane = crate::process::process(&raw, &Default::default()).unwrap();
+        let main = crate::process::peaks_2d(&plane, 0.5)[0];
+        assert!((main.x_ppm - main.y_ppm).abs() < 0.01);
+        assert!((main.x_ppm - 3.25).abs() < 0.01);
     }
 
     #[test]

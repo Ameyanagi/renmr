@@ -4,6 +4,8 @@
 use super::{Grid, Line, System, lines};
 use crate::Result;
 
+mod drift;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Evidence {
     /// A positive contribution passed the noise screen. Identity is provisional.
@@ -22,13 +24,31 @@ pub struct Contribution {
     /// A signal multiplier per reference system, not a calibrated concentration.
     /// Withheld for collinear spectra and signals below the detection threshold.
     pub scale: Option<f64>,
+    /// Rigid translation, or mean site displacement after drift refinement.
     /// Fitted parameters are meaningful only for detected components.
     pub shift_ppm: f64,
     pub linewidth_hz: f64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MixtureRefinement {
+    /// Common phase in degrees in the forward model, with dispersion
+    /// positive on the high-ppm side. The measured samples are unchanged.
+    pub phase_deg: f64,
+    /// Whole-trace relative L2 error from the rigid, absorptive model.
+    pub rigid_relative_error: f64,
+    /// Accepted models in library order. Site positions include translation.
+    /// No individual parameters are attributed to an undetected component.
+    pub systems: Vec<Option<System>>,
+    /// True only if the internal shifts and couplings were allowed to move.
+    pub adjusted: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MixtureFit {
+    /// Present only when the optional phase and drift test supports an update.
+    #[serde(default)]
+    pub refinement: Option<MixtureRefinement>,
     /// Ordered like the input library.
     pub components: Vec<Contribution>,
     /// Total fitted signal including the affine background.
@@ -347,7 +367,27 @@ pub fn fit_mixture(
                 .map(|(r, y)| r + p.scale * y)
                 .collect();
             joint(&grid, &mut reduced, &mut remainder);
-            if dot(&remainder, &remainder) - dot(&residual, &residual) < threshold.powi(2) {
+            let gain = dot(&remainder, &remainder) - dot(&residual, &residual);
+            // A weak template can absorb a stronger neighbor's misaligned
+            // shoulders. Where the neighbor dominates, estimate the residual
+            // power above white noise. If that outweighs the gain, require
+            // separate support elsewhere, capped at the predicted intensity.
+            let noise_power = noise_sd * noise_sd;
+            let mut independent = 0.;
+            let mut excess = 0.;
+            for (k, &x) in p.shape.iter().enumerate() {
+                let signal = p.scale * x;
+                if signal <= noise_sd {
+                    continue;
+                }
+                let neighbor = measured[k] - baseline[k] - residual[k] - signal;
+                if neighbor > signal {
+                    excess += residual[k] * residual[k] - noise_power;
+                } else {
+                    independent += signal * (signal + residual[k]).clamp(0., signal);
+                }
+            }
+            if gain < threshold.powi(2) || (independent < threshold.powi(2) && gain < excess) {
                 profiles = reduced;
                 residual = remainder;
             }
@@ -405,6 +445,37 @@ pub fn fit_mixture(
             }
         })
         .collect();
+    Ok(summarize(
+        components, ppm, measured, baseline, residual, noise_sd,
+    ))
+}
+
+/// Compare rigid references with an optional common dispersion phase and
+/// bounded internal shift and J adjustments. Requires independent evidence
+/// from at least two components. Inconclusive comparisons retain the rigid
+/// fit. The original trace, reference systems and declared shift limit stay
+/// unchanged. Inspect [MixtureFit::refinement] before interpreting shifts.
+pub fn fit_mixture_with_drift(
+    library: &[System],
+    ppm: &[f64],
+    measured: &[f64],
+    mhz: f64,
+    max_shift_ppm: f64,
+) -> Result<MixtureFit> {
+    let rigid = fit_mixture(library, ppm, measured, mhz, max_shift_ppm)?;
+    drift::refine(library, ppm, measured, mhz, max_shift_ppm, rigid)
+}
+
+fn summarize(
+    components: Vec<Contribution>,
+    ppm: &[f64],
+    measured: &[f64],
+    baseline: Vec<f64>,
+    residual: Vec<f64>,
+    noise_sd: f64,
+) -> MixtureFit {
+    let n = measured.len();
+    let peak = measured.iter().map(|x| x.abs()).fold(0., f64::max);
     let simulated: Vec<_> = measured.iter().zip(&residual).map(|(a, b)| a - b).collect();
     let power = dot(measured, measured);
     let relative_error = if power == 0. {
@@ -434,7 +505,8 @@ pub fn fit_mixture(
     if dot(&residual, &residual) > 1.5 * n as f64 * noise_sd.powi(2) + 0.01 * power {
         warnings.push("Residual exceeds estimated noise. Check phase, line shapes, couplings and unlisted compounds.".into());
     }
-    Ok(MixtureFit {
+    MixtureFit {
+        refinement: None,
         warnings,
         components,
         simulated,
@@ -443,7 +515,7 @@ pub fn fit_mixture(
         noise_sd,
         unexplained_ppm,
         relative_error,
-    })
+    }
 }
 
 // Resolve interference between overlapping profiles by updating all their
@@ -550,33 +622,65 @@ fn joint(grid: &Grid, profiles: &mut [Profile], residual: &mut Vec<f64>) {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LibraryFit {
     pub names: Vec<String>,
-    /// Untranslated library systems, including the fixed, signed couplings.
+    /// Untranslated library systems, including the original signed couplings.
     pub systems: Vec<System>,
     /// Labels within each reference. Defaults to one-based site numbers.
     pub site_labels: Vec<Vec<String>>,
     /// Up to five separated residual extrema (ppm, signed % of measured maximum).
     pub differences: Vec<(f64, f64)>,
     pub max_shift_ppm: f64,
+    /// Requested setting even if the rigid model was retained.
+    #[serde(default)]
+    pub refine_profiles: bool,
     pub fit: MixtureFit,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Reference {
+    name: String,
+    labels: Option<Vec<String>>,
+    sites: Vec<(f64, usize)>,
+    #[serde(rename = "J")]
+    couplings: Vec<(usize, usize, f64)>,
+    width: f64,
+}
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Library {
+    library: Vec<Reference>,
+    max_shift_ppm: f64,
+    #[serde(default)]
+    refine_profiles: bool,
+}
+
+impl LibraryFit {
+    /// Reuse this recording's original references and labels, even after
+    /// another recording was fitted with a different library.
+    pub fn reference_json(&self, refine_profiles: bool) -> Result<Vec<u8>> {
+        let library = self
+            .systems
+            .iter()
+            .zip(&self.names)
+            .zip(&self.site_labels)
+            .map(|((s, name), labels)| Reference {
+                name: name.clone(),
+                labels: Some(labels.clone()),
+                sites: s.spins.iter().map(|v| (v.ppm, v.count)).collect(),
+                couplings: s.couplings.iter().map(|j| (j.a, j.b, j.hz)).collect(),
+                width: s.linewidth_hz,
+            })
+            .collect();
+        serde_json::to_vec(&Library {
+            library,
+            max_shift_ppm: self.max_shift_ppm,
+            refine_profiles,
+        })
+        .map_err(|e| format!("Could not prepare reference library. {e}"))
+    }
 }
 
 /// Read the spin library format described in docs/validation.md and fit all
 /// references to the same processed proton trace. No answer key is accepted.
 pub fn fit_library(input: impl std::io::Read, spectrum: &crate::Dataset) -> Result<LibraryFit> {
-    #[derive(serde::Deserialize)]
-    struct Reference {
-        name: String,
-        labels: Option<Vec<String>>,
-        sites: Vec<(f64, usize)>,
-        #[serde(rename = "J")]
-        couplings: Vec<(usize, usize, f64)>,
-        width: f64,
-    }
-    #[derive(serde::Deserialize)]
-    struct Library {
-        library: Vec<Reference>,
-        max_shift_ppm: f64,
-    }
     if !spectrum.processed || spectrum.axes.len() != 1 || spectrum.axes[0].nucleus != "1H" {
         return Err("Mixture fitting requires a processed 1D proton trace".into());
     }
@@ -613,7 +717,7 @@ pub fn fit_library(input: impl std::io::Read, spectrum: &crate::Dataset) -> Resu
                 .map(|(ppm, count)| super::Spin {
                     ppm,
                     count,
-                    sigma_ppm: 0.,
+                    sigma_ppm: if data.refine_profiles { 0.05 } else { 0. },
                     pinned: false,
                     copies: 1,
                 })
@@ -625,7 +729,7 @@ pub fn fit_library(input: impl std::io::Read, spectrum: &crate::Dataset) -> Resu
                     a,
                     b,
                     hz,
-                    sigma_hz: 0.,
+                    sigma_hz: if data.refine_profiles { 1. } else { 0. },
                 })
                 .collect(),
             linewidth_hz: r.width,
@@ -633,7 +737,12 @@ pub fn fit_library(input: impl std::io::Read, spectrum: &crate::Dataset) -> Resu
     }
     let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
     let y: Vec<_> = spectrum.data.iter().map(|v| v.re).collect();
-    let fit = fit_mixture(&systems, &ppm, &y, axis.frequency_mhz, data.max_shift_ppm)?;
+    let run = if data.refine_profiles {
+        fit_mixture_with_drift
+    } else {
+        fit_mixture
+    };
+    let fit = run(&systems, &ppm, &y, axis.frequency_mhz, data.max_shift_ppm)?;
     // Triage both signs. A negative deviation is as useful as a positive
     // one when checking a misaligned line or excess simulated intensity.
     let height = y.iter().map(|v| v.abs()).fold(0., f64::max);
@@ -664,6 +773,7 @@ pub fn fit_library(input: impl std::io::Read, spectrum: &crate::Dataset) -> Resu
         site_labels,
         differences,
         max_shift_ppm: data.max_shift_ppm,
+        refine_profiles: data.refine_profiles,
         fit,
     })
 }

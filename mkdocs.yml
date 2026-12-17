@@ -63,6 +63,7 @@ nav:
       - Phosphorus, fluorine and hydrides: heteronuclear.md
       - ReShiki integration: reshiki.md
   - Reference and methods:
+      - Fit quality and recovery tests: fit-validation.md
       - Mixtures and validation: validation.md
       - Spin Hamiltonian: spin.md
       - Linewidth study: linewidth-study.md

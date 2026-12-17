@@ -3119,6 +3119,7 @@ version = "0.1.0"
 dependencies = [
  "clipboard-rs",
  "iced",
+ "iced_runtime",
  "js-sys",
  "png 0.18.1",
  "renmr",

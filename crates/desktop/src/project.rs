@@ -246,6 +246,7 @@ pub(crate) fn prepare_save(w: &Workspace) -> Result<PendingSave> {
         || w.docs.iter().any(|d| {
             d.analysis.is_some()
                 || d.mixture.is_some()
+                || d.provisional.is_some()
                 || d.coupled.result.is_some()
                 || !d.parked.edits.is_empty()
                 || d.parked.model.is_some()

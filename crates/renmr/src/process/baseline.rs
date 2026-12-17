@@ -5,7 +5,7 @@ use baselines::{
     whittaker::{ArPlsParams, AslsParams, WhittakerParams, arpls, asls},
 };
 
-fn median(values: &mut [f64]) -> f64 {
+pub(super) fn median(values: &mut [f64]) -> f64 {
     let mid = values.len() / 2;
     let even = values.len().is_multiple_of(2);
     let (lower, &mut upper, _) = values.select_nth_unstable_by(mid, f64::total_cmp);
@@ -69,11 +69,33 @@ pub(super) fn spectrum(data: &mut [C], anchors: usize, method: BaselineMethod) -
     }
     let n = data.len();
     let mut model = vec![0.; n];
-    let mut grid = Grid::Narrow;
+    let mut unresolved = vec![];
     // Assess the displayed profile itself. A truncated line with sizeable
     // ringing should not qualify merely because its FID duration is known.
     let mut covered: Vec<(f64, f64)> = vec![];
-    for line in super::phase::lines(data, None) {
+    let mut lines = super::phase::lines(data, None);
+    let native_count = lines.len();
+    let has_narrow = lines.iter().any(|l| l.width < 0.0007 && l.weight >= 6.);
+    // Noise can hide weak broad lines in the curvature search. On long
+    // traces retry with block averages, keeping at least ~3 samples per
+    // half width. Map block centers back to the original bin coordinates.
+    // Both profile checks below still use the unaveraged measurements.
+    let block = n / 4096;
+    if block > 1 {
+        let averaged: Vec<_> = data
+            .chunks_exact(block)
+            .map(|chunk| chunk.iter().sum::<C>() / block as f64)
+            .collect();
+        let span = (averaged.len() * block) as f64 / n as f64;
+        for mut line in super::phase::lines(&averaged, None) {
+            line.width *= span;
+            if line.width >= 0.0007 {
+                line.x = (line.x + 0.5) * span + (block - 1) as f64 / (2. * n as f64) - 0.5;
+                lines.push(line);
+            }
+        }
+    }
+    for (index, line) in lines.into_iter().enumerate() {
         let x = (line.x + 0.5) * n as f64;
         let width = line.width * n as f64;
         let center = x.round() as usize;
@@ -81,7 +103,7 @@ pub(super) fn spectrum(data: &mut [C], anchors: usize, method: BaselineMethod) -
             continue;
         }
         if (0.0007..=0.008).contains(&line.width)
-            && let Some(profiles) = pair(data, center, width)
+            && let Some(profiles) = two_poles(data, center, width)
             && profiles
                 .iter()
                 .all(|&(p, _, _)| covered.iter().all(|&(other, w)| (p - other).abs() >= w))
@@ -97,9 +119,8 @@ pub(super) fn spectrum(data: &mut [C], anchors: usize, method: BaselineMethod) -
         // Require independent complex-line evidence before excluding long
         // stretches of curved background. A very short receiver transient
         // may itself produce a pole much wider than a typical resonance.
-        let previous = grid;
-        if (0.0007..=0.012).contains(&line.width) && line.weight >= 6. {
-            grid = Grid::Broad;
+        if index < native_count && (0.0007..=0.012).contains(&line.width) && line.weight >= 6. {
+            unresolved.push((x, width));
         }
         if line.width > 0.008 || line.weight < 10. || line.angle.sin().abs() > 0.2 {
             continue;
@@ -133,9 +154,6 @@ pub(super) fn spectrum(data: &mut [C], anchors: usize, method: BaselineMethod) -
             norm += t * t;
         }
         if power - slope * slope / norm <= count * (0.02 * height).powi(2) {
-            // This line has already been taken out of the baseline fit.
-            // Reserve the wide exclusion radius for unresolved profiles.
-            grid = previous;
             covered.push((x, width));
             for (i, v) in model.iter_mut().enumerate() {
                 *v += height * shape(i);
@@ -145,6 +163,18 @@ pub(super) fn spectrum(data: &mut [C], anchors: usize, method: BaselineMethod) -
     for (z, v) in data.iter_mut().zip(&model) {
         z.re -= v;
     }
+    // A later candidate from the averaged search may have resolved an
+    // earlier one. Reserve the wide mask for lines still in the trace.
+    unresolved.retain(|&(x, _)| covered.iter().all(|&(other, w)| (x - other).abs() >= w));
+    // Without narrow-line evidence, keep the wider protection throughout.
+    // A broad non-Lorentzian group may lack its own reliable pole.
+    let grid = if unresolved.is_empty() {
+        Grid::Narrow
+    } else if has_narrow {
+        Grid::Mixed(&unresolved)
+    } else {
+        Grid::Broad
+    };
     let result = smooth(data, anchors, method, grid);
     for (z, v) in data.iter_mut().zip(model) {
         z.re += v;
@@ -156,22 +186,22 @@ pub(super) fn baseline(data: &mut [C], anchors: usize, method: BaselineMethod) -
     smooth(data, anchors, method, Grid::Coarse)
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Grid {
+enum Grid<'a> {
     Coarse,
     Narrow,
     Broad,
+    Mixed(&'a [(f64, f64)]),
 }
 
 /// Estimate drift on the real channel. The anchor spacing sets the length
 /// scale of the smoothness penalty, independent of acquisition resolution.
-fn smooth(data: &mut [C], anchors: usize, method: BaselineMethod, grid: Grid) -> Result<()> {
+fn smooth(data: &mut [C], anchors: usize, method: BaselineMethod, grid: Grid<'_>) -> Result<()> {
     let n = data.len();
     if n == 0 {
         return Ok(());
     }
     let anchors = anchors.min(n / 32).max(1);
-    let detailed = grid != Grid::Coarse;
+    let detailed = !matches!(grid, Grid::Coarse);
     // Asymmetric methods need samples between peaks. A finer median grid
     // preserves these valleys while bounding the size of the iterative fit.
     let count = if detailed {
@@ -221,7 +251,7 @@ fn smooth(data: &mut [C], anchors: usize, method: BaselineMethod, grid: Grid) ->
             // medians sits on a crowded multiplet. Then use symmetric residuals
             // to reject broad resonances of either polarity.
             let mut floor = levels.iter().map(|x| x.abs()).fold(0., f64::max) * f64::EPSILON;
-            if grid == Grid::Narrow {
+            if matches!(grid, Grid::Narrow) {
                 // In a quiet acquisition, curvature in the drift itself can
                 // dominate the within-window variation. Allow 0.2% of the
                 // remaining background scale, ignoring isolated high windows.
@@ -239,7 +269,16 @@ fn smooth(data: &mut [C], anchors: usize, method: BaselineMethod, grid: Grid) ->
             // Soften that window's weight, protecting the wings of broad peaks.
             scratch.clone_from(&spread);
             for (i, w) in spread.iter_mut().enumerate() {
-                if grid == Grid::Broad {
+                // Keep the wider mask local. At 16 half widths a Lorentzian
+                // is below 0.4% of its height. Unrelated narrow lines should
+                // not exclude whole stretches of baseline elsewhere.
+                let center = (i as f64 + 0.5) * width;
+                let wide = match grid {
+                    Grid::Broad => true,
+                    Grid::Mixed(lines) => lines.iter().any(|&(x, w)| (center - x).abs() < 16. * w),
+                    _ => false,
+                };
+                if wide {
                     // Consecutive active windows can indicate broad unresolved
                     // groups whose wings extend beyond one anchor.
                     let nearby = |r: usize| &scratch[i.saturating_sub(r)..=(i + r).min(count - 1)];
@@ -264,7 +303,7 @@ fn smooth(data: &mut [C], anchors: usize, method: BaselineMethod, grid: Grid) ->
             // A median already rejects a narrow line. In a quiet spectrum
             // repeated residual rejection can mask a real receiver transient
             // once its curvature becomes large compared with the noise.
-            let iterations = if grid == Grid::Narrow { 1 } else { 6 };
+            let iterations = if matches!(grid, Grid::Narrow) { 1 } else { 6 };
             for _ in 0..iterations {
                 scratch.clear();
                 scratch.extend(levels.iter().zip(&fit).map(|(a, b)| (a - b).abs()));
@@ -326,15 +365,22 @@ fn smooth(data: &mut [C], anchors: usize, method: BaselineMethod, grid: Grid) ->
 // Recover two nearby complex poles when a single absorption profile
 // cannot describe a broad envelope. Multiplying z by the quadratic
 // denominator leaves a cubic in the presence of linear background.
-fn pair(data: &[C], center: usize, width: f64) -> Option<[(f64, f64, f64); 2]> {
+fn two_poles(data: &[C], center: usize, width: f64) -> Option<Vec<(f64, f64, f64)>> {
     const R: usize = 20;
     const N: usize = 2 * R + 1;
     let d = (width / 4.).round().max(1.) as usize;
-    if center < R * d || center + R * d >= data.len() {
+    // Average within each stride to stabilize the pole estimates, then
+    // refit amplitudes and test the residual on the original samples.
+    let radius = (d - 1) / 2;
+    if center < R * d + radius || center + R * d + radius >= data.len() {
         return None;
     }
     let t = std::array::from_fn::<_, N, _>(|i| (i as f64 - R as f64) / R as f64);
-    let z = std::array::from_fn::<_, N, _>(|i| data[center - R * d + i * d]);
+    let index = |i: usize| center - R * d + i * d;
+    let z = std::array::from_fn::<_, N, _>(|i| {
+        let j = index(i);
+        data[j - radius..=j + radius].iter().sum::<C>() / (2 * radius + 1) as f64
+    });
     let inner = |a: &[C; N], b: &[C; N]| a.iter().zip(b).map(|(v, w)| v.conj() * w).sum::<C>();
     let m2 = (R + 1) as f64 / (3. * R as f64);
     let m4 = t.iter().map(|x| x.powi(4)).sum::<f64>() / N as f64;
@@ -378,43 +424,119 @@ fn pair(data: &[C], center: usize, width: f64) -> Option<[(f64, f64, f64); 2]> {
         poles.swap(0, 1);
     }
     let [p, q] = poles;
-    if !(0.08..=0.40).contains(&p.im)
-        || !(0.08..=0.40).contains(&q.im)
-        || p.re.abs() > 0.09
-        || q.re.abs() > 0.72
-        || (p.re - q.re).abs() < 1.35 * p.im.max(q.im)
+    if !(0.08..=0.40).contains(&p.im) || p.re.abs() > 0.09 {
+        return None;
+    }
+    // A short receiver transient can give the background appreciable
+    // curvature even across one line. Allow a complex second pole if it
+    // is wider than the fitting radius and the resonance search range.
+    // Leave this component in the background fit, regardless of phase.
+    let scale = (R * d) as f64;
+    let background = q.im > 1. && q.im > 4. * p.im && q.im * scale > 0.012 * data.len() as f64;
+    if !background
+        && (!(0.08..=0.40).contains(&q.im)
+            || q.re.abs() > 0.72
+            || (p.re - q.re).abs() < 1.35 * p.im.max(q.im))
     {
         return None;
     }
-    // Refit amplitudes after projecting out the local offset and slope.
-    // Only set aside near-absorption pairs whose RMS error is small
-    // relative to the weaker line, including the imaginary channel.
     let profile = |p: C| orth(t.map(|x| C::new(0., -p.im) / (C::from(x) - p)), 1);
     let [ha, hb] = poles.map(profile);
-    let f = orth(z, 1);
+    let f = orth(std::array::from_fn(|i| data[index(i)]), 1);
     let (u, v) = ls(ha, hb, f)?;
-    if u.im.abs() > 0.09 * u.re.abs() || v.im.abs() > 0.09 * v.re.abs() {
+    if u.im.abs() > 0.09 * u.re.abs() || (!background && v.im.abs() > 0.09 * v.re.abs()) {
         return None;
     }
-    let e = (0..N)
-        .map(|i| (f[i] - u.re * ha[i] - v.re * hb[i]).norm_sqr())
-        .sum::<f64>();
-    if e > N as f64 * (0.05 * u.re.abs().min(v.re.abs())).powi(2) {
-        return None;
-    }
-    let convert = |p: C, a: C| {
-        (
-            center as f64 + (R * d) as f64 * p.re,
-            (R * d) as f64 * p.im,
-            a.re,
-        )
+    // For two resonances require 5% complex RMS relative to the weaker
+    // one. A single protected line must still meet the tighter 2% test.
+    let (second, tolerance) = if background {
+        (v, 0.02 * u.re.abs())
+    } else {
+        (C::from(v.re), 0.05 * u.re.abs().min(v.re.abs()))
     };
-    Some([convert(p, u), convert(q, v)])
+    let e = (0..N)
+        .map(|i| (f[i] - u.re * ha[i] - second * hb[i]).norm_sqr())
+        .sum::<f64>();
+    if e > N as f64 * tolerance.powi(2) {
+        return None;
+    }
+    let convert = |p: C, a: C| (center as f64 + scale * p.re, scale * p.im, a.re);
+    let mut profiles = vec![convert(p, u)];
+    if !background {
+        profiles.push(convert(q, v));
+    }
+    Some(profiles)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weak_broad_line_survives_noise_and_stronger_neighbors() {
+        // The last block in the averaged search is incomplete.
+        let n = 32771;
+        let mut seed = 8029_u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            0.003 * (seed as f64 / u32::MAX as f64 - 0.5)
+        };
+        let peaks = [
+            (0.12, 0.4, 0.0025),
+            (0.28, 0.5, 0.004),
+            (0.42, 0.3, 0.003),
+            (0.57, 0.15, 0.004),
+            (0.74, 0.7, 0.003),
+            (0.88, 0.4, 0.003),
+        ];
+        let truth: Vec<C> = (0..n)
+            .map(|j| {
+                let x = j as f64 / n as f64;
+                peaks
+                    .iter()
+                    .map(|&(c, a, w)| a / C::new(1., (x - c) / w))
+                    .sum()
+            })
+            .collect();
+        let mut trace: Vec<_> = truth.iter().map(|z| z + C::new(noise(), noise())).collect();
+        spectrum(&mut trace, 48, BaselineMethod::Robust).unwrap();
+        let area = |s: &[C]| {
+            s[(0.538 * n as f64) as usize..(0.602 * n as f64) as usize]
+                .iter()
+                .map(|z| z.re)
+                .sum::<f64>()
+        };
+        let ratio = area(&trace) / area(&truth);
+        assert!((ratio - 1.).abs() < 0.02, "weak line area ratio {ratio}");
+    }
+
+    #[test]
+    fn signed_line_on_receiver_transient_survives_a_dominant_singlet() {
+        let n = 32768;
+        for sign in [-1., 1.] {
+            let mut trace = Vec::with_capacity(n);
+            let mut truth = Vec::with_capacity(n);
+            for j in 0..n {
+                let x = j as f64 / n as f64;
+                let singlet = 40. / C::new(1., (x - 0.24) / 0.00013);
+                let line = sign * 0.25 / C::new(1., (x - 0.691) / 0.0025);
+                let receiver = C::new(0.085, 0.210) / C::new(1., (x - 0.695) / 0.023);
+                truth.push(singlet + line);
+                trace.push(singlet + line + receiver);
+            }
+            spectrum(&mut trace, 48, BaselineMethod::Robust).unwrap();
+            for (x, radius) in [(0.24, 0.004), (0.691, 0.02)] {
+                let lo = ((x - radius) * n as f64) as usize;
+                let hi = ((x + radius) * n as f64) as usize;
+                let area = |s: &[C]| s[lo..hi].iter().map(|z| z.re).sum::<f64>();
+                let ratio = area(&trace) / area(&truth);
+                assert!(
+                    (ratio - 1.).abs() < 0.05,
+                    "at {x} sign {sign} area ratio {ratio}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn plane_removes_stationary_ridges_and_keeps_signed_cross_peaks() {

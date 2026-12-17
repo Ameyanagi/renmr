@@ -92,6 +92,102 @@ impl Molecule {
         self.predict_inner(nucleus, false)
     }
 
+    /// Optional ⁵J trials for opposite aromatic CH sites in a proton prediction.
+    /// Keep the initial coupling network unchanged during placement.
+    pub(crate) fn aromatic_para_couplings(&self, prediction: &Prediction) -> Vec<Coupling> {
+        let graph = self.ligand_neighbors();
+        let system = &prediction.system;
+        let mut sites = Vec::new();
+        for (site, ids) in prediction.atom_ids.iter().enumerate() {
+            let Some(i) = self.atoms.iter().position(|a| a.id == ids[0]) else {
+                continue;
+            };
+            if !self.atoms[i].aromatic
+                || self.atoms[i].element != "C"
+                || system.spins[site].count != 1
+            {
+                continue;
+            }
+            let neighbors: Vec<_> = graph[i]
+                .iter()
+                .filter_map(|&(k, _)| self.atoms[k].aromatic.then_some(k))
+                .collect();
+            if let &[u, v] = neighbors.as_slice() {
+                sites.push((site, i, [u, v]));
+            }
+        }
+        let bonded = |u: usize, v| graph[u].iter().any(|&(k, _)| k == v);
+        let mut extra = Vec::new();
+        for (index, &(b, j, [x, y])) in sites.iter().enumerate() {
+            for &(a, i, [u, v]) in &sites[..index] {
+                // The two three-bond paths must have four distinct internal
+                // atoms. One path alone could cross a biaryl bridge.
+                if [u, v].contains(&j)
+                    || [x, y].contains(&i)
+                    || [u, v].contains(&x)
+                    || [u, v].contains(&y)
+                    || !(bonded(u, x) && bonded(v, y) || bonded(u, y) && bonded(v, x))
+                    || system
+                        .couplings
+                        .iter()
+                        .any(|c| (c.a, c.b) == (a, b) || (c.a, c.b) == (b, a))
+                {
+                    continue;
+                }
+                extra.push(Coupling {
+                    a,
+                    b,
+                    hz: 0.5,
+                    sigma_hz: 0.5,
+                });
+            }
+        }
+        extra
+    }
+
+    /// Neutral furan and thiophene rings, ordered from the donor around
+    /// C2–C5. Recognize both aromatic bonds and O/S–C=C–C=C–O/S closure.
+    pub(super) fn five_member_aromatics(&self, graph: &Neighbors) -> Vec<[usize; 5]> {
+        let carbon = |i: usize| self.atoms[i].element == "C" && self.atoms[i].charge == 0;
+        let mut rings = Vec::new();
+        for (x, atom) in self.atoms.iter().enumerate() {
+            if atom.charge != 0 || !matches!(atom.element.as_str(), "O" | "S") {
+                continue;
+            }
+            let &[(a, left), (d, right)] = graph[x].as_slice() else {
+                continue;
+            };
+            if !carbon(a) || !carbon(d) || left != right || !matches!(left, 1 | 4) {
+                continue;
+            }
+            let double = if left == 4 { 4 } else { 2 };
+            for &(b, ab) in &graph[a] {
+                if ab != double || !carbon(b) || b == d {
+                    continue;
+                }
+                for &(c, cd) in &graph[d] {
+                    if cd != double || !carbon(c) || c == a || !graph[b].contains(&(c, left)) {
+                        continue;
+                    }
+                    let ring = [x, a, b, c, d];
+                    // Avoid fused aromatic junctions and coordinated ligands.
+                    if ring.iter().any(|&i| {
+                        self.atoms[i].aromatic != atom.aromatic
+                            || self.attachments.iter().any(|att| att.members.contains(&i))
+                            || graph[i].iter().any(|&(k, order)| {
+                                !ring.contains(&k)
+                                    && (order != 1 || is_metal(&self.atoms[k].element))
+                            })
+                    }) {
+                        continue;
+                    }
+                    rings.push(ring);
+                }
+            }
+        }
+        rings
+    }
+
     fn predict_inner(&self, nucleus: &str, auto_split_rings: bool) -> Result<Prediction> {
         let nucleus = crate::canonical_nucleus(nucleus);
         let proton = match nucleus {
@@ -112,8 +208,27 @@ impl Molecule {
         {
             return Err("Supply finite, nonnegative conformer weights with positive total".into());
         }
-        let graph = self.ligand_neighbors();
+        let mut graph = self.ligand_neighbors();
         let mut warnings = self.warnings.clone();
+        let mut five_member = vec![None; self.atoms.len()];
+        for ring in self.five_member_aromatics(&graph) {
+            let [donor, a, _, _, d] = ring;
+            for &i in &ring {
+                // Only the prediction graph changes. In particular the ring
+                // oxygen must not be counted as an alkoxy substituent.
+                for (j, order) in &mut graph[i] {
+                    if ring.contains(j) {
+                        *order = 4;
+                    }
+                }
+                if i != donor {
+                    five_member[i] = Some((donor, i == a || i == d));
+                }
+            }
+        }
+        if proton && five_member.iter().any(Option::is_some) {
+            warnings.push("Furan and thiophene use parent-ring ¹H and J estimates with approximate aryl substituent shifts.".into());
+        }
         let mut spins = vec![];
         let mut atom_ids = vec![];
         let mut parents = vec![];
@@ -122,7 +237,9 @@ impl Molecule {
         let mut exchange = false;
         let mut pooled = vec![false; self.atoms.len()];
         let mut haptic_cp_ring = vec![false; self.atoms.len()];
+        let mut haptic_cp_group: Vec<Option<usize>> = vec![None; self.atoms.len()];
         let mut haptic_pi2 = vec![false; self.atoms.len()];
+        let mut split_pi2_ch2: Vec<Option<(usize, u8)>> = vec![None; self.atoms.len()];
 
         if proton {
             let explicit_h_ids = |idx: usize| -> Vec<u64> {
@@ -151,7 +268,7 @@ impl Molecule {
 
             // 1. Pool symmetric η⁵-Cp* (15H) and η⁵-Cp (5H) rings, and flag substituted
             //    haptic rings (e.g. Cp‡) and η²-alkenes for broadened organometallic priors.
-            for att in &self.attachments {
+            for (att_idx, att) in self.attachments.iter().enumerate() {
                 if att.members.len() == 5
                     && att.members.iter().all(|&i| {
                         self.atoms[i].element == "C"
@@ -232,6 +349,7 @@ impl Molecule {
                     }
                     for &c in &att.members {
                         haptic_cp_ring[c] = true;
+                        haptic_cp_group[c] = Some(att_idx);
                     }
                 } else if att.members.len() == 2 && att.endpoint.is_some() {
                     for &c in &att.members {
@@ -297,6 +415,55 @@ impl Molecule {
         } else {
             vec![false; self.atoms.len()]
         };
+        // Split coordinated η²-ethylene (CH₂=CH₂) bound to an asymmetric metal
+        // center (>= 3 distinct other coordination sites) into four individual
+        // diastereotopic proton spins with cis/trans/geminal couplings.
+        if proton && auto_split_rings && !self.attachments.is_empty() {
+            let sk = self.skeleton(None);
+            let total_h = |idx: usize| -> usize {
+                self.atoms[idx].hydrogens
+                    + graph[idx]
+                        .iter()
+                        .filter(|&&(j, _)| {
+                            self.atoms[j].element == "H" && self.atoms[j].isotope <= 1
+                        })
+                        .count()
+            };
+            for (att_idx, att) in self.attachments.iter().enumerate() {
+                if att.members.len() != 2 {
+                    continue;
+                }
+                let Some(metal) = att.endpoint else {
+                    continue;
+                };
+                let (c0, c1) = (att.members[0], att.members[1]);
+                let is_ch2_end = |c: usize, peer: usize| -> bool {
+                    let a = &self.atoms[c];
+                    !pooled[c]
+                        && !split_ring_ch2[c]
+                        && a.element == "C"
+                        && !a.aromatic
+                        && a.charge == 0
+                        && total_h(c) == 2
+                        && graph[c]
+                            .iter()
+                            .filter(|&&(n, _)| self.atoms[n].element != "H")
+                            .all(|&(n, o)| n == peer && matches!(o, 1 | 2))
+                        && graph[c]
+                            .iter()
+                            .filter(|&&(n, _)| self.atoms[n].element != "H")
+                            .count()
+                            == 1
+                };
+                if is_ch2_end(c0, c1)
+                    && is_ch2_end(c1, c0)
+                    && self.metal_is_asymmetric(&sk, metal, att_idx)
+                {
+                    split_pi2_ch2[c0] = Some((att_idx, 0));
+                    split_pi2_ch2[c1] = Some((att_idx, 1));
+                }
+            }
+        }
         let chairs = if proton { self.chairs(&graph) } else { vec![] };
         let mut auto_split = 0usize;
         let mut bridging_hydride = false;
@@ -348,18 +515,96 @@ impl Molecule {
                 }
                 1
             };
-            let (h, c) = self.shifts(i, &graph);
+            // Parent ¹H shifts and the four ring J classes below follow
+            // Pretsch, Bühlmann & Badertscher, Structure Determination of
+            // Organic Compounds, 4th ed., §5.6 p.184, doi:10.1007/978-3-540-93810-1.
+            let (h, c) = if let Some((donor, alpha)) = five_member[i] {
+                let base = match (self.atoms[donor].element.as_str(), alpha) {
+                    ("O", true) => 7.42,
+                    ("O", false) => 6.38,
+                    (_, true) => 7.31,
+                    (_, false) => 7.09,
+                };
+                self.aromatic_shifts(i, &graph, base)
+            } else {
+                self.shifts(i, &graph)
+            };
             let (ppm, sigma_ppm) = if proton {
                 if haptic_cp_ring[i] {
-                    (4.8, 1.5)
+                    (4.8, 0.65)
                 } else if haptic_pi2[i] {
-                    (1.8, 1.0)
+                    // Bridging μ-η¹:η²-alkenyls (M–C=CH–) and heteroatom-substituted
+                    // η²-alkenes (e.g. η²-enol ethers) resonate significantly downfield
+                    // of unfunctionalized η²-alkenes.
+                    let deshielded_pi2 = self.attachments.iter().any(|att| {
+                        att.members.len() == 2
+                            && att.endpoint.is_some()
+                            && att.members.contains(&i)
+                            && att.members.iter().any(|&c| {
+                                graph[c].iter().any(|&(n, _)| {
+                                    matches!(self.atoms[n].element.as_str(), "O" | "N")
+                                }) || self.bonds.iter().any(|b| {
+                                    (b.a == c && is_metal(&self.atoms[b.b].element))
+                                        || (b.b == c && is_metal(&self.atoms[b.a].element))
+                                })
+                            })
+                    });
+                    let heavy_nbrs = graph[i]
+                        .iter()
+                        .filter(|&&(j, _)| self.atoms[j].element != "H")
+                        .count();
+                    if deshielded_pi2 {
+                        (3.0, 1.1)
+                    } else if heavy_nbrs >= 2 {
+                        (2.4, 1.2)
+                    } else {
+                        (1.8, 1.0)
+                    }
                 } else {
                     h
                 }
             } else {
                 c
             };
+            if proton
+                && let Some((_, end_ord)) = split_pi2_ch2[i]
+                && count == 2
+                && (ids.len() == 3 || (ids.len() == 1 && atom.hydrogens == 2))
+            {
+                let explicit = ids.len() == 3;
+                let (d_a, d_b) = if end_ord == 0 {
+                    (-0.35, 0.05)
+                } else {
+                    (-0.15, 0.25)
+                };
+                let base_ppm = 1.5;
+                let ids_a = if explicit {
+                    vec![atom.id, ids[1]]
+                } else {
+                    vec![atom.id]
+                };
+                let ids_b = if explicit {
+                    vec![atom.id, ids[2]]
+                } else {
+                    vec![atom.id]
+                };
+                for (ord, (delta, site_ids)) in [(d_a, ids_a), (d_b, ids_b)].into_iter().enumerate()
+                {
+                    spins.push(Spin {
+                        ppm: base_ppm + delta,
+                        sigma_ppm: 1.0,
+                        count: 1,
+                        pinned: false,
+                        copies: 1,
+                    });
+                    parents.push(i);
+                    atom_ids.push(site_ids);
+                    implicit_h_index.push((!explicit).then_some(ord));
+                    split_ordinal.push(Some(ord as u8));
+                }
+                auto_split += 1;
+                continue;
+            }
             if proton
                 && split_ring_ch2[i]
                 && count == 2
@@ -462,7 +707,7 @@ impl Molecule {
                 warnings.push("Empirical ¹H shifts start with one site per parent. The initial model omits most long-range couplings.".into());
             }
             if exchange {
-                warnings.push("Exchangeable OH/NH/SH positions and integrals can vary. Their couplings are omitted.".into());
+                warnings.push("Exchangeable OH/NH/SH positions and integrals can vary. The starting model omits their couplings.".into());
             }
             let mut geometric = 0;
             let mut idealized = 0;
@@ -485,6 +730,16 @@ impl Molecule {
                         continue;
                     }
                     if i == j {
+                        if split_pi2_ch2[i].is_some() {
+                            // Coordinated η²-ethylene geminal ²J lies near 0 Hz (-2 to +3 Hz).
+                            couplings.push(Coupling {
+                                a,
+                                b,
+                                hz: 0.5,
+                                sigma_hz: 2.0,
+                            });
+                            continue;
+                        }
                         let alpha_o = graph[i]
                             .iter()
                             .any(|&(k, o)| o == 1 && self.atoms[k].element == "O");
@@ -498,12 +753,50 @@ impl Molecule {
                     }
                     let aromatic = self.atoms[i].aromatic && self.atoms[j].aromatic;
                     let order = graph[i].iter().find(|&&(k, _)| k == j).map(|&(_, o)| o);
+                    if let (Some((x, alpha_i)), Some((y, alpha_j))) =
+                        (five_member[i], five_member[j])
+                        && x == y
+                    {
+                        // Two alpha protons couple across the donor. Two beta
+                        // protons are adjacent. Alpha–beta pairs can be either
+                        // vicinal or separated by an intervening carbon.
+                        let furan = self.atoms[x].element == "O";
+                        let (o, s) = match (alpha_i, alpha_j) {
+                            (true, true) => (1.5, 2.8),
+                            (false, false) => (3.4, 3.5),
+                            _ if order.is_some() => (1.8, 4.8),
+                            _ => (0.9, 1.0),
+                        };
+                        couplings.push(Coupling {
+                            a,
+                            b,
+                            hz: if furan { o } else { s },
+                            sigma_hz: 0.7,
+                        });
+                        continue;
+                    }
+                    let same_cp =
+                        haptic_cp_group[i].is_some() && haptic_cp_group[i] == haptic_cp_group[j];
+                    let same_split_pi2 = split_pi2_ch2[i].is_some()
+                        && split_pi2_ch2[j].is_some()
+                        && split_pi2_ch2[i].unwrap().0 == split_pi2_ch2[j].unwrap().0;
                     let (hz, sigma_hz) = match order {
+                        _ if same_split_pi2 => match (split_ordinal[a], split_ordinal[b]) {
+                            (Some(x), Some(y)) if x == y => (8.5, 2.5),
+                            _ => (11.5, 2.5),
+                        },
+                        Some(_) if same_cp => (2.5, 1.0),
+                        None if same_cp => (2.0, 1.0),
                         Some(_) if aromatic => {
                             let alpha = [i, j].iter().any(|&k| {
                                 graph[k].iter().any(|&(l, _)| self.atoms[l].element == "N")
                             });
-                            (if alpha { 5. } else { 7.8 }, 1.)
+                            // A five-membered aromatic ring can have a
+                            // smaller vicinal J than a benzenoid ortho pair.
+                            // Do not cut off resolved 3–4 Hz splittings.
+                            let small_ring =
+                                self.has_other_ring_path(&graph, i, j, usize::MAX, true, 4);
+                            (if alpha || small_ring { 5. } else { 7.8 }, 1.)
                         }
                         Some(2) => (12., 4.),
                         Some(1) => {
@@ -597,6 +890,8 @@ impl Molecule {
                                 continue;
                             }
                         }
+                        None if self.is_cyclohexadiene_14_homoallylic(i, j, &graph) => (8.0, 2.5),
+                        None if self.is_cyclohexadiene_14_allylic(i, j, &graph) => (1.5, 0.8),
                         _ => continue,
                     };
                     couplings.push(Coupling { a, b, hz, sigma_hz });
@@ -661,7 +956,7 @@ impl Molecule {
             return ((h, 3.), (0., 0.));
         }
         if atom.aromatic {
-            return self.aromatic_shifts(i, g);
+            return self.aromatic_shifts(i, g, 7.35);
         }
         let heavy = g[i]
             .iter()
@@ -751,6 +1046,34 @@ impl Molecule {
         } else if g[i].iter().any(|&(_, o)| o == 3) {
             (2.5, if attached(i, "N", 3) { 118. } else { 80. })
         } else if g[i].iter().any(|&(_, o)| o == 2) {
+            // X–CH=C–C(=O) with a donor or a continuing π system at X.
+            // Give the β proton the union of the generic alkene and aryl
+            // search intervals. Leave α, terminal CH₂, ¹³C and J alone.
+            if heavy == 2
+                && atom.charge == 0
+                && !metal_bound(i)
+                && g[i].iter().any(|&(j, order)| {
+                    let other = &self.atoms[j];
+                    order == 1
+                        && other.charge == 0
+                        && (matches!(other.element.as_str(), "N" | "O")
+                            || other.element == "C"
+                                && (other.aromatic || attached(j, "C", 2) || attached(j, "N", 2)))
+                })
+                && g[i].iter().any(|&(j, order)| {
+                    order == 2
+                        && self.atoms[j].element == "C"
+                        && self.atoms[j].charge == 0
+                        && !self.atoms[j].aromatic
+                        && !metal_bound(j)
+                        && g[j]
+                            .iter()
+                            .any(|&(k, o)| o == 1 && carbonyl(k) && self.atoms[k].charge == 0)
+                })
+            {
+                let center = 5.5_f64.midpoint(7.35);
+                return ((center, 0.45 + (center - 5.5) / 3.5), (135., 10.));
+            }
             (
                 if heavy == 1 { 5. } else { 5.5 },
                 if heavy == 1 { 115. } else { 135. },
@@ -881,8 +1204,7 @@ impl Molecule {
 
     // Traverse within a ring, accounting for the position of aza sites,
     // alkyl substituents, alkoxy groups and adjacent aromatic rings.
-    fn aromatic_shifts(&self, i: usize, g: &Neighbors) -> ((f64, f64), (f64, f64)) {
-        let mut h = 7.35;
+    fn aromatic_shifts(&self, i: usize, g: &Neighbors, mut h: f64) -> ((f64, f64), (f64, f64)) {
         let mut c = 128.;
         let mut ring = vec![(i, 0)];
         let mut cursor = 0;
@@ -907,7 +1229,8 @@ impl Molecule {
                     && (order == 4
                         || !g[j].iter().any(|&(_, o)| o == 4)
                             && !g[k].iter().any(|&(_, o)| o == 4)
-                            && (order == 2 || alternating_cycle(g, k, &mut vec![j, k], 2)))
+                            && (order == 2
+                                || self.has_other_ring_path(g, j, k, usize::MAX, true, 6)))
                 {
                     if d < 3 {
                         ring.push((k, d + 1));
@@ -1374,6 +1697,124 @@ impl Molecule {
             }
         }
         best
+    }
+
+    // Two sp³ ring carbons i and j at positions 1 and 4 of a non-aromatic
+    // 1,4-cyclohexadiene ring (i — a == b — j — c == d — i) carry a large
+    // homoallylic ⁵J coupling (~7–10 Hz) enforced by the planar ring.
+    fn is_cyclohexadiene_14_homoallylic(&self, i: usize, j: usize, graph: &Neighbors) -> bool {
+        let is_sp3_c = |u: usize| {
+            let a = &self.atoms[u];
+            a.element == "C" && !a.aromatic && graph[u].iter().all(|&(_, o)| o == 1)
+        };
+        if !is_sp3_c(i) || !is_sp3_c(j) {
+            return false;
+        }
+        let mut bridges: Vec<(usize, usize)> = Vec::new();
+        for &(a, o1) in &graph[i] {
+            if o1 != 1 || self.atoms[a].element != "C" || self.atoms[a].aromatic || a == j {
+                continue;
+            }
+            for &(b, o2) in &graph[a] {
+                if o2 != 2
+                    || self.atoms[b].element != "C"
+                    || self.atoms[b].aromatic
+                    || b == i
+                    || b == j
+                {
+                    continue;
+                }
+                if graph[b].iter().any(|&(k, o3)| k == j && o3 == 1) {
+                    bridges.push((a, b));
+                }
+            }
+        }
+        for idx in 0..bridges.len() {
+            let (a1, b1) = bridges[idx];
+            for &(a2, b2) in &bridges[idx + 1..] {
+                if a1 != a2 && a1 != b2 && b1 != a2 && b1 != b2 {
+                    // Exclude bridged bicyclic systems (norbornadiene,
+                    // bicyclo[2.2.2]octadiene, bicyclo[4.2.2]deca-7,9-diene,
+                    // barrelene, etc.) where a short non-metal bridge (<= 5
+                    // bonds) outside the 1,4-diene ring locks the ring into a
+                    // boat rather than a planar 1,4-diene.
+                    let mut dist = vec![usize::MAX; self.atoms.len()];
+                    let mut queue = std::collections::VecDeque::new();
+                    dist[i] = 0;
+                    queue.push_back(i);
+                    let mut bridged = false;
+                    while let Some(u) = queue.pop_front() {
+                        if dist[u] >= 5 {
+                            continue;
+                        }
+                        for &(v, _) in &graph[u] {
+                            if v == a1
+                                || v == b1
+                                || v == a2
+                                || v == b2
+                                || is_metal(&self.atoms[v].element)
+                            {
+                                continue;
+                            }
+                            if v == j {
+                                bridged = true;
+                                break;
+                            }
+                            if dist[v] == usize::MAX {
+                                dist[v] = dist[u] + 1;
+                                queue.push_back(v);
+                            }
+                        }
+                        if bridged {
+                            break;
+                        }
+                    }
+                    if !bridged {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // Allylic ⁴J path (i — a == b) inside a non-aromatic 1,4-cyclohexadiene
+    // ring between an sp³ ring CH/CH₂ and the alkene =CH across a double bond.
+    fn is_cyclohexadiene_14_allylic(&self, i: usize, j: usize, graph: &Neighbors) -> bool {
+        let check = |sp3: usize, alk: usize| -> bool {
+            if self.atoms[sp3].element != "C"
+                || self.atoms[sp3].aromatic
+                || !graph[sp3].iter().all(|&(_, o)| o == 1)
+                || self.atoms[alk].element != "C"
+                || self.atoms[alk].aromatic
+            {
+                return false;
+            }
+            for &(mid, o1) in &graph[sp3] {
+                if o1 != 1
+                    || self.atoms[mid].element != "C"
+                    || self.atoms[mid].aromatic
+                    || mid == alk
+                {
+                    continue;
+                }
+                if !graph[mid].iter().any(|&(k, o2)| k == alk && o2 == 2) {
+                    continue;
+                }
+                // Confirm sp3 — mid == alk is one arm of a 1,4-cyclohexadiene ring.
+                for &(opp, o3) in &graph[alk] {
+                    if o3 == 1
+                        && opp != sp3
+                        && opp != mid
+                        && self.is_cyclohexadiene_14_homoallylic(sp3, opp, graph)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        check(i, j) || check(j, i)
     }
 }
 

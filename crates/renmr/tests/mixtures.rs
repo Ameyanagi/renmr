@@ -170,3 +170,184 @@ fn local_spin_library_applies_the_supplied_shift_bound_and_signed_j() {
     reference["library"][0]["J"][0][0] = 10.into();
     assert!(run(&reference, &d).is_err());
 }
+
+#[test]
+fn misaligned_strong_lines_do_not_establish_a_weak_pattern() {
+    let ppm = grid();
+    let site = |ppm| spin::Spin {
+        ppm,
+        count: 1,
+        sigma_ppm: 0.,
+        pinned: false,
+        copies: 1,
+    };
+    let pair = |offset_hz: f64| System {
+        spins: vec![site(2. - offset_hz / 400.), site(3. + offset_hz / 400.)],
+        couplings: Vec::new(),
+        linewidth_hz: 1.4,
+    };
+    let mut weak = pair(1.);
+    weak.spins.push(site(4.));
+    let library = [pair(0.), weak];
+
+    // The strong lines drift apart. Their shoulders alone could support
+    // two lines of the weak reference, but its isolated line is absent.
+    let mut y = spin::simulate(&pair(0.05), &ppm, 400.).unwrap();
+    let fit = spin::fit_mixture(&library, &ppm, &y, 400., 0.).unwrap();
+    assert_eq!(fit.components[0].evidence, Evidence::Detected);
+    assert_eq!(fit.components[1].evidence, Evidence::BelowThreshold);
+    assert!(fit.components[1].trace.is_none());
+    assert!(fit.relative_error > 0.);
+
+    // An actual trace impurity supplies independent evidence at 4 ppm.
+    for (sample, line) in y
+        .iter_mut()
+        .zip(spin::simulate(&library[1], &ppm, 400.).unwrap())
+    {
+        *sample += 0.01 * line;
+    }
+    let fit = spin::fit_mixture(&library, &ppm, &y, 400., 0.).unwrap();
+    assert_eq!(fit.components[1].evidence, Evidence::Detected);
+}
+
+#[test]
+fn common_phase_and_drift_preserve_the_original_samples_and_library() {
+    use renmr::{Axis, C, Dataset, worker};
+    let models = source::references();
+    let (truth, y) = source::generate(930178401, 33).unwrap();
+    let spectrum = Dataset {
+        axes: vec![Axis {
+            points: y.len(),
+            width_hz: 8. * truth.field,
+            center_ppm: 4.5,
+            frequency_mhz: truth.field,
+            nucleus: "1H".into(),
+            ..Default::default()
+        }],
+        data: y.iter().map(|&v| C::new(v, 0.)).collect(),
+        processed: true,
+        ..Default::default()
+    };
+    let library = models
+        .iter()
+        .zip(source::NAMES)
+        .map(|(s, name)| {
+            serde_json::json!({
+                "name":name,
+                "sites":s.spins.iter().map(|v|(v.ppm,v.count)).collect::<Vec<_>>(),
+                "J":s.couplings.iter().map(|j|(j.a,j.b,j.hz)).collect::<Vec<_>>(),
+                "width":s.linewidth_hz
+            })
+        })
+        .collect::<Vec<_>>();
+    let original = serde_json::json!({"max_shift_ppm":0.10,"library":library});
+    let rigid = spin::fit_library(original.to_string().as_bytes(), &spectrum).unwrap();
+    assert!(!rigid.refine_profiles && rigid.fit.refinement.is_none());
+    let request = worker::encode_job(&worker::Job::FitMixture {
+        library: rigid.reference_json(true).unwrap(),
+        spectrum: worker::DatasetWire::from_dataset(&spectrum),
+    })
+    .unwrap();
+    let worker::JobResult::FitMixture(test) =
+        worker::decode_result(&worker::execute_frame(&request)).unwrap()
+    else {
+        panic!("expected a library fit")
+    };
+    assert!(test.refine_profiles);
+    let fit = &test.fit;
+    let refinement = fit.refinement.as_ref().unwrap();
+    assert!(refinement.adjusted);
+    assert!((refinement.phase_deg - truth.phase_deg).abs() < 0.5);
+    assert!((refinement.rigid_relative_error - rigid.fit.relative_error).abs() < 1e-8);
+    assert!(fit.relative_error < 0.08 && fit.relative_error < 0.5 * rigid.fit.relative_error);
+    for (i, c) in fit.components.iter().enumerate() {
+        assert_eq!(c.evidence == Evidence::Detected, truth.scales[i] > 0.);
+        assert_eq!(refinement.systems[i].is_some(), c.scale.is_some());
+        if let Some(s) = &refinement.systems[i] {
+            let shift = s
+                .spins
+                .iter()
+                .zip(&models[i].spins)
+                .map(|(b, a)| b.ppm - a.ppm)
+                .sum::<f64>()
+                / s.spins.len() as f64;
+            assert!((shift - c.shift_ppm).abs() < 1e-9 && shift.abs() <= test.max_shift_ppm);
+            assert!((s.linewidth_hz - c.linewidth_hz).abs() < 1e-8);
+            assert!((c.scale.unwrap() / truth.scales[i] - 1.).abs() < 0.10);
+        }
+    }
+    for (k, &v) in y.iter().enumerate() {
+        let sum = fit.baseline[k]
+            + fit
+                .components
+                .iter()
+                .filter_map(|c| c.trace.as_ref())
+                .map(|s| s[k])
+                .sum::<f64>();
+        assert!((sum - fit.simulated[k]).abs() < 1e-9);
+        assert!((v - fit.residual[k] - fit.simulated[k]).abs() < 1e-9);
+    }
+    let restored =
+        spin::fit_library(test.reference_json(false).unwrap().as_slice(), &spectrum).unwrap();
+    assert_eq!(restored.names, rigid.names);
+    assert_eq!(restored.site_labels, rigid.site_labels);
+    assert_eq!(restored.fit.simulated, rigid.fit.simulated);
+}
+
+#[test]
+fn independent_patterns_must_agree_on_phase_in_either_axis_direction() {
+    // Two narrow, isolated reference lines with independently imposed rotations.
+    let library = [2.6, 6.1].map(|ppm| System {
+        spins: vec![spin::Spin {
+            ppm,
+            count: 1,
+            sigma_ppm: 0.02,
+            pinned: false,
+            copies: 1,
+        }],
+        couplings: vec![],
+        linewidth_hz: 1.6,
+    });
+    let ppm = grid();
+    for (phase_a, phase_b, accept) in [
+        (18., 18., true),
+        (-15., -15., true),
+        (18., -18., false),
+        (18., 0., false),
+        (0., 0., false),
+    ] {
+        let y = ppm
+            .iter()
+            .map(|x| {
+                let mut y = 0.;
+                for (m, p) in library.iter().zip([phase_a, phase_b]) {
+                    let (s, c) = (p * std::f64::consts::PI / 180.).sin_cos();
+                    let t = (x - m.spins[0].ppm) * 800. / m.linewidth_hz;
+                    y += (c + t * s) / (1. + t * t);
+                }
+                y
+            })
+            .collect::<Vec<_>>();
+        let mut axis = ppm.clone();
+        let mut data = y;
+        for _ in 0..2 {
+            let fit = spin::fit_mixture_with_drift(&library, &axis, &data, 400., 0.).unwrap();
+            assert_eq!(
+                fit.refinement.is_some(),
+                accept,
+                "phases {phase_a}, {phase_b}"
+            );
+            if let Some(r) = fit.refinement {
+                assert!((r.phase_deg - phase_a).abs() < 0.5);
+                for (m, g) in r.systems.iter().zip(&library) {
+                    assert_eq!(m.as_ref().unwrap().spins[0].ppm, g.spins[0].ppm);
+                }
+            } else {
+                let fixed = spin::fit_mixture(&library, &axis, &data, 400., 0.).unwrap();
+                assert_eq!(fixed.simulated, fit.simulated);
+            }
+            data.reverse();
+            axis.reverse();
+        }
+    }
+}

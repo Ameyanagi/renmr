@@ -11,6 +11,7 @@ mod read;
 mod stereo;
 mod symmetry;
 pub use stereo::KarplusCheck;
+pub(crate) use symmetry::SymmetryTies;
 #[cfg(test)]
 mod tests;
 
@@ -353,7 +354,13 @@ impl Molecule {
         // Drawn benzene and pyridine rings often use alternating orders.
         // Keep their source bond orders for rendering.
         for i in 0..n {
-            if !self.atoms[i].aromatic && alternating_cycle(&graph, i, &mut vec![i], 2) {
+            if !self.atoms[i].aromatic && alternating_cycle(&self.atoms, &graph, i, &mut vec![i], 2)
+            {
+                self.atoms[i].aromatic = true;
+            }
+        }
+        for ring in self.five_member_aromatics(&graph) {
+            for i in ring {
                 self.atoms[i].aromatic = true;
             }
         }
@@ -487,17 +494,43 @@ impl Molecule {
     }
 }
 
-fn alternating_cycle(graph: &Neighbors, i: usize, path: &mut Vec<usize>, order: u8) -> bool {
+fn alternating_cycle(
+    atoms: &[Atom],
+    graph: &Neighbors,
+    i: usize,
+    path: &mut Vec<usize>,
+    order: u8,
+) -> bool {
     for &(j, o) in &graph[i] {
         if o != order {
             continue;
         }
-        if path.len() == 6 && j == path[0] {
-            return true;
+        if j == path[0] {
+            if path.len() == 6 {
+                return true;
+            }
+            // A fused perimeter can alternate even when only one of the
+            // two six-rings does. A pyridine-like N can take the place of
+            // a CH in a 6+6 perimeter. Keep the 5+7 rule carbon-only.
+            if path.len() == 10 && path.iter().all(|&k| atoms[k].charge == 0) {
+                let chord = |d: usize| {
+                    path.iter()
+                        .enumerate()
+                        .any(|(k, &u)| graph[u].contains(&(path[(k + d) % 10], 1)))
+                };
+                if chord(5)
+                    && path.iter().all(|&k| {
+                        atoms[k].element == "C" || (atoms[k].element == "N" && graph[k].len() == 2)
+                    })
+                    || chord(4) && path.iter().all(|&k| atoms[k].element == "C")
+                {
+                    return true;
+                }
+            }
         }
-        if path.len() < 6 && !path.contains(&j) {
+        if path.len() < 10 && !path.contains(&j) {
             path.push(j);
-            if alternating_cycle(graph, j, path, 3 - order) {
+            if alternating_cycle(atoms, graph, j, path, 3 - order) {
                 return true;
             }
             path.pop();

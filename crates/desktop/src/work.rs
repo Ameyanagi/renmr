@@ -1,6 +1,8 @@
 mod corrections;
 mod coupled;
 pub use coupled::{Coupled, Splitting};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod drop_tests;
 mod history;
 use history::Snapshot;
 mod measure;
@@ -466,6 +468,12 @@ pub struct QnmrResolvedSignal {
 pub struct Document {
     pub name: String,
     pub mixture: Option<Arc<spin::LibraryFit>>,
+    // No atom IDs or absolute counts. Never use these groups as an Analysis.
+    pub provisional: Option<Arc<spin::ProvisionalFit>>,
+    /// Optional display layer on top of the current simulation. Never supplies
+    /// assignment evidence, coupling information, or an integral calibration.
+    pub isolated: Option<Arc<spin::IsolatedReview>>,
+    pub(crate) fit_on_select: bool,
     // The active draft is edited in Workspace. Park it here on a switch.
     pub(crate) parked: crate::simulation::Draft,
     pub raw: Arc<Dataset>,
@@ -522,6 +530,14 @@ pub struct Document {
     pub qnmr: QnmrSetup,
 }
 impl Document {
+    pub(crate) fn proton_absorption(&self) -> bool {
+        matches!(self.spectrum.axes.as_slice(), [a] if a.nucleus == "1H")
+            && self.spectrum.processed
+            && self.difference.is_none()
+            && self.quality.is_some()
+            && !process::phase_sensitive(&self.spectrum)
+    }
+
     pub(crate) fn defaults(raw: &Dataset) -> Options {
         Options {
             auto_phase: !raw.processed,
@@ -561,6 +577,9 @@ impl Document {
             groups: Vec::new(),
             name,
             mixture: None,
+            provisional: None,
+            isolated: None,
+            fit_on_select: false,
             parked: Default::default(),
             can_phase_1d: raw.axes.len() == 1
                 && (!raw.processed || raw.data.iter().any(|z| z.im != 0.)),
@@ -1012,6 +1031,21 @@ pub struct Analysis {
     pub checks: Result<case::Candidate>,
 }
 impl Analysis {
+    pub fn coupling_locked(&self, i: usize) -> bool {
+        // Local refinement also holds unedited zero starts at zero for that run.
+        self.initial.couplings[i].sigma_hz == 0.
+    }
+
+    pub fn has_locks(&self) -> bool {
+        self.fit.system.spins.iter().any(|s| s.pinned)
+            || self.initial.couplings.iter().any(|j| j.sigma_hz == 0.)
+    }
+
+    pub fn can_replay(&self) -> bool {
+        // Replaying the original starts must not restore a pin released in Assignments.
+        !self.has_locks() && !self.initial.spins.iter().any(|s| s.pinned)
+    }
+
     pub fn local_title(&self) -> &'static str {
         if self.fit.poor_match {
             "Poor local match"
@@ -1863,6 +1897,10 @@ impl Document {
     /// Model counts belong to the fit that suggested them. Preserve the
     /// reference location, edited boundaries and independent manual counts.
     fn replace_analysis(&mut self, next: Option<Arc<Analysis>>) -> bool {
+        self.isolated = None;
+        if next.is_some() {
+            self.provisional = None;
+        }
         self.analysis = next;
         let signals = matches!(self.area_basis, AreaBasis::Model(_));
         let regions = matches!(self.integral_basis, AreaBasis::Model(_));
@@ -2255,13 +2293,17 @@ pub(crate) fn carbon_solvent(s: &Dataset, peaks: &[f64]) -> Option<f64> {
         .map(|p| p[1])
 }
 pub(crate) fn origin(s: &Dataset, ppm: f64) -> &'static str {
-    if s.axes[0].nucleus == "1H" && s.solvent.eq_ignore_ascii_case("CDCl3") {
+    if s.axes[0].nucleus == "1H" {
         if s.assumed_tms_ppm
             .is_some_and(|reference| (ppm - reference).abs() <= s.axes[0].step_ppm())
         {
-            return "Assumed TMS";
+            return if s.assumed_proton_standard() == Some("DSS") {
+                "Assumed DSS"
+            } else {
+                "Assumed TMS"
+            };
         }
-        if (ppm - 7.26).abs() < 0.04 {
+        if s.solvent.eq_ignore_ascii_case("CDCl3") && (ppm - 7.26).abs() < 0.04 {
             return "Possible CHCl₃";
         }
     }
@@ -2293,7 +2335,7 @@ impl Rankings {
                     fragment: None,
                     local_error: None,
                     lines: candidate.fit.lines.clone(),
-                    initial: candidate.prediction.system.clone(),
+                    initial: candidate.fit.initial.clone(),
                     fit: candidate.fit,
                     prediction: candidate.prediction,
                     checks: Ok(checks),
@@ -2314,6 +2356,7 @@ pub enum Work {
     Difference(Box<Document>),
     Coupled(Arc<Splitting>),
     Fit(Arc<Analysis>),
+    Provisional(Arc<spin::ProvisionalFit>),
     Search(Rankings),
     Mixture(Arc<spin::LibraryFit>, Arc<Vec<u8>>),
     PeakTable(Arc<Vec<renmr::reference::Entry>>),
@@ -2344,6 +2387,7 @@ pub enum Msg {
     Auto(ProcessStep),
     Pick(bool),
     Picked(Result<Files>),
+    Dropped(Result<Files>),
     Demo,
     NewWorkspace,
     PickLevel(u8),
@@ -2388,6 +2432,8 @@ pub enum Msg {
     SeeComponent(usize),
     SeeDifference(f64),
     RefitMixture,
+    ToggleProfileDrift,
+    ToggleIsolatedLines,
     PickReferenceFile,
     ReferenceFile(Result<Files>),
     SetReference,
@@ -2440,6 +2486,11 @@ pub enum Msg {
     IsolateSite(bool),
     FitOffset(u8),
     EditStart(crate::SimulationField, String),
+    BeginAssignments,
+    UseAssignments {
+        lock: bool,
+    },
+    ToggleStartLock(crate::SimulationField),
     ResetStart,
     EditModel,
     SplitSite(usize),
@@ -2603,6 +2654,10 @@ struct FigurePreviewCache {
     summary: crate::figure::FigureSummary,
 }
 
+const ASSIGNING: &str = "Assigning and fitting proton multiplets";
+const REFINING: &str = "Fitting quantum spin system";
+const FRAGMENT_SEARCH: &str = "Finding proton fragment";
+
 #[derive(Default)]
 pub struct Workspace {
     pub docs: Vec<Document>,
@@ -2678,7 +2733,10 @@ pub struct Workspace {
     pub errors: Vec<String>,
     pub cache: iced::widget::canvas::Cache,
     pub(crate) job: u64,
-    pending: Files,
+    // The native window can deliver one drop event per path. Keep manual
+    // imports separate so a queued picker result never inherits auto-fit.
+    pending: std::collections::VecDeque<(bool, Files)>,
+    dropped_proton: Option<usize>,
     stop: Arc<AtomicBool>,
 }
 /// Map batch processing options from the active 1D document onto `target` without
@@ -3181,10 +3239,10 @@ impl Workspace {
                 _ => None,
             });
         #[cfg(target_arch = "wasm32")]
-        let drops = platform::drops().map(Msg::Picked);
+        let drops = platform::drops().map(Msg::Dropped);
         #[cfg(not(target_arch = "wasm32"))]
         let drops = iced::event::listen_with(|event, _, _| match event {
-            iced::Event::Window(iced::window::Event::FileDropped(path)) => Some(Msg::Picked(Ok(
+            iced::Event::Window(iced::window::Event::FileDropped(path)) => Some(Msg::Dropped(Ok(
                 vec![(path.to_string_lossy().to_string(), vec![])],
             ))),
             _ => None,
@@ -3712,14 +3770,14 @@ impl Workspace {
         };
         let one = d.spectrum.axes.len() == 1;
         let Some(sel) = self.selected else {
-            self.assign_mode = false;
+            self.assign_mode = one;
             self.status = "Select an observed signal first.".into();
             return;
         };
         let Some((anchor, indirect)) =
             d.resolvable_manual_target(sel, if one { None } else { self.indirect_selected })
         else {
-            self.assign_mode = false;
+            self.assign_mode = one;
             self.status = if one {
                 "Select an observed signal or picked peak before assigning.".into()
             } else {
@@ -4123,6 +4181,7 @@ impl Workspace {
         let mut cleared_manual = false;
         for d in &mut self.docs {
             cleared_count |= d.replace_analysis(None);
+            d.provisional = None;
             d.coupled.result = None;
             d.parked = Default::default();
             if !d.manual_assignments.is_empty() {
@@ -4202,6 +4261,7 @@ impl Workspace {
         {
             Sheet::Couplings
         } else if self.docs[i].mixture.is_some()
+            || self.docs[i].provisional.is_some()
             || self.simulation.model.is_some()
             || !self.simulation.edits.is_empty()
         {
@@ -4242,6 +4302,7 @@ impl Workspace {
         self.job += 1;
         self.busy = None;
         self.pending.clear();
+        self.dropped_proton = None;
     }
     fn run(
         &mut self,
@@ -4358,7 +4419,45 @@ impl Workspace {
             },
         )
     }
+    // A folder may contain several experiments. Only fit the active one,
+    // once, when first shown. Cancelling must not re-arm it on a switch.
+    fn take_dropped_fit(&mut self) -> bool {
+        let d = &mut self.docs[self.active];
+        std::mem::take(&mut d.fit_on_select)
+            && !self.compare
+            && d.analysis.is_none()
+            && d.mixture.is_none()
+            && d.provisional.is_none()
+            && self.simulation.model.is_none()
+            && self.simulation.edits.is_empty()
+            && (self.molecule.is_some() || self.source.trim().is_empty())
+    }
+
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let dropped = matches!(msg, Msg::Dropped(_));
+        // A fit completing after a manual change would consume the new
+        // draft as if it had been part of the previous worker input.
+        if matches!(self.busy, Some(ASSIGNING | REFINING | FRAGMENT_SEARCH))
+            && matches!(
+                msg,
+                Msg::EditStart(..)
+                    | Msg::BeginAssignments
+                    | Msg::ToggleAssignMode
+                    | Msg::UseAssignments { .. }
+                    | Msg::ToggleStartLock(_)
+                    | Msg::Pin(_)
+                    | Msg::ResetStart
+                    | Msg::SplitSite(_)
+                    | Msg::JoinSite(_)
+                    | Msg::RemoveCoupling(_)
+                    | Msg::AddSatellite(..)
+                    | Msg::RemoveSatellite(_)
+                    | Msg::AddCoupling(..)
+                    | Msg::ResetModel
+            )
+        {
+            self.cancel();
+        }
         if !matches!(
             msg,
             Msg::OpenMenu(_)
@@ -4889,8 +4988,63 @@ impl Workspace {
                 self.hide_simulation = false;
                 return self.update(Msg::Inspect(ppm));
             }
-            Msg::RefitMixture => {
-                if let Some(bytes) = self.spin_library.clone() {
+            Msg::ToggleIsolatedLines => {
+                let d = &self.docs[self.active];
+                if !d.proton_absorption() || self.busy.is_some() {
+                    return Task::none();
+                }
+                if d.isolated.is_some() {
+                    self.docs[self.active].isolated = None;
+                    self.status = "Showing the original fit and residual.".into();
+                } else {
+                    let Some(base) = d
+                        .mixture
+                        .as_ref()
+                        .map(|m| &m.fit.simulated)
+                        .or_else(|| d.analysis.as_ref().map(|a| &a.fit.simulated))
+                        .or_else(|| d.provisional.as_ref().map(|p| &p.simulated))
+                    else {
+                        return Task::none();
+                    };
+                    match spin::review_isolated_lines(&d.spectrum, base) {
+                        Ok(r) if r.lines.is_empty() => {
+                            self.status = "No isolated extra lines passed the shape check.".into();
+                            return Task::none();
+                        }
+                        Ok(r) => {
+                            self.status = format!(
+                                "Unassigned lines added to the overlay · {:.2}% combined residual. Original fit unchanged.",
+                                100. * r.relative_error
+                            );
+                            self.docs[self.active].isolated = Some(Arc::new(r));
+                            self.sheet = Sheet::Simulation;
+                            self.hide_simulation = false;
+                            self.hide_residual = false;
+                        }
+                        Err(e) => {
+                            self.status = e;
+                            return Task::none();
+                        }
+                    }
+                }
+                self.cache.clear();
+            }
+            Msg::RefitMixture | Msg::ToggleProfileDrift => {
+                let source = if matches!(msg, Msg::ToggleProfileDrift) {
+                    let Some(m) = self.docs[self.active].mixture.as_ref() else {
+                        return Task::none();
+                    };
+                    match m.reference_json(!m.refine_profiles) {
+                        Ok(data) => Some(Arc::new(data)),
+                        Err(e) => {
+                            self.status = e.to_string();
+                            return Task::none();
+                        }
+                    }
+                } else {
+                    self.spin_library.clone()
+                };
+                if let Some(bytes) = source {
                     let spectrum =
                         renmr::worker::DatasetWire::from_dataset(&self.docs[self.active].spectrum);
                     let library = bytes.as_ref().clone();
@@ -4907,6 +5061,7 @@ impl Workspace {
                 }
             }
             Msg::ClearMixture => {
+                self.docs[self.active].isolated = None;
                 self.docs[self.active].mixture = None;
                 self.component = None;
                 self.status.clear();
@@ -5075,13 +5230,33 @@ impl Workspace {
             }
             Msg::AddChoice => self.choices.push(String::new()),
             Msg::Pick(folder) => return Task::perform(platform::pick(folder), Msg::Picked),
-            Msg::Picked(Ok(files)) if self.busy == Some("Opening spectra") => {
-                self.pending.extend(files)
+            Msg::Picked(Ok(files)) | Msg::Dropped(Ok(files)) => {
+                if files.is_empty() {
+                    return Task::none();
+                }
+                if self.busy == Some("Opening spectra") {
+                    if let Some((source, batch)) = self.pending.back_mut()
+                        && *source == dropped
+                    {
+                        batch.extend(files);
+                    } else {
+                        self.pending.push_back((dropped, files));
+                    }
+                } else {
+                    return self.run("Opening spectra", move |_| {
+                        let mut work = prepare(files)?;
+                        if dropped
+                            && let Work::Load(docs, errors) = &mut work
+                            && errors.is_empty()
+                        {
+                            for d in docs {
+                                d.fit_on_select = d.proton_absorption();
+                            }
+                        }
+                        Ok(work)
+                    });
+                }
             }
-            Msg::Picked(Ok(files)) if !files.is_empty() => {
-                return self.run("Opening spectra", move |_| prepare(files));
-            }
-            Msg::Picked(Ok(_)) => {}
             Msg::NewWorkspace => {
                 if self.docs.is_empty() && (self.molecule.is_none() || self.embedded) {
                     return Task::none();
@@ -5295,6 +5470,9 @@ impl Workspace {
                 }
                 let site = self.atom;
                 self.select(i);
+                if self.take_dropped_fit() {
+                    return self.update(Msg::Fit);
+                }
                 if let Some(id) = site
                     && self.is_linked(&self.docs[i])
                 {
@@ -5514,6 +5692,65 @@ impl Workspace {
                 self.simulation.edits.insert(field, value);
                 self.simulation.error = None;
             }
+            Msg::UseAssignments { .. } | Msg::ToggleStartLock(_) => {
+                let (Some(d), Some(molecule)) = (self.docs.get(self.active), &self.molecule) else {
+                    return Task::none();
+                };
+                if d.mixture.is_some() || d.spectrum.axes.len() != 1 {
+                    self.status = "Select a single-component 1D spectrum first.".into();
+                    return Task::none();
+                }
+                // Parse every pending value before changing the draft. A failed
+                // assignment (including a partial CH₂ split) leaves it untouched.
+                let staged = self
+                    .simulation
+                    .model(molecule, &d.spectrum.axes[0].nucleus, d.analysis.as_deref())
+                    .and_then(|mut model| {
+                        let message = match msg {
+                            Msg::UseAssignments { lock } => {
+                                let n = model.apply_assignments(molecule, d, lock)?.len();
+                                let action = if lock { " and locked" } else { "" };
+                                format!(
+                                    "Copied{action} {n} assigned shift{} · review the starts and refine",
+                                    if n == 1 { "" } else { "s" }
+                                )
+                            }
+                            Msg::ToggleStartLock(field) => {
+                                if model.toggle_lock(field)? {
+                                    "Value fixed for the next fit".into()
+                                } else {
+                                    "Value free to refine".into()
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        Ok((model, message))
+                    });
+                match staged {
+                    Ok((model, message)) => {
+                        self.checkpoint(if matches!(msg, Msg::UseAssignments { .. }) {
+                            "assignment starts"
+                        } else {
+                            "parameter lock"
+                        });
+                        self.simulation = crate::simulation::Draft {
+                            model: Some(model),
+                            ..Default::default()
+                        };
+                        self.sheet = Sheet::Simulation;
+                        self.sheet_hidden = false;
+                        self.assign_mode = false;
+                        self.tool = Tool::Zoom;
+                        self.hover = None;
+                        self.cache.clear();
+                        self.status = message;
+                    }
+                    Err(e) => {
+                        self.status.clone_from(&e);
+                        self.simulation.error = Some(e);
+                    }
+                }
+            }
             Msg::ApplySatellites | Msg::TryWeakCoupling => {
                 let Some(a) = self.docs[self.active].analysis.as_ref() else {
                     return Task::none();
@@ -5521,7 +5758,8 @@ impl Workspace {
                 let Some(review) = &a.fit.local_review else {
                     return Task::none();
                 };
-                if self.simulation.model.is_some()
+                if !a.can_replay()
+                    || self.simulation.model.is_some()
                     || !self.simulation.edits.is_empty()
                     || self.busy.is_some()
                 {
@@ -5973,6 +6211,30 @@ impl Workspace {
                 }
                 .into();
             }
+            Msg::BeginAssignments => {
+                let Some(d) = self.docs.get(self.active) else {
+                    return Task::none();
+                };
+                if self.molecule.is_none() || !d.proton_absorption() || d.mixture.is_some() {
+                    return Task::none();
+                }
+                self.sheet = Sheet::Signals;
+                self.sheet_hidden = false;
+                self.selected = self
+                    .selected
+                    .and_then(|p| d.resolvable_manual_target(p, None))
+                    .map(|(p, _)| p)
+                    .filter(|&p| d.signal_tag(p).is_none());
+                self.indirect_selected = None;
+                self.atom = None;
+                self.assign_mode = true;
+                self.tool = Tool::Zoom;
+                self.tab = Tab::Structure;
+                self.closed = false;
+                self.hover = None;
+                self.cache.clear();
+                self.status = "Click a signal, then its atom. Repeat for other sites or choose Use as starts.".into();
+            }
             Msg::ToggleAssignMode => {
                 if self.assign_mode {
                     self.assign_mode = false;
@@ -6158,10 +6420,14 @@ impl Workspace {
                             .into();
                     return Task::none();
                 }
-                self.checkpoint("shift lock");
-                self.simulation
+                if self
+                    .simulation
                     .edits
-                    .remove(&crate::SimulationField::Shift(i));
+                    .contains_key(&crate::SimulationField::Shift(i))
+                {
+                    return self.update(Msg::ToggleStartLock(crate::SimulationField::Shift(i)));
+                }
+                self.checkpoint("shift lock");
                 if let Some(f) = &mut self.docs[self.active].analysis {
                     let s = &mut Arc::make_mut(f).fit.system.spins[i];
                     s.pinned = !s.pinned;
@@ -6276,6 +6542,7 @@ impl Workspace {
                 match loaded {
                     Err(e) => self.status = e,
                     Ok((source, model)) => {
+                        self.cancel();
                         self.checkpoint("model import");
                         let mut cleared_manual = false;
                         if source != self.source {
@@ -6285,8 +6552,12 @@ impl Workspace {
                             self.assign_mode = false;
                         }
                         self.docs[self.active].mixture = None;
+                        self.docs[self.active].isolated = None;
                         self.component = None;
-                        self.simulation.model = Some(model);
+                        self.simulation = crate::simulation::Draft {
+                            model: Some(model),
+                            ..Default::default()
+                        };
                         self.tab = Tab::Structure;
                         self.tool = Tool::Zoom;
                         self.closed = false;
@@ -6305,6 +6576,19 @@ impl Workspace {
                 if self.molecule.is_none() {
                     return Task::none();
                 }
+                if self.docs[self.active]
+                    .analysis
+                    .as_deref()
+                    .is_some_and(Analysis::has_locks)
+                    || self.simulation.model.as_ref().is_some_and(|m| {
+                        m.start.spins.iter().any(|s| s.pinned)
+                            || m.start.couplings.iter().any(|j| j.sigma_hz == 0.)
+                    })
+                {
+                    self.status =
+                        "Unlock the parameters before starting a new fragment search.".into();
+                    return Task::none();
+                }
                 let spectrum = self.docs[self.active].spectrum.clone();
                 if self.busy.is_some()
                     || !matches!(spectrum.axes.as_slice(), [axis] if axis.nucleus == "1H")
@@ -6318,7 +6602,7 @@ impl Workspace {
                 let y: Vec<_> = spectrum.data.iter().map(|c| c.re).collect();
                 let source = self.source.clone();
                 return self.run_worker(
-                    "Finding proton fragment",
+                    FRAGMENT_SEARCH,
                     renmr::worker::Job::FindFragment {
                         source,
                         ppm,
@@ -6375,10 +6659,33 @@ impl Workspace {
                 if self.docs[self.active].spectrum.axes.len() != 1 || self.busy.is_some() {
                     return Task::none();
                 }
-                let Some(m) = self.molecule.clone() else {
-                    return Task::none();
-                };
                 let d = &self.docs[self.active];
+                if shared
+                    && (self.simulation.model.is_some()
+                        || !self.simulation.edits.is_empty()
+                        || d.analysis.as_deref().is_some_and(|a| !a.can_replay()))
+                {
+                    self.status =
+                        "Refine the current model before replaying a fit without locks.".into();
+                    return Task::none();
+                }
+                let Some(m) = self.molecule.clone() else {
+                    if !automatic || !d.proton_absorption() || d.mixture.is_some() {
+                        return Task::none();
+                    }
+                    return self.run_worker(
+                        "Inferring provisional proton groups",
+                        renmr::worker::Job::InferProtons {
+                            spectrum: renmr::worker::DatasetWire::from_dataset(&d.spectrum),
+                        },
+                        |res| match res {
+                            renmr::worker::JobResult::InferProtons(fit) => {
+                                Ok(Work::Provisional(Arc::from(fit)))
+                            }
+                            _ => Err("Unexpected background worker result.".into()),
+                        },
+                    );
+                };
                 let s = d.spectrum.clone();
                 let prior = d.analysis.clone();
                 let all = self.spectra();
@@ -6396,7 +6703,7 @@ impl Workspace {
                         .map(|ds| renmr::worker::DatasetWire::from_dataset(ds))
                         .collect();
                     return self.run_worker(
-                        "Assigning and fitting proton multiplets",
+                        ASSIGNING,
                         renmr::worker::Job::AssignProtons {
                             source: text,
                             ppm,
@@ -6444,9 +6751,7 @@ impl Workspace {
                     model.start
                 };
                 let mut fit_prior = prediction.system.clone();
-                if !local
-                    && prior.as_ref().is_some_and(|a| a.local_error.is_some())
-                    && draft.model.is_none()
+                if !local && prior.as_ref().is_some_and(|a| a.local_error.is_some()) && model.local
                 {
                     // Carry split topology and locks over to the full fit,
                     // without using local ppm constraints as chemical priors.
@@ -6496,15 +6801,37 @@ impl Workspace {
                     prediction.system = fit_prior.clone();
                 }
                 for (s, start) in fit_prior.spins.iter_mut().zip(&initial.spins) {
+                    s.pinned = start.pinned;
                     if start.pinned {
                         s.ppm = start.ppm;
-                        s.pinned = true;
+                    }
+                }
+                for (j, start) in fit_prior.couplings.iter_mut().zip(&initial.couplings) {
+                    if start.sigma_hz == 0. {
+                        j.hz = start.hz;
+                        j.sigma_hz = 0.;
                     }
                 }
                 let ppm: Vec<_> = (0..a.points).map(|i| a.ppm(i)).collect();
                 let y: Vec<_> = s.data.iter().map(|c| c.re).collect();
                 let job = if local {
-                    prediction.system = spin::local_prior(&initial);
+                    // The worker applies constraints from the actual start. Keep
+                    // the unlocked spreads separately so locks can be released
+                    // even after a local fit at J = 0.
+                    let mut local_prior = spin::local_prior(&initial);
+                    for s in &mut local_prior.spins {
+                        s.pinned = false;
+                    }
+                    for (j, original) in local_prior
+                        .couplings
+                        .iter_mut()
+                        .zip(&prediction.system.couplings)
+                    {
+                        if j.sigma_hz == 0. {
+                            j.sigma_hz = original.sigma_hz;
+                        }
+                    }
+                    prediction.system = local_prior;
                     renmr::worker::Job::FitNear {
                         initial: initial.clone(),
                         ppm: ppm.clone(),
@@ -6556,7 +6883,7 @@ impl Workspace {
                         }
                     }
                 };
-                return self.run_worker("Fitting quantum spin system", job, move |res| {
+                return self.run_worker(REFINING, job, move |res| {
                     let (fit, checks) = match res {
                         renmr::worker::JobResult::Fit { fit, checks } => (*fit, checks),
                         _ => return Err("Unexpected background worker result.".into()),
@@ -6597,7 +6924,9 @@ impl Workspace {
                 if id != self.job {
                     return Task::none();
                 }
-                let pending = std::mem::take(&mut self.pending);
+                let mut pending = std::mem::take(&mut self.pending);
+                let dropped_proton = self.dropped_proton.take();
+                let mut loaded = false;
                 self.busy = None;
                 match r {
                     Err(e) => {
@@ -6624,11 +6953,41 @@ impl Workspace {
                         self.overlays.clear();
                         self.cache.clear();
                     }
+                    Ok(Work::Provisional(fit)) => {
+                        self.checkpoint("provisional proton groups");
+                        self.status = if fit.groups.is_empty() {
+                            "No unique groups found. Review unresolved signals or add a structure."
+                                .into()
+                        } else {
+                            format!(
+                                "{} provisional groups · {} unresolved · {:.1}% full residual",
+                                fit.groups.len(),
+                                fit.unassigned_ppm.len(),
+                                fit.relative_error * 100.
+                            )
+                        };
+                        self.docs[self.active].isolated = None;
+                        self.docs[self.active].provisional = Some(fit);
+                        self.sheet = Sheet::Simulation;
+                        self.sheet_hidden = false;
+                        self.tab = Tab::Structure;
+                        self.closed = false;
+                        self.assign_mode = false;
+                        self.tool = Tool::Zoom;
+                        self.phase_preview = None;
+                        self.hide_simulation = false;
+                        self.hide_residual = false;
+                        self.stack_order.clear();
+                        self.overlays.clear();
+                        self.cache.clear();
+                    }
                     Ok(Work::Mixture(result, library)) => {
                         self.checkpoint("mixture fit");
                         self.spin_library = Some(library);
                         self.component = None;
                         self.closed = false;
+                        self.docs[self.active].provisional = None;
+                        self.docs[self.active].isolated = None;
                         self.docs[self.active].mixture = Some(result);
                         self.hide_simulation = false;
                         self.hide_residual = false;
@@ -6677,11 +7036,18 @@ impl Workspace {
                             }
                         }
                         let index = self.docs.len();
+                        let first =
+                            dropped_proton
+                                .filter(|_| errors.is_empty())
+                                .unwrap_or_else(|| {
+                                    index + docs.iter().position(|d| d.fit_on_select).unwrap_or(0)
+                                });
                         self.docs.extend(docs);
                         self.stack_order.clear();
                         self.overlays.clear();
                         self.stack = StackSettings::default();
-                        self.select(index);
+                        self.select(first);
+                        loaded = true;
                         self.tab = if self.docs.len() > 1 {
                             Tab::Experiments
                         } else {
@@ -6800,7 +7166,12 @@ impl Workspace {
                         self.status = parts.join(" · ");
                         return iced::widget::operation::focus("results-list");
                     }
-                    Ok(Work::Fit(a)) => {
+                    Ok(Work::Fit(mut a)) => {
+                        let reference_warning =
+                            a.fit.reference_warning(&self.docs[self.active].spectrum);
+                        if let Some(w) = &reference_warning {
+                            Arc::make_mut(&mut a).fit.warnings.push(w.clone());
+                        }
                         self.checkpoint("spin fit");
                         self.hide_simulation = false;
                         self.hide_residual = false;
@@ -6838,6 +7209,10 @@ impl Workspace {
                             "Fit complete. Review residual and assignments."
                         }
                         .into();
+                        if reference_warning.is_some() {
+                            self.status
+                                .push_str(" Check the singlet at the reference position.");
+                        }
                         if self.docs[self.active].replace_analysis(Some(a)) {
                             self.status
                                 .push_str(" Confirm the reference again for this fit.");
@@ -6850,8 +7225,19 @@ impl Workspace {
                         self.results = Some(s)
                     }
                 }
-                if !pending.is_empty() {
-                    return self.update(Msg::Picked(Ok(pending)));
+                if let Some((dropped, files)) = pending.pop_front() {
+                    let keep = loaded && dropped && self.docs[self.active].fit_on_select;
+                    let task = self.update(if dropped {
+                        Msg::Dropped(Ok(files))
+                    } else {
+                        Msg::Picked(Ok(files))
+                    });
+                    self.pending = pending;
+                    self.dropped_proton = keep.then_some(self.active);
+                    return task;
+                }
+                if loaded && self.take_dropped_fit() {
+                    return self.update(Msg::Fit);
                 }
             }
             Msg::SaveStudy => match crate::project::prepare_save(self) {
@@ -6912,7 +7298,10 @@ impl Workspace {
                 Err(e) => self.status = e,
             },
             Msg::Saved(Ok(name)) => self.status = format!("Saved {name}"),
-            Msg::Picked(Err(e)) | Msg::Pasted(Err(e)) | Msg::Saved(Err(e)) => self.status = e,
+            Msg::Picked(Err(e))
+            | Msg::Dropped(Err(e))
+            | Msg::Pasted(Err(e))
+            | Msg::Saved(Err(e)) => self.status = e,
             Msg::SiStyle(style) => {
                 self.si_options.style = style;
                 self.status.clear();

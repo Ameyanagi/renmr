@@ -8,8 +8,8 @@
 //! to it. This retains conditional splittings and exact internal strong
 //! coupling while neglecting the transverse part of crossing couplings and
 //! the evolution of external spins during detection.
+use super::LineCache;
 use super::{Hamiltonian, Line, MAX_BLOCK, MAX_STATES, Result, Sector, System, component};
-use std::cell::RefCell;
 
 // Bound external secular configurations, total cubic Jacobi work
 // (`conditions * sum(block_size^3)`), and rendered transition count
@@ -25,34 +25,12 @@ const LINE_MERGE_HZ: f64 = 0.02;
 const STRONG_MERGE_RATIO: f64 = 0.04;
 const VIRTUAL_STRONG_RATIO: f64 = 0.10;
 
-#[derive(Clone)]
-struct CacheEntry {
-    mhz: f64,
-    params: Vec<f64>,
-    lines: Vec<Line>,
-}
-
-impl Default for CacheEntry {
-    fn default() -> Self {
-        Self {
-            mhz: f64::NAN,
-            params: Vec::new(),
-            lines: Vec::new(),
-        }
-    }
-}
-
 pub(super) struct Cluster {
     sites: Vec<usize>,
     sectors: Vec<Sector>,
     neighbors: Vec<Neighbor>,
     conditions: usize,
-    /// Sorted unique parameter indices affecting this cluster (internal shifts,
-    /// internal couplings, and crossing couplings).
-    dep_params: Vec<usize>,
-    /// Three-slot LRU cache for total (`selected == None`) lines: keeps the
-    /// base point hot across ±δ coordinate steps and Gauss-Newton columns.
-    cache: RefCell<[CacheEntry; 3]>,
+    cache: LineCache,
 }
 
 struct Neighbor {
@@ -398,12 +376,7 @@ fn build_clusters(system: &System, groups: Vec<Vec<usize>>) -> Result<Vec<Cluste
             sectors,
             neighbors,
             conditions,
-            dep_params,
-            cache: RefCell::new([
-                CacheEntry::default(),
-                CacheEntry::default(),
-                CacheEntry::default(),
-            ]),
+            cache: LineCache::new(dep_params),
         });
     }
     Ok(clusters)
@@ -470,24 +443,8 @@ impl Cluster {
         if selected.is_some_and(|i| !self.sites.contains(&i)) {
             return Ok(());
         }
-        if selected.is_none() {
-            let mut cache = self.cache.borrow_mut();
-            let matches = |entry: &CacheEntry| {
-                entry.mhz == mhz
-                    && entry.params.len() == self.dep_params.len()
-                    && self
-                        .dep_params
-                        .iter()
-                        .zip(&entry.params)
-                        .all(|(&p, &v)| local[p] == v)
-            };
-            if let Some(hit) = cache.iter().position(matches) {
-                if hit > 0 {
-                    cache[..=hit].rotate_right(1);
-                }
-                lines.extend_from_slice(&cache[0].lines);
-                return Ok(());
-            }
+        if selected.is_none() && self.cache.load(mhz, local, lines) {
+            return Ok(());
         }
         let start_len = lines.len();
         // Snapshot the unmodified shift values of this cluster's sites so we
@@ -525,15 +482,7 @@ impl Cluster {
         }
         merge_cluster_lines(lines, start_len, LINE_MERGE_HZ / mhz);
         if selected.is_none() {
-            let mut cache = self.cache.borrow_mut();
-            cache.rotate_right(1);
-            cache[0].mhz = mhz;
-            cache[0].params.clear();
-            cache[0]
-                .params
-                .extend(self.dep_params.iter().map(|&p| local[p]));
-            cache[0].lines.clear();
-            cache[0].lines.extend_from_slice(&lines[start_len..]);
+            self.cache.save(mhz, local, &lines[start_len..]);
         }
         Ok(())
     }
@@ -821,7 +770,7 @@ mod tests {
         // exact solver serves as a reference under identical parameters.
         let q = Hamiltonian {
             isolated: vec![],
-            sectors: vec![],
+            exact: vec![],
             clusters: legacy_5_nuclei_partition(&s, &[0, 1, 2], 500.).unwrap(),
         };
         let x: Vec<_> = (0..3201)

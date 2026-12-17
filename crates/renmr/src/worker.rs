@@ -19,6 +19,7 @@ pub struct DatasetWire {
     pub processed: bool,
     pub assumed_tms_ppm: Option<f64>,
     pub mixed_sign: Option<bool>,
+    pub proton_irradiation: Option<crate::ProtonIrradiation>,
     pub warnings: Vec<String>,
     pub re: Vec<f64>,
     pub im: Vec<f64>,
@@ -35,6 +36,7 @@ impl DatasetWire {
             processed: ds.processed,
             assumed_tms_ppm: ds.assumed_tms_ppm,
             mixed_sign: ds.mixed_sign,
+            proton_irradiation: ds.proton_irradiation,
             warnings: ds.warnings.clone(),
             re: ds.data.iter().map(|z| z.re).collect(),
             im: if has_im {
@@ -68,6 +70,7 @@ impl DatasetWire {
             processed: self.processed,
             assumed_tms_ppm: self.assumed_tms_ppm,
             mixed_sign: self.mixed_sign,
+            proton_irradiation: self.proton_irradiation,
             warnings: self.warnings,
         }
     }
@@ -85,6 +88,9 @@ pub struct FitCheckRequest {
 /// CPU-intensive library jobs that execute off the UI thread.
 #[derive(Clone, Debug)]
 pub enum Job {
+    InferProtons {
+        spectrum: DatasetWire,
+    },
     AssignProtons {
         source: String,
         ppm: Vec<f64>,
@@ -147,6 +153,7 @@ pub enum Job {
 /// Result returned from executing a [`Job`].
 #[derive(Clone, Debug)]
 pub enum JobResult {
+    InferProtons(Box<spin::ProvisionalFit>),
     AssignProtons {
         assignment: Box<spin::ProtonAssignment>,
         checks: Option<Result<case::Candidate>>,
@@ -177,6 +184,10 @@ fn run_check(req: FitCheckRequest, fit: &spin::Fit) -> Result<case::Candidate> {
 /// Execute a compute job directly using the supplied cancellation predicate.
 pub fn run(job: Job, cancelled: impl Fn() -> bool) -> Result<JobResult> {
     match job {
+        Job::InferProtons { spectrum } => {
+            let fit = spin::infer_protons(&spectrum.into_dataset(), cancelled)?;
+            Ok(JobResult::InferProtons(Box::new(fit)))
+        }
         Job::AssignProtons {
             source,
             ppm,
@@ -238,8 +249,18 @@ pub fn run(job: Job, cancelled: impl Fn() -> bool) -> Result<JobResult> {
             freq_mhz,
             check,
         } => {
-            let fit = spin::refine_assignment_with_cancel(
-                &prior, &initial, &ppm, &y, freq_mhz, cancelled,
+            let ties = check
+                .as_ref()
+                .and_then(|req| {
+                    (req.prediction.system.spins.len() == prior.spins.len()
+                        && req.prediction.system.couplings.len() == prior.couplings.len())
+                    .then(|| structure::parse(&req.source).ok())
+                    .flatten()
+                    .map(|mol| mol.internal_symmetry(&req.prediction))
+                })
+                .unwrap_or_default();
+            let fit = spin::refine_assignment_with_ties(
+                &prior, &initial, &ties, &ppm, &y, freq_mhz, cancelled,
             )?;
             let checks = check.map(|req| run_check(req, &fit));
             Ok(JobResult::Fit {
@@ -408,6 +429,8 @@ struct DatasetHeader {
     processed: bool,
     assumed_tms_ppm: Option<f64>,
     mixed_sign: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proton_irradiation: Option<crate::ProtonIrradiation>,
     warnings: Vec<String>,
     re: SlabRef,
     im: SlabRef,
@@ -423,6 +446,7 @@ impl DatasetHeader {
             processed: ds.processed,
             assumed_tms_ppm: ds.assumed_tms_ppm,
             mixed_sign: ds.mixed_sign,
+            proton_irradiation: ds.proton_irradiation,
             warnings: ds.warnings.clone(),
             re: slab.push(&ds.re),
             im: slab.push(&ds.im),
@@ -438,6 +462,7 @@ impl DatasetHeader {
             processed: self.processed,
             assumed_tms_ppm: self.assumed_tms_ppm,
             mixed_sign: self.mixed_sign,
+            proton_irradiation: self.proton_irradiation,
             warnings: self.warnings,
             re: slab.read(self.re)?,
             im: slab.read(self.im)?,
@@ -555,6 +580,9 @@ impl FitCheckHeader {
 
 #[derive(Serialize, Deserialize)]
 enum JobHeader {
+    InferProtons {
+        spectrum: DatasetHeader,
+    },
     AssignProtons {
         source: String,
         ppm: SlabRef,
@@ -617,6 +645,11 @@ enum JobHeader {
 
 #[derive(Serialize, Deserialize)]
 enum ResultHeader {
+    InferProtons {
+        fit: Box<spin::ProvisionalFit>,
+        simulated: SlabRef,
+        residual: SlabRef,
+    },
     AssignProtons {
         assignment: Box<spin::ProtonAssignment>,
         traces: FitTraces,
@@ -647,6 +680,9 @@ enum ResultHeader {
 pub fn encode_job(job: &Job) -> Result<Vec<u8>> {
     let mut slab = SlabWriter::default();
     let header = match job {
+        Job::InferProtons { spectrum } => JobHeader::InferProtons {
+            spectrum: DatasetHeader::pack(spectrum, &mut slab),
+        },
         Job::AssignProtons {
             source,
             ppm,
@@ -768,6 +804,9 @@ pub fn encode_job(job: &Job) -> Result<Vec<u8>> {
 pub fn decode_job(frame: &[u8]) -> Result<Job> {
     let (header, slab) = unpack_frame::<JobHeader>(frame)?;
     Ok(match header {
+        JobHeader::InferProtons { spectrum } => Job::InferProtons {
+            spectrum: spectrum.unpack(&slab)?,
+        },
         JobHeader::AssignProtons {
             source,
             ppm,
@@ -887,6 +926,17 @@ pub fn decode_job(frame: &[u8]) -> Result<Job> {
 pub fn encode_result(outcome: Result<JobResult>) -> Result<Vec<u8>> {
     let mut slab = SlabWriter::default();
     let header: Result<ResultHeader> = outcome.map(|res| match res {
+        JobResult::InferProtons(mut fit) => {
+            let simulated = slab.push(&fit.simulated);
+            let residual = slab.push(&fit.residual);
+            fit.simulated.clear();
+            fit.residual.clear();
+            ResultHeader::InferProtons {
+                fit,
+                simulated,
+                residual,
+            }
+        }
         JobResult::AssignProtons {
             mut assignment,
             checks,
@@ -945,6 +995,15 @@ pub fn encode_result(outcome: Result<JobResult>) -> Result<Vec<u8>> {
 pub fn decode_result(frame: &[u8]) -> Result<JobResult> {
     let (header, slab) = unpack_frame::<Result<ResultHeader>>(frame)?;
     match header? {
+        ResultHeader::InferProtons {
+            mut fit,
+            simulated,
+            residual,
+        } => {
+            fit.simulated = slab.read(simulated)?;
+            fit.residual = slab.read(residual)?;
+            Ok(JobResult::InferProtons(fit))
+        }
         ResultHeader::AssignProtons {
             mut assignment,
             traces,
@@ -1006,8 +1065,8 @@ mod tests {
     use super::*;
     use crate::Mode;
 
-    fn synthetic_singlet_dataset(ppm_center: f64) -> Dataset {
-        let n = 1024;
+    fn synthetic_singlet_dataset(n: usize) -> Dataset {
+        let ppm_center = 3.30;
         let width_hz = 2000.0;
         let freq = 400.0;
         let axis = Axis {
@@ -1039,8 +1098,53 @@ mod tests {
     }
 
     #[test]
+    fn provisional_proton_frame_keeps_both_traces_in_the_binary_slab() {
+        let mut ds = synthetic_singlet_dataset(8192);
+        ds.proton_irradiation = Some(crate::ProtonIrradiation::OffsetHz(-287.));
+        let job = Job::InferProtons {
+            spectrum: DatasetWire::from_dataset(&ds),
+        };
+        let request = encode_job(&job).unwrap();
+        let Job::InferProtons { spectrum } = decode_job(&request).unwrap() else {
+            panic!("expected provisional proton request");
+        };
+        assert_eq!(
+            spectrum.into_dataset().proton_irradiation,
+            Some(crate::ProtonIrradiation::OffsetHz(-287.))
+        );
+        let response = execute_frame(&request);
+        let (header, slab) = unpack_frame::<Result<ResultHeader>>(&response).unwrap();
+        let ResultHeader::InferProtons { fit, .. } = header.unwrap() else {
+            panic!("expected provisional proton fit");
+        };
+        assert!(fit.simulated.is_empty() && fit.residual.is_empty());
+        assert_eq!(slab.bytes.len(), 2 * ds.data.len() * size_of::<f64>());
+        let JobResult::InferProtons(fit) = decode_result(&response).unwrap() else {
+            panic!("expected provisional proton fit");
+        };
+        let direct = spin::infer_protons(&ds, || false).unwrap();
+        assert_eq!(fit.groups.len(), 1);
+        assert!((fit.groups[0].system.spins[0].ppm - 3.30).abs() < 0.01);
+        assert_eq!(fit.unassigned_ppm, direct.unassigned_ppm);
+        assert_eq!(fit.relative_error, direct.relative_error);
+        assert_eq!(fit.simulated, direct.simulated);
+        assert_eq!(fit.residual, direct.residual);
+        assert_eq!(fit.warnings, direct.warnings);
+        assert!(decode_result(&response[..response.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn provisional_proton_job_honors_cancellation() {
+        let job = Job::InferProtons {
+            spectrum: DatasetWire::from_dataset(&synthetic_singlet_dataset(8192)),
+        };
+        let error = run(job, || true).unwrap_err();
+        assert!(error.to_lowercase().contains("cancel"), "{error}");
+    }
+
+    #[test]
     fn worker_frame_round_trips_fit_assign_compare_mixture_and_non_finite() {
-        let ds = synthetic_singlet_dataset(3.30);
+        let ds = synthetic_singlet_dataset(1024);
         let a = &ds.axes[0];
         let ppm: Vec<f64> = (0..a.points).map(|i| a.ppm(i)).collect();
         let y: Vec<f64> = ds.data.iter().map(|z| z.re).collect();

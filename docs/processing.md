@@ -189,8 +189,8 @@ Open **Process** and look for the **A inside a circular arrow**. Blue means you 
 | Baseline correction | Enable correction and restore default flexibility. In 1D this also selects Robust. |
 | Zero fill | Restore 2× zero filling. |
 | Line broadening | Use the default exponential window of 0.15 Hz for ¹H, 1 Hz for ¹³C or 0 Hz additional broadening for 2D. |
-| Automatic TMS reference | Clear the direct offset and run the TMS check for eligible ¹H data in CDCl₃. |
-| Shift offset | Clear only the indicated axis offset. The TMS setting stays as selected. |
+| Automatic ¹H reference | Clear the direct offset and [check for TMS in CDCl₃ or DSS in D₂O](references.md). |
+| Shift offset | Clear only the indicated axis offset. The automatic reference setting stays as selected. |
 
 The Auto controls in the results table act immediately. They restore the 2% cross-peak threshold or return signal integrals to area ratios with an automatically chosen reference. An automatic area of 1.00 has no assigned proton count.
 
@@ -216,6 +216,10 @@ Drag upward to increase the angle and downward to decrease it. The degree fields
 [![A first-order phase adjustment shown in orange, pivoted at 4.208 ppm](images/pivot.png)](images/pivot.png)
 
 A real-only spectrum has no measured quadrature channel for this correction. Reopen the original FID. Changing only 1D display broadening preserves the automatic phase estimate.
+
+On raw ¹H data, the automatic estimate can leave a strongly dispersive line. ReNMR checks whether the complex peak center supports a phase change suggested by the line wings. If this changes the estimate, the processing warning asks you to check a second peak. A negative peak alone is insufficient evidence for this correction.
+
+Selective irradiation can distort the strongest feature. When a VNMR proton acquisition identifies the irradiation frequency, ReNMR checks the phase against isolated lines outside that band. It keeps the original estimate when those lines disagree. Review the phase away from the irradiated line and check an ordinary spectrum before assigning splittings.
 
 ## Inspect a weak ³¹P or ¹⁹F acquisition
 

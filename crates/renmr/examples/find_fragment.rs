@@ -19,7 +19,7 @@ fn main() -> Result<()> {
     let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
     let measured: Vec<_> = spectrum.data.iter().map(|z| z.re).collect();
     let result = spin::assign_protons(&molecule, &ppm, &measured, mhz, || false)?;
-    let (mode, initial, fit, alternative, window) = match result {
+    let (mode, initial, mut fit, alternative, window) = match result {
         spin::ProtonAssignment::Whole { prediction, fit } => ("whole", prediction, fit, None, None),
         spin::ProtonAssignment::Local(f) => (
             "fragment",
@@ -29,6 +29,7 @@ fn main() -> Result<()> {
             Some(f.window_error),
         ),
     };
+    fit.warnings.extend(fit.reference_warning(&spectrum));
     let sites: Vec<_> = fit
         .system
         .spins

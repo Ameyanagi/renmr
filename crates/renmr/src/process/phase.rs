@@ -169,7 +169,7 @@ fn separated(mut found: Vec<Line>, spacing: f64) -> Vec<Line> {
     chosen
 }
 
-fn wrap(x: f64, period: f64) -> f64 {
+pub(super) fn wrap(x: f64, period: f64) -> f64 {
     (x + period / 2.).rem_euclid(period) - period / 2.
 }
 
@@ -207,7 +207,7 @@ fn coherent(data: &[C]) -> [f64; 2] {
 // symmetric difference removes a constant offset. Subtracting half the
 // difference at 2d also removes a linear background. Trust this estimate
 // only where the scaled difference is nearly constant across an octave.
-fn wings(data: &[C], found: &[Line]) -> Option<[f64; 2]> {
+fn wings(data: &[C], found: &[Line]) -> Option<([f64; 2], f64)> {
     let n = data.len();
     let mut choices = Vec::new();
     for l in found.iter().take(48) {
@@ -238,12 +238,12 @@ fn wings(data: &[C], found: &[Line]) -> Option<[f64; 2]> {
     }
     let lines = separated(choices, 2.);
     let phase = regress(&lines, false)?;
-    corroborated(&lines, phase).then_some(phase)
+    Some((phase, agreement(&lines, phase)))
 }
 
-// Require matching phases in several separate groups, with a substantial
-// span. An isolated strong line cannot establish the first-order phase.
-fn corroborated(lines: &[Line], [a, b]: [f64; 2]) -> bool {
+// Fraction of line weight supporting the ramp. Require matching phases in
+// several separate groups over a substantial span even for a trial phase.
+fn agreement(lines: &[Line], [a, b]: [f64; 2]) -> f64 {
     let (mut good, mut total) = (0., 0.);
     let mut count = 0;
     let (mut lo, mut hi) = (1f64, -1f64);
@@ -258,7 +258,11 @@ fn corroborated(lines: &[Line], [a, b]: [f64; 2]) -> bool {
         }
         total += l.weight;
     }
-    count >= 4 && hi - lo > 0.15 && good > total * 0.8
+    if count >= 4 && hi - lo > 0.15 {
+        good / total
+    } else {
+        0.
+    }
 }
 
 /// Estimate in radians at the carrier and across the entire sweep. Signed
@@ -269,6 +273,7 @@ pub(super) fn estimate(
     data: &[C],
     signed: bool,
     retained_fraction: Option<f64>,
+    ordinary_proton_width_hz: Option<f64>,
     warnings: &mut Vec<String>,
 ) -> crate::Result<Option<[f64; 2]>> {
     let found = lines(data, retained_fraction);
@@ -298,21 +303,31 @@ pub(super) fn estimate(
     // A phase can reduce the negative residual just by hiding broad wings
     // in the baseline. Prefer an independently supported phase over that
     // score. When both methods agree internally, compare their residuals.
-    let global = match (corroborated(&found, local), wings(data, &found)) {
-        (true, None) => return Ok(Some(local)),
-        (false, Some(tails)) => return Ok(Some(tails)),
-        (true, Some(tails)) => tails,
-        (false, None) => coherent(data),
+    let reliable = agreement(&found, local) > 0.8;
+    let wing_fit = wings(data, &found);
+    let (global, alternative) = match wing_fit {
+        Some((tails, support)) if support > 0.8 => {
+            if !reliable {
+                return Ok(Some(tails));
+            }
+            (tails, None)
+        }
+        _ if reliable => return Ok(Some(local)),
+        // A dominant singlet can determine the coherent moment almost
+        // alone. Keep a wing fit with at least half the usual support as
+        // a third trial when neither regression is conclusive.
+        tails => (coherent(data), tails.filter(|(_, support)| *support >= 0.4)),
     };
     let discrepancy = found
         .iter()
         .map(|l| wrap(local[0] - global[0] + l.x * (local[1] - global[1]), TAU).abs())
         .fold(0., f64::max);
-    if discrepancy < 0.02 {
+    let similar = discrepancy < 0.02;
+    if similar && alternative.is_none() {
         return Ok(Some(local));
     }
-    // Use the same robust real-channel background for both trials, regardless
-    // of the final display settings. Neither trial overwrites the input.
+    // Use the same robust real-channel background for every trial,
+    // regardless of the final display settings.
     let cost = |[a, b]: [f64; 2]| -> crate::Result<f64> {
         let mut trial = data.to_vec();
         super::rotate(&mut trial, a, b);
@@ -320,7 +335,27 @@ pub(super) fn estimate(
         Ok(trial.iter().map(|z| z.re.min(0.).powi(2)).sum())
     };
     let (l, g) = (cost(local)?, cost(global)?);
-    let choice = if g < 0.90 * l { global } else { local };
+    // The weaker consensus must halve negative power against both fits.
+    if let Some((tails, _)) = alternative
+        && cost(tails)? < 0.5 * l.min(g)
+    {
+        return Ok(Some(tails));
+    }
+    let choice = if !similar && g < 0.90 * l {
+        global
+    } else {
+        local
+    };
+    if let Some(width) = ordinary_proton_width_hz
+        && let Some((tails, support)) = wing_fit
+        && support < 0.4
+        && super::proton_phase::supports_wings(data, width, choice, tails)
+    {
+        warnings.push(
+            "Automatic phase uncertain. Revised using ¹H line wings and the nearby peak center. Check polarity and phase away from that peak.".into()
+        );
+        return Ok(Some(tails));
+    }
     if discrepancy > 0.35 && g.min(l) > 0.7 * g.max(l) {
         warnings.push(
             "Automatic phase estimates disagree. Check strong lines at both ends of the spectrum."

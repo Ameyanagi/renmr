@@ -64,8 +64,19 @@ pub fn workspace_report(w: &Workspace) -> (String, Vec<u8>) {
     let mut report = text_report(d, &w.source, w.results.as_ref(), Some(w));
     if let Some(m) = &d.mixture {
         let fit = &m.fit;
-        writeln!(report, "\nIndependent reference mixture · provisional\nFixed internal shift differences and J. Shift bound ±{} ppm. Relative residual {:.4}%.\nSignal scales depend on acquisition and are not calibrated concentrations.",
+        let model = if fit.refinement.as_ref().is_some_and(|r| r.adjusted) {
+            "Refined internal shifts and J. Shift is the mean displacement of the sites."
+        } else {
+            "Fixed internal shift differences and J."
+        };
+        writeln!(report, "\nIndependent reference mixture · provisional\n{model} Shift bound ±{} ppm. Relative residual {:.4}%.\nSignal scales depend on acquisition and are not calibrated concentrations.",
             m.max_shift_ppm,100.*fit.relative_error).unwrap();
+        if let Some(r) = &fit.refinement {
+            writeln!(report, "Common forward phase {:+.4}°. Fixed reference residual {:.4}%. Measured samples unchanged.",
+                r.phase_deg, 100. * r.rigid_relative_error).unwrap();
+        } else if m.refine_profiles {
+            report.push_str("Tested phase and drift. Retained fixed references.\n");
+        }
         report.push_str("Reference\tEvidence\tScale\tShift (ppm)\tFWHM (Hz)\n");
         for (name, c) in m.names.iter().zip(&fit.components) {
             write!(report, "{name}\t{:?}", c.evidence).unwrap();
@@ -73,6 +84,27 @@ pub fn workspace_report(w: &Workspace) -> (String, Vec<u8>) {
                 write!(report, "\t{scale}\t{}\t{}", c.shift_ppm, c.linewidth_hz).unwrap();
             }
             report.push('\n');
+        }
+        if let Some(r) = &fit.refinement
+            && r.adjusted
+        {
+            report.push_str("Reference\tParameter\tOriginal\tFit\n");
+            for (i, model) in r.systems.iter().enumerate() {
+                let Some(system) = model else { continue };
+                let name = &m.names[i];
+                let labels = &m.site_labels[i];
+                for ((a, b), label) in m.systems[i].spins.iter().zip(&system.spins).zip(labels) {
+                    writeln!(report, "{name}\t{label} (ppm)\t{}\t{}", a.ppm, b.ppm).unwrap();
+                }
+                for (a, b) in m.systems[i].couplings.iter().zip(&system.couplings) {
+                    writeln!(
+                        report,
+                        "{name}\tJ {}–{} (Hz)\t{}\t{}",
+                        labels[b.a], labels[b.b], a.hz, b.hz
+                    )
+                    .unwrap();
+                }
+            }
         }
         if let Some(ppm) = fit.unexplained_ppm {
             writeln!(
@@ -818,12 +850,22 @@ fn csv(d: &Document, mixture: Option<&renmr::spin::MixtureFit>) -> String {
             "ppm,measured,mixture_fit,residual,baseline\n"
         } else if d.analysis.is_some() {
             "ppm,measured,simulated,residual\n"
+        } else if d.provisional.is_some() {
+            "ppm,measured,provisional_fit,residual\n"
         } else {
             "ppm,measured\n"
         });
         if d.coupled.result.is_some() && mixture.is_none() {
             out.pop();
             out.push_str(",window_fit,window_residual,window_baseline\n");
+        }
+        let isolated = d
+            .isolated
+            .as_ref()
+            .filter(|_| mixture.is_some() == d.mixture.is_some());
+        if isolated.is_some() {
+            out.pop();
+            out.push_str(",with_unassigned_lines,combined_residual\n");
         }
         for (i, z) in s.data.iter().enumerate() {
             write!(out, "{},{}", x.ppm(i), z.re).unwrap();
@@ -836,6 +878,8 @@ fn csv(d: &Document, mixture: Option<&renmr::spin::MixtureFit>) -> String {
                 .unwrap();
             } else if let Some(a) = &d.analysis {
                 write!(out, ",{},{}", a.fit.simulated[i], a.fit.residual[i]).unwrap();
+            } else if let Some(p) = &d.provisional {
+                write!(out, ",{},{}", p.simulated[i], p.residual[i]).unwrap();
             }
             if let Some(r) = d.coupled.result.as_ref().filter(|_| mixture.is_none()) {
                 if r.window.contains(&i)
@@ -851,6 +895,9 @@ fn csv(d: &Document, mixture: Option<&renmr::spin::MixtureFit>) -> String {
                 } else {
                     out.push_str(",,,");
                 }
+            }
+            if let Some(r) = isolated {
+                write!(out, ",{},{}", r.simulated[i], r.residual[i]).unwrap();
             }
             out.push('\n');
         }
@@ -1335,9 +1382,12 @@ fn text_report(
             write!(out, "   Auto phase {}", p.auto_phase).unwrap();
             if !d.raw.processed
                 && s.axes[0].nucleus == "1H"
-                && s.solvent.eq_ignore_ascii_case("CDCl3")
+                && matches!(
+                    renmr::reference::solvent_key(&s.solvent).as_str(),
+                    "cdcl3" | "d2o"
+                )
             {
-                write!(out, "   Auto TMS reference {}", p.auto_reference).unwrap();
+                write!(out, "   Auto ¹H reference {}", p.auto_reference).unwrap();
             }
         }
         if !d.raw.processed {
@@ -1898,6 +1948,67 @@ fn text_report(
             }
         }
     }
+    if let Some(r) = &d.isolated {
+        writeln!(out, "\nIsolated extra lines · {:.3}% combined residual\nUnassigned. Original simulation, assignments and coupling evidence unchanged.", 100. * r.relative_error).unwrap();
+        out.push_str("Main peak (ppm)\tFWHM (Hz)\tArea (intensity × Hz)\tGaussian fraction\tLocal residual (%)\tShared shoulder (Hz, ratio, anchor ppm)\n");
+        for line in &r.lines {
+            write!(
+                out,
+                "{:.6}\t{:.4}\t{:.8e}\t{:.4}\t{:.3}\t",
+                line.ppm,
+                line.linewidth_hz,
+                line.area,
+                line.gaussian_fraction,
+                100. * line.relative_error
+            )
+            .unwrap();
+            if let Some(s) = line.shoulder {
+                write!(
+                    out,
+                    "{:+.4}, {:.4}, {:.6}, {:.6}",
+                    s.displacement_hz, s.height_ratio, s.anchors_ppm[0], s.anchors_ppm[1]
+                )
+                .unwrap();
+            }
+            out.push('\n');
+        }
+    }
+    if let Some(p) = &d.provisional {
+        writeln!(out, "\nProvisional proton groups · {:.3}% full residual\nRelative counts only. Singlets have unit weight. No atom assignments or coupling signs.", 100. * p.relative_error).unwrap();
+        out.push_str("Group\tSite\tShift (ppm)\tRelative count\tFWHM (Hz)\tGaussian fraction\tArea per unit (intensity × Hz)\tLocal residual (%)\n");
+        for (i, group) in p.groups.iter().enumerate() {
+            let n = i + 1;
+            let system = &group.system;
+            for (k, s) in system.spins.iter().enumerate() {
+                writeln!(
+                    out,
+                    "{n}\t{}\t{:.6}\t{}\t{:.3}\t{:.4}\t{:.8e}\t{:.3}",
+                    k + 1,
+                    s.ppm,
+                    s.count,
+                    system.linewidth_hz,
+                    group.gaussian_fraction,
+                    group.scale,
+                    100. * group.relative_error
+                )
+                .unwrap();
+            }
+            for j in &system.couplings {
+                writeln!(
+                    out,
+                    "Group {n} · sites {}–{} · |J| {:.4} Hz",
+                    j.a + 1,
+                    j.b + 1,
+                    j.hz.abs()
+                )
+                .unwrap();
+            }
+        }
+        for ppm in &p.unassigned_ppm {
+            writeln!(out, "Unresolved signal\t{ppm:.6} ppm").unwrap();
+        }
+        warnings.extend(&p.warnings);
+    }
     if let Some(a) = &d.analysis {
         let fit = &a.fit;
         let pred = &a.prediction;
@@ -2099,6 +2210,15 @@ fn text_report(
                     (Some(reason), None) => format!("Candidate · {reason}"),
                     _ => "—".into(),
                 };
+                let review = if a.coupling_locked(k) {
+                    if review == "—" {
+                        "Fixed".into()
+                    } else {
+                        format!("Fixed · {review}")
+                    }
+                } else {
+                    review
+                };
                 writeln!(
                     out,
                     "{}–{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{review}",
@@ -2106,7 +2226,7 @@ fn text_report(
                     site(j.b),
                     p.hz,
                     init.hz,
-                    p.sigma_hz,
+                    if a.coupling_locked(k) { 0. } else { p.sigma_hz },
                     j.hz
                 )
                 .unwrap();
@@ -2696,6 +2816,9 @@ mod tests {
         });
         let d = Document {
             mixture: None,
+            provisional: None,
+            isolated: None,
+            fit_on_select: false,
             can_phase_1d: false,
             quality: None,
             parked: Default::default(),

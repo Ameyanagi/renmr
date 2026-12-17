@@ -1,6 +1,15 @@
-//! Blind ¹H assignment against BMRB metabolomics deposits.
+//! Structure-first ¹H assignment against BMRB metabolomics deposits.
 //!
 //! cargo run --locked --release -p renmr --example natural_products -- --sites sites.tsv fixtures/bmse*
+//!
+//! Add `--fits DIR` before the entry paths to write per-spectrum JSON
+//! containing the measured trace, all fitted shifts and couplings, simulated
+//! trace, residual and review warnings. Successful fits are exported before
+//! scoring even when no usable reference assignments exist.
+//! For a separate run with a documented internal standard, pass
+//! `--standard DSS` or `--standard TMS` for a batch sharing that preparation.
+//! The declaration can resolve a weak zero line when automatic referencing
+//! abstains. This example never infers the declaration from the answers.
 //!
 //! Pass individual entry directories or a panel containing bmse* directories.
 //! Accept fixtures (entry.mol, nmr/set01/1H, entry.str), split entries
@@ -9,7 +18,10 @@
 //! Keep explicit H and deposited 3D coordinates for the structure predictor.
 //! All fits finish before reading any STAR file. No alignment or carbon
 //! permutation is allowed. An unsupported input or reference is reported
-//! with a reason and zero denominator. Failed fits keep their references.
+//! with a reason and zero denominator. An unsupported reference keeps the
+//! fit diagnostics. Failed fits keep their references.
+//! Use scripts/summarize-structure-fits.py with stdout, --sites and --fits
+//! from the same run to check the scores and summarize the complete panel.
 //!
 //! Primary accuracy = sum(accurate) / sum(sites), also reported under the
 //! legacy code1_accurate / code1 headers. Each distinct uncontested code-1
@@ -46,7 +58,28 @@ struct Run {
     ms: f64,
 }
 
-fn run(dir: &Path) -> Result<Run> {
+#[derive(serde::Serialize)]
+struct FitExport<'a> {
+    entry: &'a str,
+    mode: &'a str,
+    fit_ms: f64,
+    frequency_mhz: f64,
+    solvent: &'a str,
+    reference: Option<&'a str>,
+    correction_ppm: f64,
+    phase_deg: Option<[f64; 2]>,
+    processing_warnings: &'a [String],
+    ppm: &'a [f64],
+    measured: &'a [f64],
+    prediction: &'a structure::Prediction,
+    fit: &'a spin::Fit,
+}
+
+fn run(
+    dir: &Path,
+    export: Option<&Path>,
+    standard: Option<process::ProtonStandard>,
+) -> Result<Run> {
     let entry = dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -85,13 +118,55 @@ fn run(dir: &Path) -> Result<Run> {
     if raw.processed || !matches!(raw.axes.as_slice(), [a] if a.nucleus == "1H") {
         return Err("Expected a raw 1D proton acquisition".into());
     }
-    let data = process::process(&raw, &Default::default())?;
+    let (mut data, phase_deg) = process::process_with_phase(&raw, &Default::default())?;
+    if let Some(standard) = standard
+        && let Some(r) = process::declared_proton_reference(&data, standard)
+    {
+        data.axes[0].center_ppm += r.offset_ppm;
+        data.assumed_tms_ppm = Some(r.target_ppm);
+        data.warnings.push(format!(
+            "Declared {} at {:.5} ppm. Referenced to 0 ppm using the sample declaration.",
+            r.standard, r.observed_ppm
+        ));
+    }
     let axis = &data.axes[0];
     let ppm: Vec<_> = (0..axis.points).map(|i| axis.ppm(i)).collect();
     let y: Vec<_> = data.data.iter().map(|s| s.re).collect();
     let start = Instant::now();
-    let assignment = spin::assign_protons(&molecule, &ppm, &y, axis.frequency_mhz, || false);
+    let mut assignment = spin::assign_protons(&molecule, &ppm, &y, axis.frequency_mhz, || false);
     let ms = start.elapsed().as_secs_f64() * 1000.;
+    if let (Some(folder), Ok(model)) = (export, &mut assignment) {
+        let (mode, prediction, fit) = match model {
+            spin::ProtonAssignment::Whole { prediction, fit } => ("whole", prediction, fit),
+            spin::ProtonAssignment::Local(f) => ("local", &mut f.start, &mut f.fit),
+        };
+        fit.warnings.extend(fit.reference_warning(&data));
+        let path = folder.join(format!("{entry}.json"));
+        let file = fs::File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut output = std::io::BufWriter::new(file);
+        serde_json::to_writer(
+            &mut output,
+            &FitExport {
+                entry,
+                mode,
+                fit_ms: ms,
+                frequency_mhz: axis.frequency_mhz,
+                solvent: &data.solvent,
+                reference: data.assumed_proton_standard(),
+                correction_ppm: axis.center_ppm - raw.axes[0].center_ppm,
+                phase_deg,
+                processing_warnings: &data.warnings,
+                ppm: &ppm,
+                measured: &y,
+                prediction,
+                fit,
+            },
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        output
+            .flush()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     // This independent check runs after a whole fit in the UI.
     let screen = if matches!(&assignment, Ok(spin::ProtonAssignment::Whole { .. })) {
         case::check(&mol, &[&data]).map_or_else(|_| "error".into(), |c| c.poor_match.to_string())
@@ -104,13 +179,13 @@ fn run(dir: &Path) -> Result<Run> {
         molecule,
         assignment,
         screen,
-        assumed_tms: data.assumed_tms_ppm.is_some(),
+        assumed_tms: data.assumed_proton_standard() == Some("TMS"),
         ms,
     })
 }
 
-// These BMRB tables have one whitespace-delimited row per line. Reject
-// other layouts, multiple loops or missing fields instead of guessing.
+// These BMRB tables have one row per line. A quoted Details field may
+// contain spaces. Reject other layouts or missing fields instead of guessing.
 fn rows<'a, const N: usize>(star: &'a str, fields: [&str; N]) -> Result<Vec<[&'a str; N]>> {
     let mut lines = star.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = fields[0];
@@ -134,11 +209,31 @@ fn rows<'a, const N: usize>(star: &'a str, fields: [&str; N]) -> Result<Vec<[&'a
             }
             return Ok(out);
         }
-        let row: Vec<_> = line.split_whitespace().collect();
+        let mut row = Vec::with_capacity(columns.len());
+        let mut rest = line;
+        while !rest.is_empty() {
+            let (value, tail) = if let Some(quote @ ('\'' | '"')) = rest.chars().next() {
+                // A STAR closing quote must end the token, so an embedded
+                // apostrophe in a word does not terminate the field.
+                let text = &rest[1..];
+                let (end, _) = text
+                    .match_indices(quote)
+                    .find(|(i, _)| {
+                        let tail = &text[i + 1..];
+                        tail.is_empty() || tail.starts_with(char::is_whitespace)
+                    })
+                    .ok_or_else(|| format!("Unterminated quote in {first}"))?;
+                (&text[..end], &text[end + 1..])
+            } else {
+                rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
+            };
+            row.push(value);
+            rest = tail.trim_start();
+        }
         if row.len() != columns.len() {
             return Err(format!("Unsupported row in {first}"));
         }
-        out.push(indices.map(|i| row[i].trim_matches(['\'', '"'])));
+        out.push(indices.map(|i| row[i]));
     }
     Err(format!("Unterminated {first}"))
 }
@@ -389,9 +484,13 @@ fn pair<'a>(
 }
 
 fn score(run: Run, details: &mut impl Write) -> Result<()> {
-    let text =
-        fs::read_to_string(&run.answers).map_err(|e| format!("{}: {e}", run.answers.display()))?;
-    let truth = references(&run.molecule, &text)?;
+    let (truth, reference_error) = match fs::read_to_string(&run.answers)
+        .map_err(|e| format!("{}: {e}", run.answers.display()))
+        .and_then(|text| references(&run.molecule, &text))
+    {
+        Ok(sites) => (sites, None),
+        Err(error) => (BTreeMap::new(), Some(error)),
+    };
     let mut fitted: BTreeMap<u64, Vec<Site>> = BTreeMap::new();
     let mut residual = "-".to_string();
     let mut poor = "-".to_string();
@@ -533,7 +632,7 @@ fn score(run: Run, details: &mut impl Write) -> Result<()> {
             .map_err(|e| e.to_string())?;
         }
     }
-    if !fitted.is_empty() {
+    if reference_error.is_none() && !fitted.is_empty() {
         return Err("Fitted carbon without attached STAR hydrogen".into());
     }
     let covered = correct + wrong;
@@ -542,7 +641,9 @@ fn score(run: Run, details: &mut impl Write) -> Result<()> {
     } else {
         format!("{:.6}", error / covered as f64)
     };
-    let (coverage, status) = if n == 0 {
+    let (coverage, status) = if reference_error.is_some() {
+        ("-".into(), "unsupported")
+    } else if n == 0 {
         ("-".into(), "ambiguous_only")
     } else {
         (format!("{:.1}", 100. * covered as f64 / n as f64), "scored")
@@ -550,7 +651,10 @@ fn score(run: Run, details: &mut impl Write) -> Result<()> {
     let reason = run
         .assignment
         .err()
-        .unwrap_or_default()
+        .into_iter()
+        .chain(reference_error)
+        .collect::<Vec<_>>()
+        .join(" / ")
         .replace(['\r', '\n', '\t'], " ");
     println!(
         "{entry}\t{mode}\t{n}\t{correct}\t{wrong}\t{}\t{coverage}\t{mae}\t{shown}\t{shown_ok}\t{extra}\t{n}\t{correct}\t{residual}\t{poor}\t{}\t{:.2}\t{reason}\t{clustered}\t{}\t{status}\t{ambiguous_parents}\t{ambiguous_values}\t{conflict_parents}\t{compatibility_sites}\t{compatible}",
@@ -565,8 +669,25 @@ fn score(run: Run, details: &mut impl Write) -> Result<()> {
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1).peekable();
     let mut output = None;
-    if args.next_if(|s| s == "--sites").is_some() {
-        output = Some(args.next().ok_or("Expected a TSV file after --sites")?);
+    let mut export = None;
+    let mut standard = None;
+    while let Some(flag) = args.next_if(|s| s == "--sites" || s == "--fits" || s == "--standard") {
+        if flag == "--standard" {
+            standard = Some(match args.next().as_deref().and_then(|s| s.to_str()) {
+                Some("DSS") => process::ProtonStandard::Dss,
+                Some("TMS") => process::ProtonStandard::Tms,
+                _ => return Err("Expected DSS or TMS after --standard".into()),
+            });
+        } else if flag == "--sites" {
+            output = Some(args.next().ok_or("Expected a TSV file after --sites")?);
+        } else {
+            export = Some(PathBuf::from(
+                args.next().ok_or("Expected a directory after --fits")?,
+            ));
+        }
+    }
+    if let Some(path) = &export {
+        fs::create_dir_all(path)?;
     }
     let mut dirs = BTreeSet::new();
     for mut dir in args.map(PathBuf::from) {
@@ -595,7 +716,10 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Err("Pass BMRB entry or panel directories".into());
     }
     // Collect eagerly: scoring reads no answer until the final fit returns.
-    let runs: Vec<_> = dirs.iter().map(|dir| run(dir)).collect();
+    let runs: Vec<_> = dirs
+        .iter()
+        .map(|dir| run(dir, export.as_deref(), standard))
+        .collect();
     let mut sites = Vec::new();
     writeln!(
         sites,
@@ -624,6 +748,39 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_star_details_are_one_field() {
+        let star = "_id\n_details\n_code\n\
+                    1 'Theoretical calculations used for assignment' 1\n\
+                    2 \"another assignment\" 4\n\
+                    3 'author's estimate' 2\nstop_";
+        let fields = ["_id", "_code", "_details"];
+        assert_eq!(
+            rows(star, fields).unwrap(),
+            [
+                ["1", "1", "Theoretical calculations used for assignment"],
+                ["2", "4", "another assignment"],
+                ["3", "2", "author's estimate"],
+            ]
+        );
+        assert!(rows(&star.replace("estimate'", "estimate"), fields).is_err());
+        assert!(rows(&star.replace("estimate' 2", "estimate'"), fields).is_err());
+    }
+
+    #[test]
+    fn missing_ambiguity_column_is_unscorable() {
+        let mol =
+            structure::parse(include_str!("../../../fixtures/bmse000944/bmse000944.mol")).unwrap();
+        let star = include_str!("../../../fixtures/bmse000944/bmse000944.str").replace(
+            "_Atom_chem_shift.Ambiguity_code",
+            "_Atom_chem_shift.Details",
+        );
+        assert_eq!(
+            references(&mol, &star).err().as_deref(),
+            Some("Missing _Atom_chem_shift.Ambiguity_code")
+        );
+    }
 
     #[test]
     fn pooled_and_split_shifts_are_paired_only_once() {

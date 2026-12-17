@@ -425,8 +425,17 @@ impl Workspace {
                     return body.push(ghost("Back to processing", Msg::Background));
                 }
                 let window = renmr::process::default_broadening(&d.raw);
-                let tms =
-                    raw && !two && axis.nucleus == "1H" && s.solvent.eq_ignore_ascii_case("CDCl3");
+                let reference_tip = if raw && !two && axis.nucleus == "1H" {
+                    match renmr::reference::solvent_key(&s.solvent).as_str() {
+                        "cdcl3" => Some("Check for TMS near 0 ppm and chloroform near 7.26 ppm."),
+                        "d2o" => Some(
+                            "Check for DSS near 0 ppm using carbon satellites and three propyl signals. Confirm DSS was added.",
+                        ),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let zero = |i: usize| self.params[i].trim().parse::<f64>() == Ok(0.);
                 let auto = |step, automatic, tip: &str| auto_icon(Msg::Auto(step), automatic, tip);
                 let label =
@@ -662,14 +671,14 @@ impl Workspace {
                             ),
                         ));
                     }
-                    if tms {
+                    if let Some(tip) = reference_tip {
                         options = options.push(label(
                             hint(
-                                check("Automatic TMS reference", o.auto_reference, Msg::Toggle(2), BLUE),
-                                "Look for an isolated line near 0 ppm and a chloroform line near 7.26 ppm."
+                                check("Automatic ¹H reference", o.auto_reference, Msg::Toggle(2), BLUE),
+                                tip,
                             ),
                             auto(ProcessStep::Reference, o.auto_reference && zero(2),
-                                "Auto · clear the direct ppm offset and check for TMS again"),
+                                "Auto · clear the direct ppm offset and check the ¹H reference again"),
                         ));
                     }
                     body = body.push(options).push(hair());
@@ -854,10 +863,12 @@ impl Workspace {
                     }
                     body = body.push(hair());
                 }
-                if let Some(tms) = s.assumed_tms_ppm {
+                if let Some((standard, position)) =
+                    s.assumed_proton_standard().zip(s.assumed_tms_ppm)
+                {
                     body = body
                         .push(warning(&format!(
-                            "The assumed TMS line is currently at {tms:.4} ppm. Check its identity before using this reference."
+                            "The assumed {standard} line is currently at {position:.4} ppm. Check its identity before using this reference."
                         )))
                         .push(hint(
                             tool(
@@ -866,7 +877,7 @@ impl Workspace {
                                 Msg::UndoReference,
                                 false,
                             ),
-                            "Keep manual offsets and remove the automatic TMS correction.",
+                            "Keep manual offsets and remove the automatic reference correction.",
                         ))
                         .push(hair());
                 }
@@ -889,6 +900,7 @@ impl Workspace {
                 if ready
                     && (d.analysis.is_some()
                         || d.mixture.is_some()
+                        || d.provisional.is_some()
                         || d.custom_ranges
                         || d.adjusted_signals
                         || d.picks.edited())

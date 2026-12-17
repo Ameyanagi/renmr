@@ -54,6 +54,48 @@ fn find_inequivalent_pair_in_the_presence_of_a_dominant_singlet() {
 }
 
 #[test]
+fn shared_splittings_recover_a_faint_three_spin_network_amid_doublets() {
+    let molecule = parse("BrC(Cl)CBr").unwrap();
+    let ppm: Vec<_> = (0..=16000).map(|i| i as f64 / 2000.).collect();
+    let system = System {
+        spins: [5.6, 3.4, 3.9]
+            .map(|ppm| Spin {
+                ppm,
+                count: 1,
+                sigma_ppm: 0.,
+                pinned: false,
+                copies: 1,
+            })
+            .to_vec(),
+        couplings: [(0, 1, 11.8), (0, 2, 4.1), (1, 2, -10.8)]
+            .map(|(a, b, hz)| Coupling {
+                a,
+                b,
+                hz,
+                sigma_hz: 0.,
+            })
+            .to_vec(),
+        linewidth_hz: 1.2,
+    };
+    let mut y = simulate(&system, &ppm, 400.).unwrap();
+    // The isolated CH is farther from the drawing prior and weaker than
+    // any of these unrelated doublets. Both its splittings recur on the CH₂.
+    for (k, center) in [2.4, 2.7, 3.0, 4.3, 4.6, 4.9].into_iter().enumerate() {
+        let half = 2. + k as f64 * 0.6;
+        for (v, p) in y.iter_mut().zip(&ppm) {
+            for offset in [-half, half] {
+                *v += 0.55 / (1. + (((p - center) * 400. - offset) / 0.6).powi(2));
+            }
+        }
+    }
+    let result = find_fragment(&molecule, &ppm, &y, 400., || false).unwrap();
+    let fit = &result.fit.system;
+    assert!((fit.spins[0].ppm - system.spins[0].ppm).abs() < 0.001);
+    assert!((fit.couplings[2].hz + 10.8).abs() < 0.1);
+    assert!(result.alternative.is_some());
+}
+
+#[test]
 fn no_solution_without_spectral_evidence() {
     let mol = parse("ClCCCl").unwrap();
     let x: Vec<_> = (0..4096).map(|i| i as f64 / 500.).collect();

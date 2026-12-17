@@ -494,6 +494,44 @@ fn organometallic_h_detection_pools_cp_star_tbu_and_detects_bridging_hydride() {
 }
 
 #[test]
+fn linked_imines_with_unlike_ends_can_exchange_as_whole_units() {
+    let mut m = parse_unlaid("N=C(C)C(C)=N.[Ru]Cl.[CH-]1C=CC=C1").unwrap();
+    for members in [vec![0, 1], vec![3, 5], (8..13).collect()] {
+        m.attachments.push(renmr::structure::Attachment {
+            endpoint: Some(6),
+            members,
+            order: 5,
+            ..Default::default()
+        });
+    }
+    let p = m.predict("1H").unwrap();
+    let methyl = p.spin_for_atom(3).unwrap();
+    assert_eq!(p.spin_for_atom(5), Some(methyl));
+    assert_eq!(p.system.spins[methyl].copies, 2);
+}
+
+#[test]
+fn separate_bridging_alkenes_still_pool_across_a_piano_stool_mirror() {
+    // Each vinyl group is σ-bound to the first metal and η²-bound to
+    // the second. Their only connecting paths run through the metals.
+    let mut m = parse_unlaid("[Ru](C=C)C=C.[Ru]Cl.[CH-]1C=CC=C1").unwrap();
+    for members in [vec![1, 2], vec![3, 4], (7..12).collect()] {
+        m.attachments.push(renmr::structure::Attachment {
+            endpoint: Some(5),
+            members,
+            order: 5,
+            ..Default::default()
+        });
+    }
+    let p = m.predict("1H").unwrap();
+    for (a, b) in [(2, 4), (3, 5)] {
+        let s = p.spin_for_atom(a).unwrap();
+        assert_eq!(p.spin_for_atom(b), Some(s));
+        assert_eq!(p.system.spins[s].copies, 2);
+    }
+}
+
+#[test]
 fn haptic_coordinated_rings_split_with_imine_oxygen_and_guard_rules() {
     // 1. η²-(C=N) coordinated 5-membered cyclic imine (6 ring protons <= 8):
     //    splits all 3 CH2 sites (C2, C3, C4 -> 6 sites), uses broadened metal-imine priors
@@ -709,5 +747,190 @@ fn reshiki_3d_conformer_imports_multicenter_bonds_and_skips_unoptimized_guesses(
     assert!(
         m_stale.conformers.is_empty(),
         "stale 3D model missing an expected haptic bond must be skipped"
+    );
+}
+
+#[test]
+fn organometallic_haptic_cp_chiral_ethylene_and_cyclohexadiene_priors() {
+    // 1. 1,4-cyclohexadiene and γ-terpinene emit homoallylic 5J (~8 Hz) and
+    //    allylic 4J (~1.5 Hz) priors, whereas bridged bicyclic dienes
+    //    (norbornadiene, bicyclo[2.2.2]octadiene) must NOT receive them.
+    for smiles in ["C1=CCC=CC1", "CC1=CCC(=CC1)C(C)C"] {
+        let chd = parse(smiles).unwrap();
+        let p_chd = chd.predict("1H").unwrap();
+        assert!(
+            p_chd
+                .system
+                .couplings
+                .iter()
+                .any(|c| (c.hz - 8.0).abs() < 0.5),
+            "{smiles} should emit 5J homoallylic prior: {:?}",
+            p_chd.system.couplings
+        );
+        assert!(
+            p_chd
+                .system
+                .couplings
+                .iter()
+                .any(|c| (c.hz - 1.5).abs() < 0.3),
+            "{smiles} should emit 4J cross-ring prior: {:?}",
+            p_chd.system.couplings
+        );
+    }
+    for (name, smiles) in [
+        ("norbornadiene", "C1=CC2C=CC1C2"),
+        ("bicyclo[2.2.2]octadiene", "C1=CC2C=CC1CC2"),
+        ("bicyclo[4.2.2]deca-7,9-diene", "C1=CC2C=CC1CCCC2"),
+    ] {
+        let m = parse(smiles).unwrap();
+        let p = m.predict("1H").unwrap();
+        assert!(
+            !p.system.couplings.iter().any(|c| (c.hz - 8.0).abs() < 0.5),
+            "{name} must not emit planar 1,4-cyclohexadiene 5J prior: {:?}",
+            p.system.couplings
+        );
+        assert!(
+            !p.system.couplings.iter().any(|c| (c.hz - 1.5).abs() < 0.3),
+            "{name} must not emit planar 1,4-cyclohexadiene 4J prior: {:?}",
+            p.system.couplings
+        );
+    }
+
+    // 2. Substituted η⁵-Cp ring CH prior stays near 4.8 ± 0.65 ppm with 3J/4J priors.
+    let cp_chiral = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "Ru", "position": {"x": 0.0, "y": 0.0}, "no_implicit": true},
+            {"id": 2, "element": "Cl", "position": {"x": 1.2, "y": 0.8}, "no_implicit": true},
+            {"id": 3, "element": "Br", "position": {"x": 1.2, "y": -0.8}, "no_implicit": true},
+            {"id": 11, "element": "C", "position": {"x": -1.5, "y": 0.0}, "explicit_h": 0, "no_implicit": true},
+            {"id": 12, "element": "C", "position": {"x": -1.8, "y": 0.9}, "explicit_h": 1, "no_implicit": true},
+            {"id": 13, "element": "C", "position": {"x": -2.7, "y": 0.6}, "charge": -1, "explicit_h": 1, "no_implicit": true},
+            {"id": 14, "element": "C", "position": {"x": -2.7, "y": -0.6}, "explicit_h": 1, "no_implicit": true},
+            {"id": 15, "element": "C", "position": {"x": -1.8, "y": -0.9}, "explicit_h": 0, "no_implicit": true},
+            {"id": 16, "element": "*", "position": {"x": -2.1, "y": 0.0}, "centroid": [11, 12, 13, 14, 15], "attachment": "multi_center", "no_implicit": true},
+            {"id": 17, "element": "C", "position": {"x": -0.9, "y": 0.5}, "explicit_h": 3, "no_implicit": true},
+            {"id": 18, "element": "C", "position": {"x": -1.2, "y": -1.6}, "explicit_h": 3, "no_implicit": true}
+        ],
+        "bonds": [
+            {"a": 1, "b": 2, "order": 1},
+            {"a": 1, "b": 3, "order": 1},
+            {"a": 1, "b": 16, "order": 5, "display": "dashed"},
+            {"a": 11, "b": 12, "order": 2},
+            {"a": 12, "b": 13, "order": 1},
+            {"a": 13, "b": 14, "order": 1},
+            {"a": 14, "b": 15, "order": 2},
+            {"a": 15, "b": 11, "order": 1},
+            {"a": 11, "b": 17, "order": 1},
+            {"a": 15, "b": 18, "order": 1}
+        ]
+    }"#;
+    let m_chiral = parse(cp_chiral).unwrap();
+    let p_chiral = m_chiral.predict("1H").unwrap();
+    let cp_ch_idx = p_chiral
+        .atom_ids
+        .iter()
+        .position(|ids| ids == &[12])
+        .unwrap();
+    assert!((p_chiral.system.spins[cp_ch_idx].ppm - 4.8).abs() < 0.1);
+    assert!((p_chiral.system.spins[cp_ch_idx].sigma_ppm - 0.65).abs() < 0.05);
+    assert!(
+        p_chiral
+            .system
+            .couplings
+            .iter()
+            .any(|c| (c.hz - 2.5).abs() < 0.1)
+    );
+    assert!(
+        p_chiral
+            .system
+            .couplings
+            .iter()
+            .any(|c| (c.hz - 2.0).abs() < 0.1)
+    );
+
+    // 3. η²-ethylene on a chiral metal center splits into 4 distinct 1H sites, while
+    //    on an achiral mirror-symmetric center it stays pooled.
+    let eth_template = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "Ru", "position": {"x": 0.0, "y": 0.0}, "no_implicit": true},
+            {"id": 2, "element": "Cl", "position": {"x": 1.2, "y": 0.8}, "no_implicit": true},
+            {"id": 3, "element": "LIG2", "position": {"x": 1.2, "y": -0.8}, "no_implicit": true},
+            {"id": 4, "element": "LIG3", "position": {"x": -1.2, "y": 0.8}, "no_implicit": true},
+            {"id": 5, "element": "C", "position": {"x": -1.0, "y": -1.2}, "explicit_h": 2, "no_implicit": true},
+            {"id": 6, "element": "C", "position": {"x": 0.0, "y": -1.6}, "explicit_h": 2, "no_implicit": true},
+            {"id": 7, "element": "*", "position": {"x": -0.5, "y": -1.4}, "centroid": [5, 6], "attachment": "multi_center", "no_implicit": true}
+        ],
+        "bonds": [
+            {"a": 1, "b": 2, "order": 1},
+            {"a": 1, "b": 3, "order": 1},
+            {"a": 1, "b": 4, "order": 1},
+            {"a": 5, "b": 6, "order": 2},
+            {"a": 1, "b": 7, "order": 5, "display": "dashed"}
+        ]
+    }"#;
+    let eth_chiral = parse(&eth_template.replace("LIG2", "Br").replace("LIG3", "I")).unwrap();
+    let p_eth_chiral = eth_chiral.predict("1H").unwrap();
+    assert_eq!(
+        p_eth_chiral.system.spins.len(),
+        4,
+        "chiral-metal η²-C₂H₄ should split into 4 distinct 1H sites"
+    );
+    assert_eq!(p_eth_chiral.system.couplings.len(), 6);
+    let eth_achiral = parse(&eth_template.replace("LIG2", "Cl").replace("LIG3", "Cl")).unwrap();
+    let p_eth_achiral = eth_achiral.predict("1H").unwrap();
+    assert_eq!(
+        p_eth_achiral.system.spins.len(),
+        2,
+        "achiral-metal η²-C₂H₄ should stay pooled as two CH₂ sites"
+    );
+    assert!(p_eth_achiral.system.spins.iter().all(|s| s.count == 2));
+
+    // Square-planar 4-coordinate Pt(Cl)(Br)(I)(η²-C₂H₄) lies in a mirror plane
+    // and must not be flagged as a chiral metal center.
+    let eth_pt_planar = parse(
+        &eth_template
+            .replace("\"Ru\"", "\"Pt\"")
+            .replace("LIG2", "Br")
+            .replace("LIG3", "I"),
+    )
+    .unwrap();
+    let p_eth_pt = eth_pt_planar.predict("1H").unwrap();
+    assert_eq!(
+        p_eth_pt.system.spins.len(),
+        2,
+        "square-planar Pt(Cl)(Br)(I)(η²-C₂H₄) should stay pooled as two CH₂ sites"
+    );
+    assert!(p_eth_pt.system.spins.iter().all(|s| s.count == 2));
+
+    // 4. Oxygen-substituted η²-alkene receives a deshielded ~3.0 ppm shift prior vs ~2.4 ppm alkyl.
+    let o_alkene = r#"{
+        "version": 10,
+        "atoms": [
+            {"id": 1, "element": "Ru", "position": {"x": 0.0, "y": 0.0}, "no_implicit": true},
+            {"id": 2, "element": "C", "position": {"x": 1.0, "y": 0.0}, "explicit_h": 1, "no_implicit": true},
+            {"id": 3, "element": "C", "position": {"x": 2.0, "y": 0.0}, "explicit_h": 1, "no_implicit": true},
+            {"id": 4, "element": "O", "position": {"x": 0.5, "y": -1.0}, "no_implicit": true},
+            {"id": 5, "element": "C", "position": {"x": 1.5, "y": -1.5}, "explicit_h": 2, "no_implicit": true},
+            {"id": 6, "element": "C", "position": {"x": 2.5, "y": -1.0}, "explicit_h": 2, "no_implicit": true},
+            {"id": 7, "element": "*", "position": {"x": 1.5, "y": 0.0}, "centroid": [2, 3], "attachment": "multi_center", "no_implicit": true}
+        ],
+        "bonds": [
+            {"a": 2, "b": 3, "order": 2},
+            {"a": 2, "b": 4, "order": 1},
+            {"a": 4, "b": 5, "order": 1},
+            {"a": 5, "b": 6, "order": 1},
+            {"a": 6, "b": 3, "order": 1},
+            {"a": 1, "b": 7, "order": 5, "display": "dashed"}
+        ]
+    }"#;
+    let m_o_alk = parse(o_alkene).unwrap();
+    let p_o_alk = m_o_alk.predict("1H").unwrap();
+    let c2_idx = p_o_alk.atom_ids.iter().position(|ids| ids == &[2]).unwrap();
+    assert!(
+        (p_o_alk.system.spins[c2_idx].ppm - 3.0).abs() < 0.2,
+        "heteroatom-substituted η²-C=C should start near 3.0 ppm, got {}",
+        p_o_alk.system.spins[c2_idx].ppm
     );
 }

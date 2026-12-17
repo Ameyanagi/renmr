@@ -121,6 +121,84 @@ fn aromatic_valence_symmetric_shifts_and_connectivity() {
 }
 
 #[test]
+fn fused_ten_pi_rings_distinguish_aromatic_and_olefinic_shifts() {
+    for (drawing, five_ring_edges) in [("C12=CC=CC2=CC=CC=C1", 2), ("C12=CC=CC=C2C=CC=C1", 0)] {
+        let m = parse(drawing).unwrap();
+        assert!(m.atoms.iter().all(|a| a.aromatic), "{drawing}");
+        let p = m.predict("1H").unwrap();
+        assert_eq!(p.system.spins.len(), 8);
+        assert!(p.system.spins.iter().all(|s| s.ppm == 7.35));
+        let smaller = p.system.couplings.iter().filter(|j| j.hz == 5.).count();
+        assert_eq!(smaller, five_ring_edges, "{drawing}");
+    }
+    for drawing in ["C12=NC=CC=C2C=CC=C1", "C12=CC=CC=C2N=CC=C1"] {
+        let m = parse(drawing).unwrap();
+        assert!(m.atoms.iter().all(|a| a.aromatic), "{drawing}");
+        let p = m.predict("1H").unwrap();
+        assert_eq!(p.system.spins.len(), 7);
+        assert!(p.system.spins.iter().all(|s| s.ppm > 6.));
+    }
+    for drawing in [
+        "C1=CC=CC=CC=CC=C1",
+        "N1=CC=CC=CC=CC=C1",
+        "C12=CC=CC2=CCCC=C1",
+        "C1=CC=CC=CC=C1",
+    ] {
+        let m = parse(drawing).unwrap();
+        assert!(m.atoms.iter().all(|a| !a.aromatic), "{drawing}");
+    }
+}
+
+#[test]
+fn conjugated_carbonyl_broadens_only_the_supported_beta_ch() {
+    for drawing in ["O=C1C=COC=C1", "O=CC=CNC", "O=CC=Cc1ccccc1", "O=CC=CC=C"] {
+        let m = parse(drawing).unwrap();
+        let p = m.predict("1H").unwrap();
+        let alpha = &p.system.spins[p.spin_for_atom(3).unwrap()];
+        let beta = &p.system.spins[p.spin_for_atom(4).unwrap()];
+        assert_eq!(alpha.ppm, 5.5, "{drawing}");
+        assert!((beta.ppm - 3.5 * beta.sigma_ppm - (5.5 - 3.5 * 0.45)).abs() < 1e-9);
+        assert!((beta.ppm + 3.5 * beta.sigma_ppm - (7.35 + 3.5 * 0.45)).abs() < 1e-9);
+        let c = m.predict("13C").unwrap();
+        assert_eq!(c.system.spins[c.spin_for_atom(4).unwrap()].ppm, 135.);
+    }
+    for (drawing, ppm) in [("O=CC=C", 5.), ("O=CC=CC", 5.5), ("OCC=CO", 5.5)] {
+        let p = parse(drawing).unwrap().predict("1H").unwrap();
+        let s = &p.system.spins[p.spin_for_atom(4).unwrap()];
+        assert_eq!((s.ppm, s.sigma_ppm), (ppm, 0.45), "{drawing}");
+    }
+}
+
+#[test]
+fn aromatic_para_trials_require_opposite_ch_sites_on_the_same_six_ring() {
+    for (smiles, expected) in [
+        ("C1=CC=CC=C1", vec![(1, 4), (2, 5), (3, 6)]),
+        ("n1ccccc1", vec![(2, 5), (3, 6)]),
+        ("Cc1ccc(-c2ccccn2)cc1", vec![(7, 10), (3, 12), (4, 13)]),
+        ("Cc1cccc(-c2ccccn2)c1", vec![(8, 11), (4, 13)]),
+        ("c1cc[nH]c1", vec![]),
+        ("C1CCCCC1", vec![]),
+    ] {
+        let mol = parse(smiles).unwrap();
+        let mut pred = mol.predict("1H").unwrap();
+        let mut extra = mol.aromatic_para_couplings(&pred);
+        let parents: Vec<_> = extra
+            .iter()
+            .map(|c| {
+                assert_eq!((c.hz, c.sigma_hz), (0.5, 0.5));
+                (pred.atom_ids[c.a][0], pred.atom_ids[c.b][0])
+            })
+            .collect();
+        assert_eq!(parents, expected, "{smiles}");
+        for c in &mut extra {
+            std::mem::swap(&mut c.a, &mut c.b);
+        }
+        pred.system.couplings.extend(extra);
+        assert!(mol.aromatic_para_couplings(&pred).is_empty());
+    }
+}
+
+#[test]
 fn stereochemistry_isotope_and_charge() {
     let m = parse("N[C@@H:3](F)C(=O)[O-]").unwrap();
     assert_eq!(m.atoms[1].stereo, "@@");

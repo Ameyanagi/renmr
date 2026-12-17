@@ -8,6 +8,8 @@ Try `s000009.dx` for five components at 60 MHz. Compare **Overlay** and **Offset
 
 Select a component name to zoom to its strongest line. Its green contribution shares the total fit’s scale and vertical offset. Select it again to hide the contribution. **Mixture review** gives up to five signed differences, spaced at least 8 Hz apart and above both five times estimated noise and 0.5% of the maximum absolute measured intensity. Each zooms to an 80 Hz window. Use **Prev view** to return. A positive difference means the measured signal lies above the prediction. The red residual always subtracts the entire fit.
 
+Use **Test phase and drift** to check for a common phase error supported by independent components. When the evidence permits, ReNMR also tests small changes to individual shifts and couplings. The measured trace stays unchanged. The reported translation for a relaxed profile is the mean site displacement. Use **Refit fixed references** to repeat the original fit. A library can request the test with `"refine_profiles": true` at the top level. See the [paired comparison](fit-validation.md#optional-phase-and-drift-test).
+
 To test a poor match, try `s000014.dx` or `s000015.dx`. Check for structured residuals, phase error, missing components and an incorrectly referenced axis before changing the library. The component detector assumes approximately white noise. A residual warning is a prompt to inspect the trace. Absence of a warning does not establish accuracy. These JCAMP examples contain real intensities only. For a phase correction open the original complex acquisition.
 
 In the distorted 60 MHz example `s000015.dx`, the fitter detects all five profiles even though the sample has only four. The five-spin ring is a false positive. Inspect 4.2295 ppm in Offset mode. Check other strong lines for similar phase distortion before considering another component.
@@ -52,6 +54,8 @@ For custom libraries use a JSON object in this form. Each site is [ppm, number o
 Every required reference must be detected with no extras. The scale must be within 10%, the component shift within 0.30 Hz and the linewidth within 15%. An unlisted singlet must produce an unexplained maximum less than 1 Hz away. For the deliberately out-of-range test, success means rejecting all candidates while retaining an unexplained line. Noise alone must yield no detection. The residual ratio is descriptive. A low value alone cannot pass a case.
 
 ## Results for seed 930178401
+
+The following numbers describe the original benchmark and its archived examples. See [current paired mixture results](fit-validation.md#reference-mixtures) for the updated component selection and a second seed.
 
 Each of 18 scenarios has 32 independent draws at each of 60, 200, 400 and 600 MHz. The 8,192-point spectra span 8 ppm. Field comparisons include independent random variations. Of 2,304 spectra, 2,034 passed all checks (88.3%). Of the 270 failures, 234 had at least one warning and 36 had none. Across the run there were 163 extra detections and 50 missed components. These are component counts, so they need not sum to the number of failed spectra.
 

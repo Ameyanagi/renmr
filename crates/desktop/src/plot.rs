@@ -2042,6 +2042,7 @@ impl<'a> Plot<'a> {
             } else {
                 match crate::work::origin(self.data, ppm) {
                     "Assumed TMS" => ("TMS?", MUTED),
+                    "Assumed DSS" => ("DSS?", MUTED),
                     "Possible CHCl₃" => ("CHCl₃?", MUTED),
                     _ => ("", INK),
                 }

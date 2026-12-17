@@ -312,41 +312,6 @@ impl Workspace {
                             }
                         }
                     }
-                    if self.assign_mode {
-                        let target_desc = match (one, self.selected, self.indirect_selected) {
-                            (true, Some(p), _) => format!("{:.3} ppm", d.manual_anchor_1d(p)),
-                            (false, Some(x), Some(y)) => format!("{x:.3} / {y:.3} ppm"),
-                            _ => "selected signal".into(),
-                        };
-                        let banner = container(
-                            row![
-                                txt(
-                                    format!("Assigning {target_desc} · click an atom"),
-                                    12.,
-                                    TEAL
-                                )
-                                .font(MED)
-                                .width(Fill),
-                                button(txt("Done", 12., TEAL).font(MED))
-                                    .padding([3, 8])
-                                    .style(flat(false))
-                                    .on_press(Msg::ToggleAssignMode),
-                            ]
-                            .align_y(Center)
-                            .spacing(6),
-                        )
-                        .padding([6, 9])
-                        .width(Fill)
-                        .style(|_| {
-                            container::Style::default().background(TEAL_PALE).border(
-                                Border::default()
-                                    .rounded(5)
-                                    .width(1)
-                                    .color(TEAL.scale_alpha(0.4)),
-                            )
-                        });
-                        items = items.push(banner);
-                    }
                     let has_manual = !manual_atoms.is_empty();
                     let has_diastereo = !diastereotopic_atoms.is_empty();
                     let has_selected_symmetric = self.atom.is_some_and(|sel| {
@@ -377,6 +342,42 @@ impl Workspace {
                         molecule::Action::Select(id) => Msg::Atom(id),
                         molecule::Action::Hover(id) => Msg::Hover(None, id),
                     }));
+                    if self.assign_mode {
+                        let instruction = match (one, self.selected, self.indirect_selected) {
+                            (true, Some(p), _) => match d.resolvable_manual_target(p, None) {
+                                Some((ppm, _)) if d.signal_tag(ppm).is_none() => {
+                                    format!("{ppm:.3} ppm · click its atom")
+                                }
+                                _ => "Click an analyte signal, then its atom".into(),
+                            },
+                            (false, Some(x), Some(y)) => {
+                                format!("{x:.3} / {y:.3} ppm · click an atom")
+                            }
+                            _ => "Click a signal, then its atom".into(),
+                        };
+                        let banner = container(
+                            row![
+                                txt(instruction, 12., TEAL).font(MED).width(Fill),
+                                button(txt("Done", 12., TEAL).font(MED))
+                                    .padding([3, 8])
+                                    .style(flat(false))
+                                    .on_press(Msg::ToggleAssignMode),
+                            ]
+                            .align_y(Center)
+                            .spacing(6),
+                        )
+                        .padding([6, 9])
+                        .width(Fill)
+                        .style(|_| {
+                            container::Style::default().background(TEAL_PALE).border(
+                                Border::default()
+                                    .rounded(5)
+                                    .width(1)
+                                    .color(TEAL.scale_alpha(0.4)),
+                            )
+                        });
+                        items = items.push(banner);
+                    }
                     let mut legend_parts = Vec::new();
                     if has_manual {
                         legend_parts.push("Teal · user-assigned");
@@ -400,9 +401,34 @@ impl Workspace {
                             items = items
                                 .push(ghost("Fit a metal hydride…", Msg::Sheet(Sheet::Couplings)));
                         }
+                        let guided =
+                            d.proton_absorption() && d.mixture.is_none() && predicted.is_some();
+                        if guided && has_manual {
+                            items = items.push(row![
+                                hint(button(txt("Use as starts", 13., BLUE).font(MED))
+                                        .on_press(Msg::UseAssignments { lock: false })
+                                        .style(flat(true)).padding([6, 9]),
+                                    "Copy assigned shifts to Simulation. Existing locks stay fixed."),
+                                hint(ghost("Fix assigned", Msg::UseAssignments { lock: true }),
+                                    "Copy assigned shifts and keep them fixed during refinement."),
+                            ].spacing(6).wrap());
+                        }
                         let mut actions = row![].spacing(5).align_y(Center);
                         if predicted.is_some() {
-                            if d.analysis.is_some() {
+                            if self.simulation.model.is_some() {
+                                actions = actions.push(
+                                    primary(
+                                        if self.simulation.prefers_local(d.analysis.as_deref()) {
+                                            "Refine locally"
+                                        } else {
+                                            "Refine"
+                                        },
+                                        Msg::Fit,
+                                    )
+                                    .width(125)
+                                    .padding(8),
+                                );
+                            } else if d.analysis.is_some() {
                                 actions = actions.push(
                                     primary("Review fit", Msg::Tab(Tab::Review))
                                         .width(105)
@@ -426,13 +452,21 @@ impl Workspace {
                                         },
                                         Msg::Fit,
                                     )
-                                    .width(131)
+                                    .width(125)
                                     .padding(9),
                                 );
                             }
                         }
-                        items =
-                            items.push(actions.push(gap()).push(ghost("Compare…", Msg::Compare)));
+                        if guided && !self.assign_mode {
+                            actions = actions.push(hint(
+                                ghost("Assign shifts", Msg::BeginAssignments),
+                                "Click a signal and its atom to set a starting shift.",
+                            ));
+                        }
+                        if !guided || !self.assign_mode {
+                            items =
+                                items.push(actions.push(ghost("Compare…", Msg::Compare)).wrap());
+                        }
                         if let Some(a) = &d.analysis {
                             items = items
                                 .push(
@@ -619,6 +653,7 @@ impl Workspace {
                             }
                             if let Some(review) = &a.fit.local_review
                                 && !review.suggestions.is_empty()
+                                && a.can_replay()
                                 && self.simulation.model.is_none()
                                 && self.simulation.edits.is_empty()
                             {
@@ -636,6 +671,7 @@ impl Workspace {
                                 .local_review
                                 .as_ref()
                                 .and_then(|r| r.weak_trial.as_ref())
+                                && a.can_replay()
                                 && self.simulation.model.is_none()
                                 && self.simulation.edits.is_empty()
                             {
@@ -760,9 +796,19 @@ impl Workspace {
                             items = items.push(pair(
                                 "Starting model",
                                 format!(
-                                    "{} sites · {} pairs",
+                                    "{} site{} · {} pair{}",
                                     model.start.spins.len(),
-                                    model.start.couplings.len()
+                                    if model.start.spins.len() == 1 {
+                                        ""
+                                    } else {
+                                        "s"
+                                    },
+                                    model.start.couplings.len(),
+                                    if model.start.couplings.len() == 1 {
+                                        ""
+                                    } else {
+                                        "s"
+                                    }
                                 ),
                             ));
                         } else if let Some(p) = predicted {
@@ -790,6 +836,23 @@ impl Workspace {
                         ));
                     }
                 } else {
+                    if d.proton_absorption() && d.mixture.is_none() {
+                        if let Some(p) = &d.provisional {
+                            items = items
+                                .push(sub(format!(
+                                    "{} provisional groups · {} unresolved signals",
+                                    p.groups.len(),
+                                    p.unassigned_ppm.len()
+                                )))
+                                .push(ghost("Review spin groups", Msg::Sheet(Sheet::Simulation)));
+                        } else {
+                            items = items.push(
+                                primary("Infer spin groups", Msg::Fit)
+                                    .on_press_maybe(self.busy.is_none().then_some(Msg::Fit))
+                                    .width(Fill),
+                            );
+                        }
+                    }
                     items=items.push(sub("Paste a ReShiki drawing or enter a structure to test against the spectrum."))
                     .push(text_input("SMILES",&self.draft).id("structure-input").on_input(Msg::Input).on_submit(Msg::ApplyStructure).padding(9).size(14))
                     .push(row![primary("Use structure",Msg::ApplyStructure).width(Fill),ghost("Find by formula",Msg::Tab(Tab::Search))].align_y(Center).spacing(6));
@@ -1940,12 +2003,21 @@ impl Workspace {
                     if let Some(i) = self.component.or(single)
                         && !m.systems[i].couplings.is_empty()
                     {
-                        let system = &m.systems[i];
+                        let refined = fit.refinement.as_ref().and_then(|r| r.systems[i].as_ref());
+                        let system = refined.unwrap_or(&m.systems[i]);
                         let labels = &m.site_labels[i];
                         items = items
                             .push(hair())
                             .push(title(shorten(&m.names[i], 34)))
-                            .push(sub("Signed J (Hz) · fixed in this reference fit"));
+                            .push(sub(
+                                if refined.is_some()
+                                    && fit.refinement.as_ref().is_some_and(|r| r.adjusted)
+                                {
+                                    "Signed J (Hz) · provisional refinement"
+                                } else {
+                                    "Signed J (Hz) · fixed in this reference fit"
+                                },
+                            ));
                         for j in &system.couplings {
                             items = items.push(pair(
                                 &format!(
@@ -1960,7 +2032,11 @@ impl Workspace {
                         if component.scale.is_some() {
                             let mut sites = iced::widget::Row::new().spacing(4);
                             for (spin, label) in system.spins.iter().zip(labels) {
-                                let ppm = spin.ppm + component.shift_ppm;
+                                let ppm = if refined.is_some() {
+                                    spin.ppm
+                                } else {
+                                    spin.ppm + component.shift_ppm
+                                };
                                 sites = sites.push(hint(
                                     ghost(shorten(label, 8), Msg::Inspect(ppm)),
                                     format!("Zoom to {ppm:.4} ppm"),
@@ -2174,6 +2250,7 @@ impl Workspace {
             if changed
                 && (d.analysis.is_some()
                     || d.mixture.is_some()
+                    || d.provisional.is_some()
                     || d.custom_ranges && !d.regions.is_empty())
             {
                 actions = actions.push(sub(
@@ -2189,6 +2266,7 @@ impl Workspace {
                             && self.docs.get(i).is_some_and(|p| {
                                 p.analysis.is_some()
                                     || p.mixture.is_some()
+                                    || p.provisional.is_some()
                                     || (p.custom_ranges && !p.regions.is_empty())
                             })
                     });

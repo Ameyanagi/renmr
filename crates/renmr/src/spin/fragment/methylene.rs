@@ -554,6 +554,7 @@ fn check_signs(
         .sum();
     let mut trace = Trace {
         prior: sys,
+        ties: crate::structure::SymmetryTies::trivial(sys.spins.len(), sys.couplings.len()),
         coordinates: vec![],
         quantum: Hamiltonian::new(sys, true)?,
         mhz,
@@ -565,6 +566,7 @@ fn check_signs(
         unweighted_blank: blank,
         peaks: vec![],
         model: vec![0.; ppm.len()],
+        karplus_pairs: vec![],
         width_factors: vec![],
         gaussian_fraction: fit.gaussian_fraction,
         evaluations: 0,

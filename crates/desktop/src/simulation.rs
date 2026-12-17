@@ -1,4 +1,6 @@
 //! Editable initial conditions, kept separate from predictions and fitted values.
+mod assignments;
+
 use crate::{Workspace, work::Analysis};
 use renmr::{
     Result, spin,
@@ -145,6 +147,38 @@ impl Model {
         self.prediction.split_proton_pair(i, &mut self.start)
     }
 
+    pub fn toggle_lock(&mut self, field: SimulationField) -> Result<bool> {
+        match field {
+            SimulationField::Shift(i) => {
+                let s = self
+                    .start
+                    .spins
+                    .get_mut(i)
+                    .ok_or("Select a shift in the current model.")?;
+                s.pinned = !s.pinned;
+                Ok(s.pinned)
+            }
+            SimulationField::Coupling(i) => {
+                let j = self
+                    .start
+                    .couplings
+                    .get_mut(i)
+                    .ok_or("Select a coupling in the current model.")?;
+                let fixed = j.sigma_hz > 0.;
+                j.sigma_hz = if fixed {
+                    0.
+                } else {
+                    self.prediction.system.couplings[i].sigma_hz
+                };
+                if !fixed && j.sigma_hz == 0. {
+                    return Err("This coupling is fixed by the model.".into());
+                }
+                Ok(fixed)
+            }
+            _ => Err("Select a chemical shift or J coupling to lock.".into()),
+        }
+    }
+
     fn join(&mut self, i: usize, molecule: &Molecule) -> Result<()> {
         let parent = self.prediction.atom_ids[i][0];
         let b = self
@@ -158,6 +192,14 @@ impl Model {
             .ok_or("Select the first member of a split pair.")?;
         if self.start.spins[i].pinned || self.start.spins[b].pinned {
             return Err("Unlock both proton shifts before merging.".into());
+        }
+        if self
+            .start
+            .couplings
+            .iter()
+            .any(|j| j.sigma_hz == 0. && ([i, b].contains(&j.a) || [i, b].contains(&j.b)))
+        {
+            return Err("Unlock the couplings to both protons before merging.".into());
         }
         let original = molecule.predict_pooled("1H")?;
         if original.spin_for_atom(parent).is_none() {
@@ -366,6 +408,9 @@ impl Draft {
                 crate::Msg::SplitSite(i) => model.split(i)?,
                 crate::Msg::JoinSite(i) => model.join(i, molecule)?,
                 crate::Msg::RemoveCoupling(i) => {
+                    if model.start.couplings[i].sigma_hz == 0. {
+                        return Err("Unlock the coupling before removing it.".into());
+                    }
                     let j = model.start.couplings.remove(i);
                     model.prediction.system.couplings.remove(i);
                     model.prediction.warnings.push(format!(
@@ -401,11 +446,16 @@ impl Draft {
             match field {
                 SimulationField::Shift(i) => {
                     if system.spins[i].pinned {
-                        return Err("Unlock the shift in Assignments before editing it.".into());
+                        return Err("Unlock the shift in Simulation before editing it.".into());
                     }
                     system.spins[i].ppm = value;
                 }
-                SimulationField::Coupling(i) => system.couplings[i].hz = value,
+                SimulationField::Coupling(i) => {
+                    if system.couplings[i].sigma_hz == 0. {
+                        return Err("Unlock the coupling in Simulation before editing it.".into());
+                    }
+                    system.couplings[i].hz = value;
+                }
                 SimulationField::Linewidth => system.linewidth_hz = value,
                 SimulationField::SatelliteJ(i) => satellites[i].j_hz = value,
                 SimulationField::SatelliteRange(i) => satellites[i].refine_hz = value,

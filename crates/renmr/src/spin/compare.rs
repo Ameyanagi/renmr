@@ -1,5 +1,5 @@
 //! Compare supplied structures without changing the spectrum's calibration.
-use super::{Fit, refine_assignment_with_cancel};
+use super::{Fit, hypothesis};
 use crate::{Dataset, Result, case, structure};
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -58,18 +58,21 @@ pub fn compare_with_cancel(
         if cancelled() {
             return Err("Comparison cancelled".into());
         }
-        let prediction = structure::parse_unlaid(text)
-            .and_then(|molecule| molecule.predict("1H"))
+        let molecule =
+            structure::parse_unlaid(text).map_err(|e| format!("Candidate {}: {e}", index + 1))?;
+        let prediction = molecule
+            .predict("1H")
             .map_err(|e| format!("Candidate {}: {e}", index + 1))?;
         let check = case::check(text, &[data])?;
-        let fit = refine_assignment_with_cancel(
-            &prediction.system,
-            &prediction.system,
+        let (prediction, mut fit) = hypothesis::fit_molecule(
+            &molecule,
+            prediction,
             &ppm,
             &measured,
             axis.frequency_mhz,
             &cancelled,
         )?;
+        fit.warnings.extend(fit.reference_warning(data));
         let poor_match = fit.poor_match || check.poor_match;
         candidates.push(CandidateFit {
             index,
@@ -82,6 +85,7 @@ pub fn compare_with_cancel(
     candidates.sort_by(|a, b| a.fit.score.total_cmp(&b.fit.score));
     let leader = &candidates[0];
     let mut warnings = Vec::new();
+    warnings.extend(leader.fit.reference_warning(data));
     if candidates.iter().any(|c| c.fit.clustered) {
         warnings.push("At least one candidate required approximate coupling between clusters. Inspect the affected sites before comparing rankings.".into());
     }

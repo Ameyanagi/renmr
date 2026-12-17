@@ -27,7 +27,7 @@ pub struct Options {
     /// Smoothing intervals on the direct axis. The robust complex 1D fit
     /// can sample up to four medians per interval, with at least 32 points each.
     pub baseline_anchors: usize,
-    /// Try an isolated near-zero proton reference corroborated by a chloroform line.
+    /// Try a provisional proton reference in CDCl₃ (TMS) or D₂O (DSS).
     pub auto_reference: bool,
     /// Direct exponential broadening. None chooses a nucleus-dependent default.
     pub lb_hz: Option<f64>,
@@ -100,6 +100,7 @@ mod carbon_reference;
 mod carbon_type;
 mod integral;
 mod phase;
+mod proton_phase;
 mod ringing;
 pub use carbon_reference::{CarbonReference, CarbonReferenceTier, carbon_reference};
 pub use carbon_type::{
@@ -111,7 +112,9 @@ pub use integral::{
     IntegralDiagnostics, IntegralReview, Volume2D, integral_diagnostics, integral_review,
     integrate, integrate_2d, signal_at_cut,
 };
-pub use proton_reference::{ProtonReference, proton_reference};
+pub use proton_reference::{
+    ProtonReference, ProtonStandard, declared_proton_reference, proton_reference,
+};
 pub use ringing::{RingingCheck, RingingStatus, check_ringing, review_ringing};
 mod local_line;
 pub use local_line::{LocalLineArea, local_line_area};
@@ -326,9 +329,29 @@ fn correct_1d(
                 let signed = options.mixed_sign.unwrap_or_else(|| phase_sensitive(out));
                 let source = phase_source.unwrap_or(&out.data);
                 let previous = out.warnings.len();
-                if let Some(mut phase) =
-                    phase::estimate(source, signed, retained_fraction, &mut out.warnings)?
-                {
+                let raw_protons =
+                    !signed && out.axes[0].nucleus == "1H" && retained_fraction.is_some();
+                let ordinary_width = (raw_protons && out.proton_irradiation.is_none())
+                    .then_some(out.axes[0].width_hz);
+                if let Some(mut phase) = phase::estimate(
+                    source,
+                    signed,
+                    retained_fraction,
+                    ordinary_width,
+                    &mut out.warnings,
+                )? {
+                    if raw_protons
+                        && let Some(crate::ProtonIrradiation::OffsetHz(offset)) =
+                            out.proton_irradiation
+                        && let Some((revised, count)) =
+                            proton_phase::consensus(source, out.axes[0].width_hz, offset, phase)
+                    {
+                        phase = revised;
+                        out.warnings.truncate(previous);
+                        out.warnings.push(format!(
+                            "Automatic phase revised from {count} separated ¹H peaks away from irradiation. Check the affected band separately. Its signal is retained."
+                        ));
+                    }
                     if !signed
                         && out.axes[0].nucleus == "19F"
                         && let Some(fraction) = retained_fraction
@@ -564,6 +587,7 @@ pub fn process_with_estimates(
         scans: input.scans,
         receiver_gain: input.receiver_gain,
         relaxation_delay_s: input.relaxation_delay_s,
+        proton_irradiation: input.proton_irradiation,
         array_step: input.array_step.clone(),
         warnings: input.warnings.clone(),
         axes: axes.clone(),
@@ -657,25 +681,13 @@ pub fn process_with_estimates(
             },
         )?;
         if options.auto_reference
-            && direct.nucleus == "1H"
-            && input.solvent.eq_ignore_ascii_case("CDCl3")
+            && let Some((standard, observed)) = proton_reference::automatic(&out)
         {
-            let candidates = peaks(&out, 0.01);
-            let mut nearby = candidates.iter().filter(|p| p.ppm.abs() < 0.05);
-            if let Some(p) = nearby.next()
-                && p.ppm.abs() < 0.02
-                && nearby.next().is_none()
-                && candidates
-                    .iter()
-                    .any(|line| (line.ppm - p.ppm - 7.26).abs() < 0.04)
-            {
-                out.axes[0].center_ppm -= p.ppm;
-                out.assumed_tms_ppm = Some(options.shift_ppm);
-                out.warnings.push(format!(
-                    "Assumed isolated line at {:.5} ppm is TMS. Referenced to 0 ppm.",
-                    p.ppm
-                ));
-            }
+            out.axes[0].center_ppm -= observed;
+            out.assumed_tms_ppm = Some(options.shift_ppm);
+            out.warnings.push(format!(
+                "Assumed {standard} at {observed:.5} ppm. Referenced to 0 ppm before manual offsets. Confirm the standard or remove the automatic reference."
+            ));
         }
     }
     out.axes[0].center_ppm += options.shift_ppm;

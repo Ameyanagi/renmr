@@ -45,7 +45,7 @@ def on_files(files, config):
     formats = readme.split("## Data readers\n", 1)[1].split("\n## ", 1)[0]
     add("formats.md", """# Open a recording
 
-Drop an experiment folder or ZIP onto ReNMR, or choose **Open**. Keep vendor parameter files next to their binary data. The desktop can find companion files beside a selected FID. In a browser select the entire folder or ZIP. The first successful import replaces the example.
+Drop an experiment folder or ZIP onto ReNMR, or choose **Open**. Keep vendor parameter files next to their binary data. The desktop can find companion files beside a selected FID. In a browser select the entire folder or ZIP. If you opened the example, importing your own data replaces it.
 
 Use a complex acquisition for phase correction. A processed real trace is useful for checking peak positions and comparing a vendor result.
 

@@ -50,7 +50,7 @@ fn large_natural_products_produce_traceable_fits_without_changing_exact_simulati
             (error / energy).sqrt() < 1e-6,
             "Site traces for {id} do not reproduce the fit"
         );
-        let limit = if id == "bmse000375" { 0.25 } else { 0.50 };
+        let limit = if id == "bmse000375" { 0.20 } else { 0.31 };
         assert!(
             fit.relative_error < limit,
             "{id} left residual {} (limit {limit})",

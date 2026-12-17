@@ -116,6 +116,42 @@ fn expand(molecule: &Molecule) -> Result<(Prediction, Vec<usize>)> {
     Ok((model, parents))
 }
 
+// In a resolved three-spin triangle each apparent splitting occurs at
+// both ends of one edge. The three outer spans give the sum of the two
+// magnitudes at each site, so half their total minus the opposite span
+// gives each |J|. Check the inner lines too before trusting the match.
+fn triangle_guess(
+    layout: &[usize],
+    patterns: &[Vec<splittings::Pattern>],
+) -> Option<([f64; 3], f64)> {
+    let &[a, b, c] = layout else { return None };
+    if a == b || b == c || c == a {
+        return None;
+    }
+    let mut spans = [0.; 3];
+    for (i, &k) in layout.iter().enumerate() {
+        let &[x, y] = patterns[i][k].guesses.first()?.as_slice() else {
+            return None;
+        };
+        // A zero pads an unresolved splitting. Matching two such zeros
+        // would mistake unrelated doublets for a fully connected triangle.
+        if x == 0. {
+            return None;
+        }
+        spans[i] = x + y;
+    }
+    let total = spans.iter().sum::<f64>() * 0.5;
+    let [ab, ac, bc] = [spans[2], spans[1], spans[0]].map(|span| total - span);
+    let mut mismatch = 0.0_f64;
+    for (i, small) in [ab.min(ac), ab.min(bc), ac.min(bc)].into_iter().enumerate() {
+        if small <= 0. {
+            return None;
+        }
+        mismatch = mismatch.max((patterns[i][layout[i]].guesses[0][0] - small).abs());
+    }
+    Some(([ab, ac, bc], mismatch))
+}
+
 // A single crowded envelope may contain two protons. Rank assignments by
 // measured multiplet evidence, approximate equal areas per proton and soft
 // chemical distances. Penalize disagreement gently for unusual environments.
@@ -147,7 +183,11 @@ fn layouts(
             .collect();
         let mut ids: Vec<_> = (0..r.len()).collect();
         ids.sort_by(|&a, &b| cost[a].total_cmp(&cost[b]));
-        ids.truncate(5);
+        // All region triples are affordable, and dropping a weak member
+        // before checking its partners can lose the only consistent network.
+        if n != 3 || system.couplings.len() != 3 {
+            ids.truncate(5);
+        }
         for j in 0..4.min(r.len()) {
             if !ids.contains(&j) {
                 ids.push(j);
@@ -191,12 +231,29 @@ fn layouts(
             let x = r[j].center;
             penalty += costs[i][j];
             if i > 0 && parents[i - 1] == parents[i] {
-                penalty += 0.5 * (x - r[assignment[i - 1]].center).powi(2).ln_1p();
+                // Two shifts from the same parent share its environment.
+                // Scale their soft separation cost by its shift uncertainty.
+                let spread = system.spins[i].sigma_ppm.max(0.3);
+                penalty += ((x - r[assignment[i - 1]].center) / spread).powi(2).ln_1p();
             }
+        }
+        if let Some((_, mismatch)) = triangle_guess(&assignment, patterns) {
+            // Give joint consistency the weight of one region's shape.
+            let width = assignment.iter().map(|&k| r[k].width).sum::<f64>() / 3.;
+            penalty -= 3. / (1. + (mismatch / width).powi(2));
         }
         out.push((penalty, assignment.clone()));
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // A triangle's spans identify the three signals, but not which two
+    // share a parent. Keep the other labels for the leading triangle in
+    // the search so a close alternative can survive crowded spectra.
+    if let Some((_, best)) = out.first()
+        && triangle_guess(best, patterns).is_some()
+    {
+        let signals = best.clone();
+        out.sort_by_key(|(_, layout)| !signals.iter().all(|k| layout.contains(k)));
+    }
     out.truncate(20);
     out
 }
@@ -287,6 +344,14 @@ impl Search {
                         let j = rng.pick(values.len());
                         x[n + l] = system.couplings[l].hz.signum() * values.swap_remove(j);
                     }
+                }
+            }
+            if trial == 0
+                && let Some((js, _)) = triangle_guess(&placement, patterns)
+            {
+                x[..n].fill(0.);
+                for ((value, edge), j) in x[n..].iter_mut().zip(&system.couplings).zip(js) {
+                    *value = j * edge.hz.signum();
                 }
             }
             for (v, &(lo, hi)) in x.iter_mut().zip(&bounds) {
@@ -682,31 +747,21 @@ pub fn assign_protons(
         .atoms
         .iter()
         .any(|a| crate::structure::is_metal(&a.element));
-    if !eligible || !metal {
-        let mut fit = super::refine_assignment_with_cancel(
-            &prediction.system,
-            &prediction.system,
-            ppm,
-            measured,
-            mhz,
-            &cancelled,
-        )?;
+    let (prediction, mut fit) =
+        super::hypothesis::fit_molecule(molecule, prediction, ppm, measured, mhz, &cancelled)?;
+    if !eligible
+        || !complete
+        || (!fit.poor_match && fit.relative_error <= 0.25 && fit.support.iter().all(|&s| s >= 0.7))
+    {
         if !eligible
-            || !complete
-            || (!fit.poor_match
-                && fit.relative_error <= 0.25
-                && fit.support.iter().all(|&s| s >= 0.7))
+            && !metal
+            && !fit.clustered
+            && let Some(trial) =
+                methylene::try_split(&prediction, &mut fit, ppm, measured, mhz, &cancelled)?
         {
-            if !eligible
-                && !metal
-                && !fit.clustered
-                && let Some(trial) =
-                    methylene::try_split(&prediction, &mut fit, ppm, measured, mhz, &cancelled)?
-            {
-                return Ok(trial);
-            }
-            return Ok(ProtonAssignment::Whole { prediction, fit });
+            return Ok(trial);
         }
+        return Ok(ProtonAssignment::Whole { prediction, fit });
     }
     let mut found = find_fragment(molecule, ppm, measured, mhz, &cancelled)?;
     let pairs = found

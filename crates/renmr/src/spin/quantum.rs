@@ -5,14 +5,71 @@ use super::{Line, Result, System};
 
 mod cluster;
 use cluster::Cluster;
+use std::cell::RefCell;
 
 const MAX_STATES: usize = 4096;
 const MAX_BLOCK: usize = 128;
 
 pub(super) struct Hamiltonian {
-    isolated: Vec<usize>,
-    sectors: Vec<Sector>,
+    pub(super) isolated: Vec<usize>,
+    exact: Vec<ExactComponent>,
     clusters: Vec<Cluster>,
+}
+
+struct ExactComponent {
+    sectors: Vec<Sector>,
+    cache: Option<LineCache>,
+}
+
+/// Three recent total spectra for one independent component or local cluster.
+/// A coordinate search can try both directions then return to its starting point.
+struct LineCache {
+    params: Vec<usize>,
+    entries: RefCell<[CacheEntry; 3]>,
+}
+
+#[derive(Default)]
+struct CacheEntry {
+    mhz: f64,
+    values: Vec<f64>,
+    lines: Vec<Line>,
+}
+
+impl LineCache {
+    fn new(params: Vec<usize>) -> Self {
+        Self {
+            params,
+            entries: RefCell::default(),
+        }
+    }
+
+    fn load(&self, mhz: f64, values: &[f64], lines: &mut Vec<Line>) -> bool {
+        let mut entries = self.entries.borrow_mut();
+        let Some(hit) = entries.iter().position(|entry| {
+            entry.mhz == mhz
+                && self
+                    .params
+                    .iter()
+                    .map(|&k| values[k])
+                    .eq(entry.values.iter().copied())
+        }) else {
+            return false;
+        };
+        entries[..=hit].rotate_right(1);
+        lines.extend_from_slice(&entries[0].lines);
+        true
+    }
+
+    fn save(&self, mhz: f64, values: &[f64], lines: &[Line]) {
+        let mut entries = self.entries.borrow_mut();
+        entries.rotate_right(1);
+        let entry = &mut entries[0];
+        entry.mhz = mhz;
+        entry.values.clear();
+        entry.values.extend(self.params.iter().map(|&k| values[k]));
+        entry.lines.clear();
+        entry.lines.extend_from_slice(lines);
+    }
 }
 
 struct Sector {
@@ -79,6 +136,10 @@ impl super::Fit {
 }
 
 impl Hamiltonian {
+    pub(super) fn is_clustered(&self) -> bool {
+        !self.clusters.is_empty()
+    }
+
     pub fn new(system: &System, fitting: bool) -> Result<Self> {
         Self::prepare(system, fitting, None)
     }
@@ -109,7 +170,7 @@ impl Hamiltonian {
         }
         let mut isolated = vec![];
         let mut clusters = vec![];
-        let mut sectors = vec![];
+        let mut exact = vec![];
         for sites in groups.iter().filter(|g| !g.is_empty()) {
             if sites.len() == 1 {
                 isolated.push(sites[0]);
@@ -118,7 +179,21 @@ impl Hamiltonian {
             // Constructing a component can fail only at the two exact size
             // limits. Never substitute an approximation for a failed diagonalization.
             match component(system, sites) {
-                Ok(exact) => sectors.extend(exact),
+                Ok(sectors) => {
+                    // A coordinate step in another component leaves these
+                    // transitions unchanged. Single-component systems rarely
+                    // revisit the same parameters during a sweep.
+                    let cache = (fitting && sites.len() < system.spins.len()).then(|| {
+                        let mut params = sites.clone();
+                        for (k, j) in system.couplings.iter().enumerate() {
+                            if sites.contains(&j.a) && sites.contains(&j.b) {
+                                params.push(system.spins.len() + k);
+                            }
+                        }
+                        LineCache::new(params)
+                    });
+                    exact.push(ExactComponent { sectors, cache });
+                }
                 Err(e) => {
                     let Some(mhz) = assignment_mhz else {
                         return Err(e);
@@ -129,7 +204,7 @@ impl Hamiltonian {
         }
         Ok(Self {
             isolated,
-            sectors,
+            exact,
             clusters,
         })
     }
@@ -162,11 +237,21 @@ impl Hamiltonian {
             .map(|s| s.ppm * mhz)
             .chain(system.couplings.iter().map(|j| j.hz))
             .collect();
-        for sector in &self.sectors {
-            if selected.is_some_and(|i| !sector.blocks[0].raising.iter().any(|r| r.site == i)) {
+        for ExactComponent { sectors, cache } in &self.exact {
+            if selected.is_some_and(|i| !sectors[0].blocks[0].raising.iter().any(|r| r.site == i)) {
                 continue;
             }
-            sector.lines(&parameters, mhz, 1., selected, &mut lines)?;
+            let cache = cache.as_ref().filter(|_| selected.is_none());
+            if cache.is_some_and(|c| c.load(mhz, &parameters, &mut lines)) {
+                continue;
+            }
+            let start = lines.len();
+            for sector in sectors {
+                sector.lines(&parameters, mhz, 1., selected, &mut lines)?;
+            }
+            if let Some(c) = cache {
+                c.save(mhz, &parameters, &lines[start..]);
+            }
         }
         for cluster in &self.clusters {
             cluster.lines(system, &mut parameters, mhz, selected, &mut lines)?;
@@ -345,26 +430,57 @@ impl Block {
                     h[p * n + p] -= t * x;
                     h[q * n + q] += t * x;
                     h[p * n + q] = 0.0;
-                    h[q * n + p] = 0.0;
-                    for k in 0..n {
-                        if k != p && k != q {
-                            let (a, b) = (h[k * n + p], h[k * n + q]);
-                            h[k * n + p] = c * a - s * b;
-                            h[p * n + k] = h[k * n + p];
-                            h[k * n + q] = s * a + c * b;
-                            h[q * n + k] = h[k * n + q];
-                        }
-                        let (a, b) = (v[k * n + p], v[k * n + q]);
-                        v[k * n + p] = c * a - s * b;
-                        v[k * n + q] = s * a + c * b;
+                    let rotate = |a: &mut f64, b: &mut f64| {
+                        let (x, y) = (*a, *b);
+                        *a = c * x - s * y;
+                        *b = s * x + c * y;
+                    };
+
+                    // Columns before p live in the lower triangle. In the
+                    // remaining square only the upper triangle is current.
+                    // Thus only p < k < q needs a strided access to h[k,q].
+                    let (head, tail) = h.split_at_mut(q * n);
+                    let (top, middle) = head.split_at_mut((p + 1) * n);
+                    let row_p = &mut top[p * n..];
+                    let row_q = &mut tail[..n];
+                    for (a, b) in row_p[..p].iter_mut().zip(&mut row_q[..p]) {
+                        rotate(a, b);
                     }
+                    for (a, row) in row_p[p + 1..q].iter_mut().zip(middle.chunks_exact_mut(n)) {
+                        rotate(a, &mut row[q]);
+                    }
+                    for (a, b) in row_p[q + 1..].iter_mut().zip(&mut row_q[q + 1..]) {
+                        rotate(a, b);
+                    }
+
+                    // Keep eigenvectors contiguous during the sweeps.
+                    let (head, tail) = v.split_at_mut(q * n);
+                    for (a, b) in head[p * n..(p + 1) * n].iter_mut().zip(&mut tail[..n]) {
+                        rotate(a, b);
+                    }
+                }
+                // Subsequent pivots use column p from the lower triangle.
+                for q in p + 1..n {
+                    h[q * n + p] = h[p * n + q];
                 }
             }
             if done {
+                // Restore the column convention used by transitions().
+                for i in 0..n {
+                    for j in 0..i {
+                        v.swap(i * n + j, j * n + i);
+                    }
+                }
                 return Ok(Eigen {
                     energy: (0..n).map(|i| h[i * n + i]).collect(),
                     vectors: v,
                 });
+            }
+            // Restore the upper triangle for the next sweep.
+            for p in 0..n {
+                for q in p + 1..n {
+                    h[p * n + q] = h[q * n + p];
+                }
             }
         }
         Err("Spin Hamiltonian diagonalization did not converge".into())
@@ -428,3 +544,35 @@ impl Block {
 
 #[cfg(test)]
 mod projection_tests;
+
+#[test]
+fn cached_components_match_fresh_solutions_after_independent_changes() {
+    let mut system = crate::structure::parse("CCOCCCl")
+        .unwrap()
+        .predict("1H")
+        .unwrap()
+        .system;
+    let h = Hamiltonian::for_assignment(&system, 500.).unwrap();
+    assert_eq!(h.exact.len(), 2);
+    let check = |s: &System, mhz| {
+        let fresh = Hamiltonian::new(s, false).unwrap();
+        for selected in [None, Some(1), None] {
+            let lines = |q: &Hamiltonian| {
+                q.collect_lines(s, mhz, selected)
+                    .unwrap()
+                    .into_iter()
+                    .map(|l| (l.spin, l.ppm.to_bits(), l.intensity.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(lines(&h), lines(&fresh));
+        }
+    };
+    let start = system.spins[0].ppm;
+    for delta in [0., -0.01, 0.01, 0.] {
+        system.spins[0].ppm = start + delta;
+        check(&system, 500.);
+    }
+    system.couplings[1].hz += 0.7;
+    check(&system, 500.);
+    check(&system, 400.);
+}

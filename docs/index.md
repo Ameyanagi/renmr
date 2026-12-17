@@ -6,6 +6,8 @@ ReNMR opens to a blank workspace ready for your experiment folders, files, ZIP a
 
 [![Proton spectrum with a selected quartet, measured coupling and ReShiki drawing](images/workspace.png)](images/workspace.png)
 
+When you drop your own 1D proton recording, ReNMR can [fit a drawing or propose local spin groups](fitting.md). The [fit checks](fit-validation.md) explain how to distinguish a convincing overlay from a supported assignment.
+
 ## 1. Check the recording
 
 Start on **¹H**. Choose **Process** or press **B**. The lower pane shows the original complex signal, called the free induction decay (FID). The strip below it records the filter delay, window, FFT size, phase and baseline settings.
@@ -38,7 +40,7 @@ The [serotonin spectrum from BMRB](https://doi.org/10.13018/BMSE000757) illustra
 
 ## 3. Fit the proton spectrum
 
-Choose **Fit & assign**. The measured trace is black, the fitted trace blue and the difference red. Choose **Offset** to separate the traces vertically. Open **Simulation** to compare each start with its fitted value, including linewidth.
+Choose **Fit & assign** for a fresh automatic fit. To guide the optimizer, [assign one or more shifts by clicking the drawing](fitting.md#start-a-fit-by-clicking-the-structure). The measured trace is black, the fitted trace blue and the difference red. Choose **Offset** to separate the traces vertically. Open **Simulation** to compare each start with its fitted value, including linewidth.
 
 [![Provisional assignment with measured and fitted traces, residuals and the linked structure](images/assignment.png)](images/assignment.png)
 

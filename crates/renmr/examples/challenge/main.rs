@@ -30,7 +30,7 @@ fn jcamp(y: &[f64], mhz: f64) -> String {
     text
 }
 
-fn analyze(data: &[u8]) -> Result<spin::MixtureFit> {
+fn analyze(data: &[u8], refine_profiles: bool) -> Result<spin::MixtureFit> {
     let d = renmr::read(&[("unknown.dx", data)])?;
     let a = &d.axes[0];
     if !d.processed || d.axes.len() != 1 || a.nucleus != "1H" {
@@ -38,7 +38,12 @@ fn analyze(data: &[u8]) -> Result<spin::MixtureFit> {
     }
     let ppm: Vec<_> = (0..a.points).map(|i| a.ppm(i)).collect();
     let y: Vec<_> = d.data.iter().map(|v| v.re).collect();
-    spin::fit_mixture(&source::references(), &ppm, &y, a.frequency_mhz, 0.10)
+    let fit = if refine_profiles {
+        spin::fit_mixture_with_drift
+    } else {
+        spin::fit_mixture
+    };
+    fit(&source::references(), &ppm, &y, a.frequency_mhz, 0.10)
 }
 
 fn score(t: &Truth, fit: &spin::MixtureFit) -> Value {
@@ -109,15 +114,16 @@ fn summarize(name: &str, fit: &spin::MixtureFit) -> Value {
         })
         .collect();
     json!({"file":name,"components":components,"residual":fit.relative_error,
+        "refinement":fit.refinement,
         "warnings":fit.warnings,"noise":fit.noise_sd,"unknown":fit.unexplained_ppm})
 }
 
-fn run(dir: &Path, seed: u64, i: usize) -> Result<(Value, Value, Value)> {
+fn run(dir: &Path, seed: u64, i: usize, refine_profiles: bool) -> Result<(Value, Value, Value)> {
     let (truth, y) = source::generate(seed, i)?;
     let dx = jcamp(&y, truth.field);
     let name = format!("s{i:06}.dx");
     fs::write(dir.join("spectra").join(&name), &dx).map_err(|e| e.to_string())?;
-    let fit = analyze(dx.as_bytes())?;
+    let fit = analyze(dx.as_bytes(), refine_profiles)?;
     let result = summarize(&name, &fit);
     let score = score(&truth, &fit);
     if i < CASES.len() * 4 {
@@ -138,11 +144,12 @@ fn run(dir: &Path, seed: u64, i: usize) -> Result<(Value, Value, Value)> {
 }
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    let refine_profiles = args.next_if(|v| v == "--refine-profiles").is_some();
     let out = args.next().unwrap_or_else(|| "target/challenge".into());
     if out == "--replay" {
         let path = args.next().ok_or("Supply a .dx file")?;
-        let fit = analyze(&fs::read(&path)?)?;
+        let fit = analyze(&fs::read(&path)?, refine_profiles)?;
         println!("{}", serde_json::to_string_pretty(&summarize(&path, &fit))?);
         return Ok(());
     }
@@ -150,7 +157,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let count: usize = args.next().unwrap_or_else(|| "64".into()).parse()?;
     let seed: u64 = args.next().unwrap_or_else(|| "12345".into()).parse()?;
     if count == 0 || args.next().is_some() {
-        return Err("Use challenge [directory] [positive count] [seed]".into());
+        return Err("Use challenge [--refine-profiles] [directory] [positive count] [seed]".into());
     }
     if dir.join("spectra").exists() {
         return Err("Choose a new output folder to avoid mixing runs.".into());
@@ -172,7 +179,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     if i >= count {
                         break;
                     }
-                    part.push((i, run(dir, seed, i)));
+                    part.push((i, run(dir, seed, i, refine_profiles)));
                 }
                 part
             }));
@@ -210,7 +217,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     fs::write(
         dir.join("library.json"),
         serde_json::to_string_pretty(
-            &json!({"library":library,"seed":seed,"n":count,"max_shift_ppm":0.1}),
+            &json!({"library":library,"seed":seed,"n":count,"max_shift_ppm":0.1,"refine_profiles":refine_profiles}),
         )?,
     )?;
     for (case, [good, total]) in CASES.iter().zip(summaries) {

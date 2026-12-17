@@ -2,6 +2,45 @@ use super::*;
 use crate::SimulationField::{self, Coupling, Linewidth, Shift};
 use iced::widget::column;
 
+fn isolated_lines(d: &Document) -> El<'static> {
+    let Some(r) = &d.isolated else {
+        return hint(
+            ghost("Fit extra lines", Msg::ToggleIsolatedLines),
+            "Fit isolated positive peaks left in the residual. Keep the original spin model and assignments.",
+        );
+    };
+    let mut content = column![
+        ghost("Hide extra lines", Msg::ToggleIsolatedLines),
+        txt(
+            format!("{:.2}% combined residual", 100. * r.relative_error),
+            13.,
+            INK
+        )
+        .font(MED),
+        sub("Unassigned. May include solvent, standards or unresolved multiplets."),
+    ]
+    .spacing(4);
+    for line in &r.lines {
+        let text = format!(
+            "{:.4} ppm   ·   {:.2} Hz   ·   {:.1}%",
+            line.ppm,
+            line.linewidth_hz,
+            100. * line.relative_error
+        );
+        let detail = match line.shoulder {
+            Some(s) => format!(
+                "Local error and main width. Shared asymmetry from {:.4} and {:.4} ppm. The shoulder is not a J measurement.",
+                s.anchors_ppm[0], s.anchors_ppm[1]
+            ),
+            None => {
+                "Inspect this peak. Values show its center, width and local residual.".to_owned()
+            }
+        };
+        content = content.push(hint(ghost(text, Msg::Inspect(line.ppm)), detail));
+    }
+    content.into()
+}
+
 impl Workspace {
     pub(super) fn simulation_view<'a>(
         &'a self,
@@ -11,10 +50,47 @@ impl Workspace {
     ) -> El<'a> {
         if let Some(m) = &d.mixture {
             let fit = &m.fit;
+            let parameters = match &fit.refinement {
+                Some(r) if r.adjusted => "mean shift per reference · fitted internal shifts and J",
+                _ => "per reference · fixed internal shifts and J",
+            };
             let mut notes = column![
-                txt(format!("Provisional mixture · {:.2}% residual", 100. * fit.relative_error), 13., INK).font(MED),
-                sub(format!("±{} ppm per reference · fixed internal shifts and J. Scales are in signal units.",m.max_shift_ppm))
-            ].spacing(5);
+                txt(
+                    format!(
+                        "Provisional mixture · {:.2}% residual",
+                        100. * fit.relative_error
+                    ),
+                    13.,
+                    INK
+                )
+                .font(MED),
+                sub(format!(
+                    "±{} ppm {parameters}. Scales are in signal units.",
+                    m.max_shift_ppm
+                ))
+            ]
+            .spacing(5);
+            if let Some(r) = &fit.refinement {
+                notes = notes.push(sub(format!(
+                    "Common phase {:+.2}° in the model · fixed fit {:.2}% residual",
+                    r.phase_deg,
+                    100. * r.rigid_relative_error
+                )));
+            } else if m.refine_profiles {
+                notes = notes.push(sub(
+                    "Insufficient evidence for a shared phase. Kept the fixed fit.",
+                ));
+            }
+            if m.refine_profiles || fit.components.iter().filter(|v| v.scale.is_some()).count() >= 2
+            {
+                notes = notes.push(hint(
+                    ghost(if m.refine_profiles { "Refit fixed references" } else { "Test phase and drift" }, Msg::ToggleProfileDrift),
+                    "Compare the original library with a common phase and small changes to site shifts and J. Measured data stay unchanged.",
+                ));
+            }
+            if d.proton_absorption() {
+                notes = notes.push(isolated_lines(d));
+            }
             if let Some(p) = fit.unexplained_ppm {
                 notes = notes.push(ghost(
                     format!("Inspect residual at {p:.4} ppm"),
@@ -92,15 +168,117 @@ impl Workspace {
                 .height(Fill)
                 .into();
         }
+        if let Some(p) = &d.provisional {
+            let pairs = p
+                .groups
+                .iter()
+                .filter(|g| !g.system.couplings.is_empty())
+                .count();
+            let mut notes = column![
+                txt("Provisional proton groups", 14., INK).font(MED),
+                sub(format!("{pairs} coupled · {} singlets · {} unresolved",
+                    p.groups.len() - pairs, p.unassigned_ppm.len())),
+                txt(format!("{:.2}% full residual", p.relative_error * 100.), 13., INK).font(MED),
+                sub("Each row shows a shift and its relative count. Couplings refer to the first signal in each group."),
+                sub("Add a drawing to assign atoms."),
+                ghost("Add structure…", Msg::Tab(Tab::Edit)),
+            ].spacing(5);
+            notes = notes.push(isolated_lines(d));
+            for warning in &p.warnings {
+                notes = notes.push(txt(warning, 12., WARN));
+            }
+            let mut results = column![].spacing(4);
+            if p.groups.is_empty() {
+                results = results.push(txt("No unique spin groups found", 13., WARN));
+            } else {
+                results = results.push(
+                    row![
+                        sub("Group").width(50),
+                        sub("Shift (ppm) · count").width(Fill),
+                        sub("|J| (Hz)").width(68),
+                        sub("FWHM (Hz)").width(80),
+                        sub("Local error").width(78),
+                    ]
+                    .align_y(Center),
+                );
+            }
+            for (i, g) in p.groups.iter().enumerate() {
+                if i > 0 {
+                    results = results.push(hair());
+                }
+                for (k, s) in g.system.spins.iter().enumerate() {
+                    let label = if g.system.spins.len() == 1 {
+                        format!("{:.4} · s", s.ppm)
+                    } else {
+                        format!("{:.4} · {}", s.ppm, s.count)
+                    };
+                    let shift = hint(
+                        button(txt(label, 13., BLUE).font(MED))
+                            .style(flat(false))
+                            .padding([3, 4])
+                            .on_press(Msg::Inspect(s.ppm)),
+                        "Inspect this signal in the measured spectrum",
+                    );
+                    let j = g
+                        .system
+                        .couplings
+                        .iter()
+                        .find(|j| j.b == k)
+                        .map_or_else(|| "—".to_string(), |j| format!("{:.2}", j.hz.abs()));
+                    let group = |value| if k == 0 { value } else { String::new() };
+                    results = results.push(
+                        row![
+                            num(group((i + 1).to_string())).width(50),
+                            container(shift).width(Fill),
+                            num(j).width(68),
+                            num(group(format!("{:.2}", g.system.linewidth_hz))).width(80),
+                            num(group(format!("{:.1}%", g.relative_error * 100.))).width(78),
+                        ]
+                        .align_y(Center),
+                    );
+                }
+            }
+            if !p.unassigned_ppm.is_empty() {
+                results = results
+                    .push(hair())
+                    .push(sub("Unresolved signals (ppm) · select to inspect"));
+                let columns = if width > 820. { 5 } else { 4 };
+                for chunk in p.unassigned_ppm.chunks(columns) {
+                    let mut line = row![].spacing(4);
+                    for &ppm in chunk {
+                        line = line.push(ghost(format!("{ppm:.4}"), Msg::Inspect(ppm)));
+                    }
+                    results = results.push(line);
+                }
+            }
+            let body: El = if width > 820. {
+                row![
+                    results.width(iced::Length::FillPortion(2)),
+                    notes.width(iced::Length::FillPortion(1))
+                ]
+                .spacing(20)
+                .into()
+            } else {
+                column![notes, results].spacing(10).into()
+            };
+            return scrollable(container(body).padding([10, 18]).width(Fill))
+                .height(Fill)
+                .into();
+        }
         let model = match prediction {
             Ok(Some(model)) => model,
             Ok(None) => {
-                let content = row![
-                    sub("Add a structure for a single-component fit."),
-                    ghost("Add structure…", Msg::Tab(Tab::Edit))
-                ]
-                .spacing(12)
-                .align_y(Center);
+                let mut content = row![ghost("Add structure…", Msg::Tab(Tab::Edit))]
+                    .spacing(12)
+                    .align_y(Center);
+                if d.proton_absorption() {
+                    content = content.push(
+                        primary("Infer spin groups", Msg::Fit)
+                            .on_press_maybe(self.busy.is_none().then_some(Msg::Fit)),
+                    );
+                } else {
+                    content = content.push(sub("Add a structure for a single-component fit."));
+                }
                 return container(content).padding(16).into();
             }
             Err(reason) => return container(txt(reason, 13., WARN)).padding(16).into(),
@@ -180,7 +358,7 @@ impl Workspace {
                 }
                 if spin.count == 2 {
                     split = split.push(if spin.pinned {
-                        sub(format!("{} · Unlock in Assignments", site(i))).into()
+                        sub(format!("{} · Unlock in Simulation", site(i))).into()
                     } else {
                         El::from(ghost(
                             format!("Split {} into a/b", site(i)),
@@ -277,6 +455,39 @@ impl Workspace {
             .height(Fill)
             .into();
         }
+        let parameter = |field: SimulationField, value: f64, locked: bool| {
+            let display: El<'_> = if locked {
+                let label = match field {
+                    Shift(_) => format!("{value:.5}"),
+                    _ => format!("{value:.3}"),
+                };
+                hint(
+                    txt(label, 12., BLUE).font(NUM_FONT),
+                    format!("Fixed at {value}"),
+                )
+            } else {
+                input(field, value).into()
+            };
+            row![
+                display,
+                hint(
+                    tool(
+                        if locked { Icon::Lock } else { Icon::Unlock },
+                        "",
+                        Msg::ToggleStartLock(field),
+                        locked
+                    )
+                    .padding([5, 6]),
+                    if locked {
+                        "Unlock for refinement"
+                    } else {
+                        "Hold this value fixed during refinement"
+                    },
+                )
+            ]
+            .spacing(3)
+            .align_y(Center)
+        };
         let mut shifts = column![].spacing(5).padding([7, 16]);
         for i in crate::simulation::site_order(model) {
             let spin = &system.spins[i];
@@ -299,14 +510,10 @@ impl Workspace {
             } else if width >= 700. && d.spectrum.axes[0].nucleus == "1H" {
                 line = line.push(sub(format!("· {} H", spin.nuclei())));
             }
-            if spin.pinned {
-                shifts = shifts.push(
-                    line.push(gap())
-                        .push(sub(format!("Locked · {:.5}", spin.ppm))),
-                );
-            } else {
-                shifts = shifts.push(line.push(gap()).push(input(Shift(i), spin.ppm)));
-            }
+            shifts = shifts.push(
+                line.push(gap())
+                    .push(parameter(Shift(i), spin.ppm, spin.pinned)),
+            );
         }
         let mut pairs = column![].spacing(5).padding([7, 16]);
         if let Some(renmr::spin::MethyleneReview::Split { .. }) =
@@ -331,7 +538,8 @@ impl Workspace {
                     pair.push(value)
                 };
             }
-            pairs = pairs.push(pair.push(gap()).push(input(Coupling(i), j.hz)));
+            let locked = fitted.map_or_else(|| j.sigma_hz == 0., |a| a.coupling_locked(i));
+            pairs = pairs.push(pair.push(gap()).push(parameter(Coupling(i), j.hz, locked)));
         }
         if system.couplings.is_empty() {
             pairs = pairs.push(sub("No couplings in this model."));
@@ -379,8 +587,12 @@ impl Workspace {
                 "External ¹³C pairs · {} · settings below J couplings",
                 satellites.len()
             ))
+        } else if self.simulation.model.is_some() && d.analysis.is_none() {
+            sub("Lock the shifts and J values you trust. Refine can move all other values.")
         } else if self.simulation.model.is_some() {
-            sub("Pending model. Fit near starts limits refinement to ±22 Hz around each site.")
+            sub(
+                "Lock values to keep them fixed. The plot shows the last completed fit until you refine.",
+            )
         } else if d.analysis.is_some() {
             if d.analysis.as_ref().is_some_and(|a| a.local_error.is_some()) {
                 sub("Local fit · ±22 Hz. Use Fit near starts to refine again.")
@@ -390,7 +602,9 @@ impl Workspace {
                 sub("Edit the next start. The plot and arrows show the last completed fit.")
             }
         } else {
-            sub("Structure estimates. Fit & assign searches the spectrum automatically.")
+            sub(
+                "Structure estimates. Use Assign shifts on the drawing or lock any shift or J before fitting.",
+            )
         };
         let local = self.simulation.prefers_local(d.analysis.as_deref());
         let mut controls = column![
@@ -422,6 +636,8 @@ impl Workspace {
                 primary(
                     if local {
                         "Fit near starts"
+                    } else if self.simulation.model.is_some() {
+                        "Refine"
                     } else if fitted.is_none()
                         && self.simulation.edits.is_empty()
                         && self.simulation.model.is_none()
@@ -440,14 +656,16 @@ impl Workspace {
             .align_y(Center),
         ];
         if d.spectrum.axes[0].nucleus == "1H" {
-            if fitted.is_some_and(|a| a.fit.group_widths.is_some())
+            if fitted.is_some() && d.proton_absorption() {
+                controls = controls.push(isolated_lines(d));
+            }
+            if fitted.is_some_and(|a| a.fit.group_widths.is_some() && a.can_replay())
                 && self.simulation.edits.is_empty()
             {
                 controls=controls.push(hint(ghost("Refit with one width",Msg::FitShared),"Replay the original starts with a shared FWHM. Undo restores the group widths."));
-            } else if fitted.is_some()
+            } else if fitted.is_some_and(|a| !a.has_locks())
                 && self.simulation.model.is_none()
                 && self.simulation.edits.is_empty()
-                && !system.spins.iter().any(|s| s.pinned)
             {
                 controls=controls.push(hint(ghost("Search fragment again",Msg::FindFragment),"Start from the drawing and spectrum only. Excludes isolated sites. Undo restores your fit."));
             }
