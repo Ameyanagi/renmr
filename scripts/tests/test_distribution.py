@@ -145,3 +145,19 @@ class Distribution(unittest.TestCase):
         self.assertEqual(pages["permissions"], {"contents": "read"})
         self.assertIn("refs/heads/main", pages["jobs"]["deploy"]["if"])
         self.assertIn("pull_request", pages["jobs"]["deploy"]["if"])
+
+    def test_pages_keeps_the_pinned_app_with_the_guides(self):
+        pages = yaml.load((ROOT / ".github/workflows/pages.yml").read_text(), Loader=yaml.BaseLoader)
+        build = pages["jobs"]["build"]
+        self.assertRegex(build["env"]["RENMR_DEV_REVISION"], r"^[0-9a-f]{40}$")
+        steps = build["steps"]
+        checkout = next(step for step in steps if step.get("with", {}).get("path") == "dev-source")
+        self.assertEqual(checkout["with"]["ref"], "${{ env.RENMR_DEV_REVISION }}")
+        self.assertEqual(checkout["with"]["persist-credentials"], "false")
+        compile_step = next(step for step in steps if step.get("working-directory") == "dev-source")
+        self.assertEqual(compile_step["if"], checkout["if"])
+        self.assertIn(pages["jobs"]["deploy"]["if"], checkout["if"])
+        self.assertIn("scripts/check-web.py", compile_step["run"])
+        self.assertIn("target/pages/dev", compile_step["run"])
+        self.assertIn("actions/upload-pages-artifact@", steps[-1]["uses"])
+        self.assertEqual(steps[-1]["with"]["path"], "target/pages")

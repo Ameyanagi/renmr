@@ -1,12 +1,21 @@
 # Setup and builds
 
-If you already have ReNMR, launch the desktop application or open the standalone **ReNMR.html** in a current browser and [try the bundled study](index.md). This documentation site does not run the analysis.
+If you already have ReNMR, launch the desktop application or open the standalone **ReNMR.html** in a current browser and [try the bundled study](index.md).
 
 ## Development builds
 
-Look for **ReNMR Dev** on the [downloads page](https://github.com/Ameyanagi/renmr/releases). The 12 characters after `dev-` in each filename identify the source commit. The same revision appears in the window title and Help panel. The analysis report and `COMMIT.txt` include the full commit ID. Extract the archive in its own folder to keep other installations intact.
+[Open ReNMR Dev](https://ameyanagi.github.io/renmr/dev/){ .md-button .md-button--primary } [Download the offline web build](https://ameyanagi.github.io/renmr/dev/ReNMR-dev-web.zip){ .md-button }
 
-Start the application for your platform, or open **ReNMR.html** in the Web package. The separate [ReNMR-DE.html](ReNMR-DE.html) works offline and includes a practice spectrum for automatic assignment. Development snapshots are experimental. Keep your original data and check assignments against the spectrum.
+The browser edition runs on your device. For offline use, extract the ZIP and open **ReNMR.html**. It includes the practice guide **ReNMR-DE.html**, licenses and the source revision. Check the [commit](https://ameyanagi.github.io/renmr/dev/COMMIT.txt) and [SHA-256 checksums](https://ameyanagi.github.io/renmr/dev/SHA256SUMS). The first 12 characters of the commit appear in the app title.
+
+### Assign shifts and refine
+
+1. Choose **Explore the example**. For your own 1D ¹H spectrum, check the phase and reference, then paste the structure under **Structure**.
+2. Click **Assign shifts**, click the singlet near **2.280 ppm**, then click **C2** on the drawing. Repeat for the quartet near **4.208 ppm** and **C3**. Click the same signal and atom again to remove a label.
+3. Choose **Use as starts** to let those shifts move or **Fix assigned** to hold them at their measured centers. The padlocks in **Simulation** let you fix or release individual shifts and J values. Existing locks stay in effect until you release them.
+4. Choose **Refine**. Check the other two sites and the red residual. Several lines in this recording remain unexplained. The two fixed sites cannot independently confirm that the structure is correct.
+
+In this experimental build, saved studies keep your manual assignments. Reapply them after opening the study. Export the analysis report to keep fitted parameters and lock information. Keep your original data and check the result against independent measurements.
 
 ## Desktop
 

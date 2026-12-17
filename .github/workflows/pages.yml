@@ -1,4 +1,4 @@
-name: Publish documentation
+name: Publish documentation and ReNMR Dev
 
 on:
   push:
@@ -27,7 +27,10 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      # Advance this pin to publish a tested app independently of the stable source.
+      RENMR_DEV_REVISION: 'a518ab2b7d603de5d4eb18d4b693677568d3a453'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,6 +39,47 @@ jobs:
         with:
           enable-cache: false
       - run: scripts/build-docs.sh
+      - name: Restore the verified web build
+        if: &publish github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        id: web
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/pages/dev
+          key: renmr-pages-v1-${{ env.RENMR_DEV_REVISION }}
+      - name: Check out the pinned development source
+        if: &compile github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.web.outputs.cache-hit != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RENMR_DEV_REVISION }}
+          path: dev-source
+          persist-credentials: false
+      - name: Build, test and package ReNMR Dev
+        if: *compile
+        working-directory: dev-source
+        run: |
+          test "$(git rev-parse HEAD)" = "$RENMR_DEV_REVISION"
+          rustup toolchain install 1.99.1 --profile minimal --target wasm32-unknown-unknown
+          rustup override set 1.99.1
+          version=$(awk '/^name = "wasm-bindgen"$/ {getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          cargo install --locked --version "$version" --bin wasm-bindgen wasm-bindgen-cli
+          export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=$HOME=/build"
+          scripts/build-web.sh
+          uv run --no-project --python 3.12 --with playwright==1.65.3 playwright install --only-shell chromium
+          uv run --no-project --python 3.12 --with playwright==1.65.3 --with Pillow==13.0.0 python scripts/check-web.py
+          python3 scripts/package-release.py web --dev "$RENMR_DEV_REVISION"
+          site="$GITHUB_WORKSPACE/target/pages/dev"
+          mkdir -p "$site"
+          cp web/pkg/ReNMR.html "$site/index.html"
+          cp target/dist/ReNMR-dev-*-web.zip "$site/ReNMR-dev-web.zip"
+          cd "$site"
+          printf '%s\n' "$RENMR_DEV_REVISION" > COMMIT.txt
+          sha256sum index.html ReNMR-dev-web.zip > SHA256SUMS
+      - name: Verify the app alongside the documentation
+        if: *publish
+        working-directory: target/pages/dev
+        run: |
+          test "$(cat COMMIT.txt)" = "$RENMR_DEV_REVISION"
+          sha256sum --check SHA256SUMS
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
           path: target/pages
