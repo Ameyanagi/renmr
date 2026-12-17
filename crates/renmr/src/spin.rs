@@ -214,11 +214,22 @@ impl Fit {
         let [axis] = data.axes.as_slice() else {
             return None;
         };
+        let reference = data.assumed_tms_ppm?;
+        let standard = data.assumed_proton_standard()?;
+        self.reference_warning_at(axis, reference, &format!("assumed {standard}"))
+    }
+
+    /// Check a reference actually applied on this ¹H axis, including one
+    /// explicitly selected from the sample record.
+    pub fn reference_warning_at(
+        &self,
+        axis: &crate::Axis,
+        reference: f64,
+        standard: &str,
+    ) -> Option<String> {
         if crate::canonical_nucleus(&axis.nucleus) != "1H" {
             return None;
         }
-        let reference = data.assumed_tms_ppm?;
-        let standard = data.assumed_proton_standard()?;
         let sites: Vec<_> = self
             .system
             .spins
@@ -232,7 +243,7 @@ impl Fit {
             })
             .collect();
         (!sites.is_empty()).then(|| format!(
-            "Singlet site(s) {sites:?} overlap assumed {standard} at {reference:.4} ppm. The standard could account for the entire signal. Verify these assignments independently."
+            "Singlet site(s) {sites:?} overlap {standard} at {reference:.4} ppm. The standard could account for the entire signal. Verify these assignments independently."
         ))
     }
 

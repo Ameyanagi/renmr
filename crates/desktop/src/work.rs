@@ -543,6 +543,23 @@ impl Document {
             && !process::phase_sensitive(&self.spectrum)
     }
 
+    /// The solvent limits which standard can be specified. Its presence
+    /// must come from the user's sample record, never from the drawing.
+    pub(crate) fn standard_option(&self) -> Option<process::ProtonStandard> {
+        if !self.proton_absorption()
+            || self.settings.shift_ppm != 0.
+            || self.spectrum.assumed_tms_ppm.is_some()
+            || self.marker.is_some()
+        {
+            return None;
+        }
+        match renmr::reference::solvent_key(&self.spectrum.solvent).as_str() {
+            "d2o" => Some(process::ProtonStandard::Dss),
+            "cdcl3" | "dmsod6" | "cd3od" | "acetoned6" => Some(process::ProtonStandard::Tms),
+            _ => None,
+        }
+    }
+
     pub(crate) fn defaults(raw: &Dataset) -> Options {
         Options {
             auto_phase: !raw.processed,
@@ -2474,6 +2491,7 @@ pub enum Msg {
     BeforeBaseline,
     RemovedBaseline,
     SolventReference(f64, f64),
+    DeclareStandard,
     Subtract(usize),
     FidStart,
     Compare,
@@ -5240,6 +5258,32 @@ impl Workspace {
                     },
                 );
             }
+            Msg::DeclareStandard => {
+                let Some(d) = self.docs.get(self.active) else {
+                    return Task::none();
+                };
+                let Some(standard) = d.standard_option() else {
+                    return Task::none();
+                };
+                let Some(line) = process::declared_proton_reference(&d.spectrum, standard) else {
+                    self.status =
+                        "No clear standard line or offset below 0.005 ppm. Axis unchanged.".into();
+                    return Task::none();
+                };
+                // Stage the measured coordinate using the normal reference
+                // controls. Only Set reference can apply an offset.
+                self.checkpoint("standard selection");
+                self.docs[self.active].marker = Some(ReferenceMarker {
+                    standard: line.standard.into(),
+                    observed: line.observed_ppm,
+                    target: line.target_ppm,
+                    evidence: format!("You specified {} as the internal standard.", line.standard),
+                    reason: "Verify this line against the sample record before setting zero."
+                        .into(),
+                });
+                self.status = format!("{} selected for review · axis unchanged", line.standard);
+                return self.update(Msg::SolventReference(line.observed_ppm, line.target_ppm));
+            }
             Msg::SolventReference(ppm, target) => {
                 self.selected = Some(ppm);
                 self.reference = target.to_string();
@@ -7232,8 +7276,17 @@ impl Workspace {
                         return iced::widget::operation::focus("results-list");
                     }
                     Ok(Work::Fit(mut a)) => {
+                        let d = &self.docs[self.active];
                         let reference_warning =
-                            a.fit.reference_warning(&self.docs[self.active].spectrum);
+                            a.fit.reference_warning(&d.spectrum).or_else(|| {
+                                let marker =
+                                    d.marker.as_ref().filter(|_| d.settings.shift_ppm != 0.)?;
+                                a.fit.reference_warning_at(
+                                    &d.spectrum.axes[0],
+                                    marker.target,
+                                    &marker.standard,
+                                )
+                            });
                         if let Some(w) = &reference_warning {
                             Arc::make_mut(&mut a).fit.warnings.push(w.clone());
                         }

@@ -421,6 +421,10 @@ fn an_isolated_analyte_at_a_marked_reference_has_no_independent_evidence() {
     data.data = y.into_iter().map(C::from).collect();
     assert!(fit.support[0] > 0.95);
     assert!(fit.reference_warning(&data).is_none());
+    let declared = fit.reference_warning_at(axis, center, "DSS").unwrap();
+    assert!(declared.contains("overlap DSS"));
+    assert!(!declared.contains("assumed"));
+    assert!(fit.reference_warning_at(axis, 0., "DSS").is_none());
     data.assumed_tms_ppm = Some(0.);
     assert!(fit.reference_warning(&data).is_none());
     data.assumed_tms_ppm = Some(center + axis.step_ppm() * 0.4);

@@ -65,6 +65,82 @@ fn ethyl_with_extra(height: f64) -> (String, Vec<u8>) {
 }
 
 #[test]
+fn documented_standard_needs_a_line_and_confirmation_before_the_axis_moves() {
+    use renmr::process::ProtonStandard::{Dss, Tms};
+    for (solvent, kind, observed) in [("D2O", Dss, -0.12), ("DMSO-d6", Tms, 0.04)] {
+        let axis = renmr::Axis {
+            points: 32768,
+            nucleus: "1H".into(),
+            width_hz: 5000.,
+            frequency_mhz: 500.,
+            center_ppm: 4.,
+            ..Default::default()
+        };
+        let mut seed = 163_u32;
+        let water: Vec<_> = (0..axis.points)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = 0.0002 * (seed as f64 / u32::MAX as f64 - 0.5);
+                renmr::C::from(noise + 2. / (1. + ((axis.ppm(i) - 4.7) * 1250.).powi(2)))
+            })
+            .collect();
+        let mut trace = Dataset {
+            processed: true,
+            solvent: solvent.into(),
+            axes: vec![axis.clone()],
+            data: water,
+            ..Default::default()
+        };
+        let mut w = Workspace::default();
+        w.docs.push(
+            Document::new(
+                "No standard".into(),
+                Arc::new(trace.clone()),
+                Document::defaults(&trace),
+            )
+            .unwrap(),
+        );
+        w.select(0);
+        run(&mut w, Msg::Tab(Tab::Reference));
+        assert_eq!(w.docs[0].standard_option(), Some(kind));
+        run(&mut w, Msg::DeclareStandard);
+        assert!(w.docs[0].marker.is_none() && w.reference.is_empty());
+        for (i, z) in trace.data.iter_mut().enumerate() {
+            z.re += 0.006 / (1. + ((axis.ppm(i) - observed) * 1250.).powi(2));
+        }
+        w.docs.push(
+            Document::new(
+                "Known sample".into(),
+                Arc::new(trace.clone()),
+                Document::defaults(&trace),
+            )
+            .unwrap(),
+        );
+        w.select(1);
+        run(&mut w, Msg::Tab(Tab::Reference));
+        let before = w.docs[1].spectrum.clone();
+        assert!(w.docs[1].marker.is_none());
+        run(&mut w, Msg::DeclareStandard);
+        let line = w.selected.unwrap();
+        assert!((line - observed).abs() < 0.0001);
+        assert_eq!(w.reference, "0");
+        assert!(Arc::ptr_eq(&w.docs[1].spectrum, &before));
+        assert_eq!(w.docs[1].settings.shift_ppm, 0.);
+        assert!(w.docs[1].marker.is_some());
+        run(&mut w, Msg::SetReference);
+        let d = &w.docs[1];
+        assert!((d.spectrum.axes[0].center_ppm - (axis.center_ppm - line)).abs() < 1e-9);
+        assert!(d.standard_option().is_none());
+        assert_eq!(d.spectrum.data, before.data);
+        assert_eq!(d.marker.as_ref().unwrap().observed, line);
+        run(&mut w, Msg::Restore);
+        assert_eq!(w.docs[1].settings.shift_ppm, 0.);
+        run(&mut w, Msg::Restore);
+        assert!(w.docs[1].marker.is_none());
+    }
+}
+
+#[test]
 fn guided_clicks_seed_then_lock_a_partial_fit_and_allow_another_pass() {
     use crate::SimulationField::{Coupling, Shift};
     for local in [false, true] {

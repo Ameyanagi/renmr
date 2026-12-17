@@ -816,6 +816,22 @@ impl Workspace {
             }
             Tab::Reference => {
                 let supported = !two && matches!(axis.nucleus.as_str(), "1H" | "13C");
+                if let Some(standard) = d.standard_option() {
+                    let name = match standard {
+                        renmr::process::ProtonStandard::Dss => "DSS",
+                        renmr::process::ProtonStandard::Tms => "TMS",
+                    };
+                    body = body
+                        .push(title("Internal standard"))
+                        .push(sub("Use only if your sample record confirms the standard. Review the line before setting zero."))
+                        .push(tool(
+                            Icon::Target,
+                            &format!("My sample contains {name}"),
+                            Msg::DeclareStandard,
+                            false,
+                        ))
+                        .push(hair());
+                }
                 if let Some(m) = &d.marker {
                     let applied = d.settings.shift_ppm != 0.;
                     body = body
@@ -901,11 +917,13 @@ impl Workspace {
                     && (d.analysis.is_some()
                         || d.mixture.is_some()
                         || d.provisional.is_some()
+                        || self.simulation.model.is_some()
+                        || !self.simulation.edits.is_empty()
                         || d.custom_ranges
                         || d.adjusted_signals
                         || d.picks.edited())
                 {
-                    body = body.push(warning("Referencing clears fits, edited picks and custom ranges. Undo restores the analysis."));
+                    body = body.push(warning("Referencing clears fits, pending starts, edited picks and custom ranges. Undo restores the analysis."));
                 }
                 if let Some(ppm) = self.selected {
                     body = body.push(detail("Selected position", format!("{ppm:.4} ppm")));
