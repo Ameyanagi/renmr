@@ -27,7 +27,9 @@ Open a 1D ¹H absorption spectrum and paste the structure under **Structure**. Y
 
 Try **Explore the example**. Assign the singlet near **2.280 ppm** to **C2** and the quartet near **4.208 ppm** to **C3**. Choose **Fix assigned**, leave the C1–C3 coupling free and refine. Inspect C1 near 1.29 ppm and C4 near 3.46 ppm, then review the remaining lines. Only C1 and C4 test how well this run located previously unassigned sites.
 
-For a CH₂ with two distinct shifts, assign both signals to the same parent. The higher ppm becomes **a**, the lower **b**. These labels describe the ordering of the clicks by frequency and carry no stereochemical claim. A single click on an already split pair uses the closest starting shift. If both starts are equally close, assign both. Resolve conflicting labels on equivalent sites and unlock a fixed value before replacing it.
+**Manual → last fit** compares the clicked and fitted positions. Select a row to inspect the measured signal. Orange highlights an offset larger than both 2 Hz and the fitted linewidth, low line support (below 40%), or a missing or ambiguous site. A **fixed** shift can still have low support when the simulated lines miss the measured pattern. The analysis report lists every comparison, including those below the first three rows.
+
+For a CH₂ with two distinct shifts, assign both signals to the same parent. The higher ppm becomes **a**, the lower **b**. These labels indicate frequency order and carry no stereochemical claim. A single click on an already split pair uses the closest starting shift. If both starts are equally close, assign both. Resolve conflicting labels on equivalent sites and unlock a fixed value before replacing it.
 
 **Save study** keeps the clicked labels. Reopen and choose **Use as starts** or **Fix assigned** to prepare another fit. Export the **Analysis report** for the numerical result and fixed values. Fits, pending starts and locks last only for the current session.
 

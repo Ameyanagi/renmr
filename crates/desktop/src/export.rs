@@ -1868,7 +1868,12 @@ fn text_report(
                 writeln!(out, "{name}\t{:.4}\t{y}", e.ppm).unwrap();
             }
         } else {
-            out.push_str("Atom\tShift (ppm)\tPattern\tJ (Hz)\n");
+            let compare = d.analysis.is_some() && d.proton_absorption();
+            out.push_str("Atom\tShift (ppm)\tPattern\tJ (Hz)");
+            if compare {
+                out.push_str("\tLast fit (ppm) and offset from manual shift");
+            }
+            out.push('\n');
             for e in entries {
                 let mut name = site_name(molecule, e.atom_id);
                 if let Some(ab) = d.manual_diastereotopic_label(e.atom_id, e.ppm, molecule) {
@@ -1882,7 +1887,20 @@ fn text_report(
                         (p, j)
                     },
                 );
-                writeln!(out, "{name}\t{:.4}\t{pat}\t{j}", e.ppm).unwrap();
+                write!(out, "{name}\t{:.4}\t{pat}\t{j}", e.ppm).unwrap();
+                if let Some(check) = d.manual_fit_check(e) {
+                    write!(
+                        out,
+                        "\t{}{}",
+                        if check.review { "Review · " } else { "" },
+                        check.text
+                    )
+                    .unwrap();
+                }
+                out.push('\n');
+            }
+            if compare {
+                out.push_str("Review offsets exceeding the larger of 2 Hz and one fitted linewidth, low line support (<40%), and ambiguous or missing sites. Fixed shifts constrain the fit and cannot confirm the assignment.\n");
             }
         }
     }

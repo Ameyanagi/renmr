@@ -103,6 +103,11 @@ pub struct ManualAssignment {
     pub atom_id: u64,
 }
 
+pub(crate) struct ManualFitCheck {
+    pub text: String,
+    pub review: bool,
+}
+
 /// Source for a 2D spectrum's F2 (top) or F1 (right) marginal trace.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -1287,6 +1292,66 @@ impl Document {
             .collect();
         out.sort_by(|a, b| b.ppm.total_cmp(&a.ppm));
         out
+    }
+    /// Compare the recorded label to the last completed fit. A pin guarantees
+    /// a coordinate, but does not establish that the lines have signal there.
+    pub(crate) fn manual_fit_check(&self, entry: &ManualAssignment) -> Option<ManualFitCheck> {
+        let a = self.analysis.as_ref()?;
+        if !self.proton_absorption() || entry.indirect_ppm.is_some() {
+            return None;
+        }
+        let mut sites = a
+            .prediction
+            .atom_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ids)| ids.contains(&entry.atom_id).then_some(i));
+        let caution = |text: &str| {
+            Some(ManualFitCheck {
+                text: text.into(),
+                review: true,
+            })
+        };
+        let Some(first) = sites.next() else {
+            return caution("Outside fitted model");
+        };
+        let site = if let Some(second) = sites.next() {
+            // Two hydrogens can change order during refinement. Follow the
+            // assigned start, never the closest final line or a guessed label.
+            let started_here =
+                |i: usize| (a.initial.spins[i].ppm - entry.ppm).abs() <= self.annotation_tol();
+            match (started_here(first), started_here(second)) {
+                (true, false) => first,
+                (false, true) => second,
+                _ => return caution("Check both split sites"),
+            }
+        } else {
+            if self.manual_assignments.iter().any(|other| {
+                other.atom_id == entry.atom_id
+                    && (other.ppm - entry.ppm).abs() > self.annotation_tol()
+            }) {
+                return caution("Two labels, one fitted site");
+            }
+            first
+        };
+        let ppm = a.fit.system.spins[site].ppm;
+        let delta_hz = (ppm - entry.ppm) * self.spectrum.axes[0].frequency_mhz;
+        let moved = delta_hz.abs() > a.fit.width_hz(site).max(2.);
+        let weak = a.fit.support[site] < 0.4;
+        let mut text = format!("{ppm:.4}");
+        if a.initial.spins[site].pinned {
+            text.push_str(" fixed");
+        }
+        if moved || !a.initial.spins[site].pinned {
+            text.push_str(&format!(" · {delta_hz:+.1} Hz"));
+        }
+        if weak {
+            text.push_str(" · Low support");
+        }
+        Some(ManualFitCheck {
+            text,
+            review: moved || weak,
+        })
     }
     /// Returns `Some("a")` or `Some("b")` when `atom_id` is a `CH₂` carbon with
     /// two distinct manually assigned 1D ¹H shifts (higher δ = `a`, lower δ = `b`).

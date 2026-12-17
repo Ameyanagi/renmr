@@ -193,6 +193,12 @@ fn guided_recorded_singlet_and_quartet_leave_the_other_two_shifts_free() {
         let spin = &a.fit.system.spins[i];
         assert!(spin.pinned);
         assert_eq!(spin.ppm, entry.ppm);
+        let check = d.manual_fit_check(entry).unwrap();
+        assert!(
+            check.text.contains("fixed") && !check.review,
+            "{}",
+            check.text
+        );
     }
     for (id, ppm) in [(1, 1.290), (4, 3.457)] {
         let i = a.prediction.spin_for_atom(id).unwrap();
@@ -224,6 +230,43 @@ fn guided_recorded_singlet_and_quartet_leave_the_other_two_shifts_free() {
     run(&mut w, Msg::Fit);
     let next = w.docs[0].analysis.as_ref().unwrap();
     assert!(next.can_replay());
+}
+
+#[test]
+fn guided_review_distinguishes_fixed_positions_from_observed_line_support() {
+    let mut w = Workspace::default();
+    w.set_structure("CCCl".into());
+    run(&mut w, Msg::Dropped(Ok(vec![ethyl()])));
+    run(&mut w, Msg::BeginAssignments);
+    run(&mut w, Msg::Locate(plot::Action::Select(1.42)));
+    run(&mut w, Msg::Atom(1));
+    run(&mut w, Msg::UseAssignments { lock: true });
+    run(&mut w, Msg::Fit);
+    let entry = w.docs[0].manual_assignments[0].clone();
+    let a = Arc::make_mut(w.docs[0].analysis.as_mut().unwrap());
+    let i = a.prediction.spin_for_atom(entry.atom_id).unwrap();
+    a.fit.support[i] = 0.39;
+    let check = w.docs[0].manual_fit_check(&entry).unwrap();
+    assert!(check.review && check.text.contains("fixed") && check.text.contains("Low support"));
+    let report = String::from_utf8(crate::export::workspace_report(&w).1).unwrap();
+    assert!(report.contains("Last fit (ppm) and offset"));
+    assert!(report.contains("fixed · Low support"));
+    // Changing the next-run lock must not rewrite the last fit's constraint.
+    run(&mut w, Msg::Pin(i));
+    assert!(
+        w.docs[0]
+            .manual_fit_check(&entry)
+            .unwrap()
+            .text
+            .contains("fixed")
+    );
+    let a = Arc::make_mut(w.docs[0].analysis.as_mut().unwrap());
+    a.initial.spins[i].pinned = false;
+    a.fit.support[i] = 0.9;
+    a.fit.system.spins[i].ppm = entry.ppm - 0.02;
+    let check = w.docs[0].manual_fit_check(&entry).unwrap();
+    assert!(check.review && check.text.contains("-8.0 Hz"));
+    assert!(!check.text.contains("fixed"));
 }
 
 #[test]

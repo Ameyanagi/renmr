@@ -538,6 +538,47 @@ impl Workspace {
                                         |e| format!("{:.1}%", 100. * e),
                                     ),
                                 ));
+                            if guided && has_manual && !self.assign_mode {
+                                let mut checks: Vec<_> = d
+                                    .manual_assignments
+                                    .iter()
+                                    .filter_map(|entry| {
+                                        d.manual_fit_check(entry).map(|check| (entry, check))
+                                    })
+                                    .collect();
+                                checks.sort_by_key(|(_, c)| !c.review);
+                                let warnings = checks.iter().filter(|(_, c)| c.review).count();
+                                let heading = if warnings == 0 {
+                                    "Manual → last fit (ppm)".to_string()
+                                } else {
+                                    format!("Manual → last fit (ppm) · {warnings} to check")
+                                };
+                                items = items.push(hint(sub(heading),
+                                    "Review offsets over one fitted linewidth or 2 Hz, whichever is larger. Low support means the observed lines are weak relative to the simulation. A fixed center alone cannot confirm an assignment."));
+                                for (entry, check) in checks.iter().take(3) {
+                                    items = items.push(
+                                        button(txt(
+                                            format!(
+                                                "{}  {:.4} → {}",
+                                                self.site_name(entry.atom_id),
+                                                entry.ppm,
+                                                check.text
+                                            ),
+                                            12.,
+                                            if check.review { WARN } else { BLUE },
+                                        ))
+                                        .padding([1, 0])
+                                        .style(flat(false))
+                                        .on_press(Msg::Inspect(entry.ppm)),
+                                    );
+                                }
+                                if checks.len() > 3 {
+                                    items = items.push(sub(format!(
+                                        "{} more in the analysis report",
+                                        checks.len() - 3
+                                    )));
+                                }
+                            }
                             if let Some(m) =
                                 self.molecule.as_ref().filter(|m| !m.conformers.is_empty())
                                 && let Some(c) = a
